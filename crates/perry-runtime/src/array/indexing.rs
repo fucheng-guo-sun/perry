@@ -74,7 +74,10 @@ pub(crate) fn object_prototype_has_index_flag() -> bool {
 /// the array element-write paths; cheap (two relaxed atomic loads + compare).
 #[inline]
 pub(crate) fn note_array_index_write(arr: usize) {
-    if arr != 0 && arr == array_prototype_addr() && !ARRAY_PROTO_HAS_INDEX.load(Ordering::Relaxed) {
+    if arr != 0
+        && arr == array_prototype_addr_if_resolved()
+        && !ARRAY_PROTO_HAS_INDEX.load(Ordering::Relaxed)
+    {
         // DEC 250 (i): the program never adds an index to %Array.prototype%.
         crate::object::builtin_proto::refuse_index_add(
             crate::object::builtin_proto::BuiltinProto::Array,
@@ -298,6 +301,27 @@ pub extern "C" fn js_array_length_leaf(arr: *const ArrayHeader) -> i64 {
         Some(len) => len as i64,
         None => -1,
     }
+}
+
+/// R-LEN-FWD: `value.length` for an Array value, also one whose binding still
+/// names the stub its storage left when it grew (#233). An Array's `length`
+/// is an own data property (ECMA-262 10.4.2) that no accessor or prototype
+/// shadows, so it is the live head's header length. The head comes from the
+/// shared resolver (`clean_arr_ptr`, which follows the forwarding chain);
+/// `None` for any other value, or a head the plain lane cannot serve (a
+/// sparse length past its store), which keeps the generic `Get`.
+pub(crate) fn array_value_length(value: f64) -> Option<f64> {
+    let bits = value.to_bits();
+    let header = crate::value::addr_class::pointer_value_header(bits)?;
+    if crate::gc_type_is_not_array!(header.obj_type) {
+        return None;
+    }
+    let live = clean_arr_ptr(bits as *const ArrayHeader);
+    if live.is_null() {
+        return None;
+    }
+    let tagged = live as u64 | crate::value::POINTER_TAG;
+    array_length_fast_lane(tagged as *const ArrayHeader).map(f64::from)
 }
 
 #[cfg(feature = "keepalive-anchors")]
@@ -1185,7 +1209,7 @@ pub(crate) unsafe fn try_strict_dense_number_store(
     // object type — so the obj_type test above already answered both. Only
     // `Array.prototype` itself still needs the address compare: an index
     // write there must flip `ARRAY_PROTO_HAS_INDEX` on the slow path.
-    if raw == array_prototype_addr() {
+    if raw == array_prototype_addr_if_resolved() {
         return None;
     }
     // The raw-f64 layouts store the canonical double (what the general path's
@@ -1287,7 +1311,7 @@ pub(crate) unsafe fn try_strict_dense_pointer_overwrite(
     if old_bits & crate::value::TAG_MASK != crate::value::POINTER_TAG {
         return None;
     }
-    if raw == array_prototype_addr() {
+    if raw == array_prototype_addr_if_resolved() {
         return None;
     }
     // GC_STORE_AUDIT(BARRIERED): the resolved store performs the layout note

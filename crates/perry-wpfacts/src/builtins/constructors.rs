@@ -1,6 +1,71 @@
 //! Constructor helper protocols, selected after normal callee resolution.
 use super::*;
 
+/// ECMA-262 24.1.1.1 / 24.2.1.1 / 24.3.1.1 / 24.4.1.1: `super(iterable)` into
+/// `Map`, `WeakMap`, `Set`, or `WeakSet` reads `this.set` / `this.add` on the
+/// subclass instance `origin` and invokes it for each item of `iterable`.
+pub(crate) fn super_collection_adder(m: &mut Model, ns: BuiltinNs, call: CallId, origin: Tok) {
+    let c = m.calls[call as usize].clone();
+    if c.args.is_empty() && c.spread.is_empty() {
+        return;
+    }
+    let src = arg(m, call, 0).unwrap_or_else(|| all_arg_values(m, call));
+    let is_map = matches!(ns, BuiltinNs::Map | BuiltinNs::WeakMap);
+    let vals = iterate(m, call, src);
+    let args = if is_map {
+        let zero = Key::Named(m.atom("0"));
+        let one = Key::Named(m.atom("1"));
+        let k = m.node_l("super-map-key");
+        let v = m.node_l("super-map-val");
+        m.cons(
+            vals,
+            Cons::Load {
+                key: zero,
+                dst: k,
+                region: m.thrown,
+            },
+        );
+        m.cons(
+            vals,
+            Cons::Load {
+                key: one,
+                dst: v,
+                region: m.thrown,
+            },
+        );
+        vec![k, v]
+    } else {
+        vec![vals]
+    };
+    let recv = m.node_l("super-coll-this");
+    m.add_tok(recv, origin);
+    let ret = m.node_l("super-coll-adder-ret");
+    let adder_call = m.solver_call(
+        call,
+        CallSite {
+            ordered_spreads: Vec::new(),
+            first_arg_fixed: false,
+            spread_pos: None,
+            this: ThisArg::Tok(origin),
+            args,
+            spread: vec![],
+            ret,
+            site: c.site,
+            region: c.region,
+            fwd_of: None,
+            top_recv: false,
+        },
+    );
+    let adder = Key::Named(m.atom(if is_map { "set" } else { "add" }));
+    m.cons(
+        recv,
+        Cons::MCall {
+            key: adder,
+            call: adder_call,
+        },
+    );
+}
+
 pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
     crate::family_reach::namespace(m, ns, None);
     m.diagnostic_builtin(call, |_| format!("new {ns:?}"));
@@ -38,6 +103,7 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
             site: c.site,
             region: c.region,
             fwd_of: None,
+            top_recv: false,
         });
         m.why_mint(c2, None, u32::MAX);
         return new_builtin_ns(m, ns, c2);
@@ -129,6 +195,7 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
                         site: call2,
                         region: pr,
                         fwd_of: None,
+                        top_recv: false,
                     },
                     move |m, tg, call2| m.cons(tg, Cons::Call { call: call2 }),
                 );
@@ -386,6 +453,9 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
 /// The realm constructor `new AsyncLocalStorage()` runs.
 const ALS: &str = "node:async_hooks.AsyncLocalStorage";
 
+/// The realm constructor `new AsyncResource(type, opts)` runs.
+const ASYNC_RESOURCE: &str = "node:async_hooks.AsyncResource";
+
 /// `new Name(...)` where `Name` is not a program class: a builtin by name.
 pub fn construct_named(m: &mut Model, name: &str, call: CallId) {
     construct_realm(m, name, call, true);
@@ -496,6 +566,15 @@ pub(crate) fn construct_realm(m: &mut Model, name: &str, call: CallId, by_name: 
             if !m.unit_mode && super::effects::declared_construct(ALS).is_some() =>
         {
             let e = super::effects::declared_construct(ALS).expect("guarded");
+            super::effects::run_construct(m, e, call);
+        }
+        // The same for `new AsyncResource(type, opts)` and the fold of
+        // `new async_hooks.AsyncResource(..)` (perry-codegen
+        // lower_call/builtin.rs: `js_async_resource_new(type, opts)`).
+        "AsyncResource"
+            if !m.unit_mode && super::effects::declared_construct(ASYNC_RESOURCE).is_some() =>
+        {
+            let e = super::effects::declared_construct(ASYNC_RESOURCE).expect("guarded");
             super::effects::run_construct(m, e, call);
         }
         _ => match super::effects::declared_ctor(name) {

@@ -8,6 +8,7 @@ pub fn set_dyn_eval(m: &mut Model, why: &str) {
     interpreted_code_runs(m);
     if m.dyn_eval.is_none() {
         m.dyn_eval = Some(why.to_string());
+        drain_ns_pair_replay(m);
         // Interpreted code may call async_hooks.createHook itself.
         async_hook_may_run(m, why);
         m.rel(|| format!("dyneval {}", why.replace(' ', "\\s")));
@@ -22,7 +23,8 @@ pub fn set_dyn_eval(m: &mut Model, why: &str) {
 
 /// An async_hooks hook may be enabled: a reached call may be the native
 /// `createHook` (its token is a callee there), or interpreted code may run
-/// (DECISIONS 150). Each value declared `async_resource`, made before or
+/// (DECISIONS 150). A reached call of the native `executionAsyncResource`
+/// hands the program the current resource as an unknown value: the same. Each value declared `async_resource`, made before or
 /// after in the solve, goes to the hook's `init`.
 pub fn async_hook_may_run(m: &mut Model, why: &str) {
     if m.async_hooks.is_some() {
@@ -49,6 +51,27 @@ pub fn async_resource(m: &mut Model, n: NodeId, name: &'static str) {
     m.sink_node(n, r);
 }
 
+/// The generic arm of a namespace pair skips the original member
+/// (`Model::call_tok`); interpreted code that may run replaces the member
+/// where no solve sees it, so the call's result is unknown code's.
+pub(crate) fn interp_replaced_pair_call(m: &mut Model, call: CallId) {
+    m.with_native(call, |m, call| {
+        unknown_method(m, call, "namespace member replaced by interpreted code")
+    });
+}
+
+/// Gives the queued namespace-pair calls (`Model::ns_pair_replay`) their
+/// unknown result once `Model::interp_reachable` holds. Every transition
+/// that can make it hold calls this: the interpreter running, `dyn_eval`
+/// being set, and a call of ⊤ (`top_calls`).
+pub(crate) fn drain_ns_pair_replay(m: &mut Model) {
+    if m.interp_reachable() {
+        for call in std::mem::take(&mut m.ns_pair_replay) {
+            interp_replaced_pair_call(m, call);
+        }
+    }
+}
+
 /// DECISIONS 235: interpreted code may run, from a real eval-like source
 /// site or a solved call or construct that may be the Function constructor
 /// (a ⊤ callee, the constructor token, the constructor given to unknown
@@ -60,6 +83,7 @@ pub fn interpreted_code_runs(m: &mut Model) {
         return;
     }
     m.interp_runs = true;
+    drain_ns_pair_replay(m);
     // It holds the global object (`Function('return this')()`, `this` of
     // indirect eval) and gives it to compiled code as ⊤: a store into ⊤ may
     // write any global and any built-in object (`global_in_top`).

@@ -105,6 +105,7 @@ fn entry_opts() -> CompileOptions {
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -419,6 +420,7 @@ fn a_call_in_the_body_keeps_the_back_edge_poll() {
                 args: vec![Expr::Number(1.0)],
                 type_args: Vec::new(),
                 byte_offset: 0,
+                callee_text: None,
             })],
         ),
     );

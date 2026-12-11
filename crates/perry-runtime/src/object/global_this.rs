@@ -151,6 +151,7 @@ pub(crate) use ctor_thunks::{
 };
 #[cfg(test)]
 pub(crate) use fetch_globals::collect_before_global_this_alloc_for_test;
+pub(crate) use fetch_globals::forget_module_top_this;
 #[cfg(feature = "temporal")]
 pub(crate) use fetch_globals::temporal_subclass_super;
 #[cfg(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64"))]
@@ -213,7 +214,7 @@ pub(crate) use object_intrinsic::{
 pub(crate) use populate::{
     birth_lazy_family, birth_unborn_family_of, default_prepare_stack_trace_func_ptr,
     populate_global_this_builtins, populate_realm_core, populate_realm_rest,
-    scan_error_constructor_root_mut, unborn_declared_statics_of, RealmPhases,
+    is_unborn_lazy_constructor, scan_error_constructor_root_mut, unborn_declared_statics_of, RealmPhases,
     ERROR_CONSTRUCTOR_PTR,
 };
 pub(crate) use proto_methods::{

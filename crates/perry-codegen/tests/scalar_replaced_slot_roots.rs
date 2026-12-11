@@ -124,6 +124,7 @@ fn entry_opts() -> CompileOptions {
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -230,6 +231,7 @@ fn console_log(args: Vec<Expr>) -> Stmt {
         args,
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     })
 }
 
@@ -456,6 +458,7 @@ fn scalar_replaced_split_parts_are_bound() {
         args: vec![Expr::String(",".to_string())],
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     };
     let ir = ir_for(
         "scalar_split_parts.ts",

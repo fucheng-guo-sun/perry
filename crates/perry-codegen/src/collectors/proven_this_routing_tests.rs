@@ -105,6 +105,7 @@ fn ir_opts(is_entry: bool) -> CompileOptions {
         module_deferred_init_deps: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -227,6 +228,7 @@ fn call(recv: Expr, method: &str, args: Vec<Expr>) -> Expr {
         args,
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     }
 }
 
@@ -2091,6 +2093,7 @@ fn class_array_subclass_callback_keeps_its_public_body() {
             args: Vec::new(),
             byte_offset: 0,
             type_args: Vec::new(),
+            callee_text: None,
         }),
     );
     let ir = emit_static(&m, false);

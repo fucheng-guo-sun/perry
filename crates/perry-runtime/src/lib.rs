@@ -228,6 +228,7 @@ pub mod fs;
 pub mod function_order;
 pub mod gc;
 pub mod hot_diag;
+pub mod image_restart;
 pub mod intl;
 pub mod iter_result;
 pub mod iterator_helpers;

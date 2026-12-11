@@ -74,6 +74,7 @@ fn empty_opts() -> CompileOptions {
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -105,6 +106,7 @@ fn string_trim_with_extra_arg_compiles() {
         args: vec![Expr::Number(1.0)],
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     });
     let ir = compile_module(&module_with_init(vec![stmt]), empty_opts())
         .expect("\"  x  \".trim(1) must compile (extra arg ignored, not an error)");
@@ -132,6 +134,7 @@ fn any_call_result_trim_emits_string_tag_dispatch() {
         args: Vec::new(),
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     };
     let stmt = Stmt::Expr(Expr::Call {
         byte_end: 0,
@@ -144,6 +147,7 @@ fn any_call_result_trim_emits_string_tag_dispatch() {
         args: Vec::new(),
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     });
     let mut opts = empty_opts();
     opts.import_function_prefixes
@@ -197,6 +201,7 @@ fn any_call_result_invalid_string_arity_uses_generic_dispatch() {
         args: Vec::new(),
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     };
     let stmt = Stmt::Expr(Expr::Call {
         byte_end: 0,
@@ -213,6 +218,7 @@ fn any_call_result_invalid_string_arity_uses_generic_dispatch() {
         ],
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     });
     let mut opts = empty_opts();
     opts.import_function_prefixes
@@ -248,6 +254,7 @@ fn array_pop_with_extra_arg_compiles() {
         args: vec![Expr::Number(99.0)],
         type_args: Vec::new(),
         byte_offset: 0,
+        callee_text: None,
     });
     compile_module(&module_with_init(vec![stmt]), empty_opts())
         .expect("[1].pop(99) must compile (extra arg ignored, not an error)");

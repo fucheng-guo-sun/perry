@@ -63,11 +63,12 @@ pub use call_effects::dynamic_code::{
     async_hook_may_run, async_resource, interpreted_code_runs, set_dyn_eval,
 };
 pub(crate) use call_effects::dynamic_code::{
-    dynamic_function, function_ctor_runs_code, indirect_eval,
+    drain_ns_pair_replay, dynamic_function, function_ctor_runs_code, indirect_eval,
+    interp_replaced_pair_call,
 };
 pub(crate) use call_effects::host_events::{
-    host_report_readers, is_worker_constructor, process_worker_event, worker_construct,
-    worker_filename, worker_host, worker_options, worker_slot_atom, worker_value_on, WorkerSite,
+    host_report_readers, is_worker_constructor, worker_construct, worker_filename, worker_host,
+    worker_options, worker_slot_atom, worker_value_on, WorkerSite,
 };
 pub(crate) use call_effects::results::runtime_global_event;
 use call_effects::results::{all_arg_values, arg, ret_prim, ret_tok};
@@ -91,14 +92,13 @@ pub(crate) use collections::name_fold_own;
 use collections::{array_method, array_method_on, bobj_method, function_method, iterate};
 pub(crate) use collections::{WK_ASYNC_ITERATOR, WK_ITERATOR, WK_PREFIX};
 pub use constructors::{construct_named, new_builtin_ns};
-pub(crate) use constructors::{construct_realm, realm_global_constructor};
+pub(crate) use constructors::{construct_realm, realm_global_constructor, super_collection_adder};
 pub(crate) use effects::strkey_set;
 pub(crate) use effects::{
-    construct_layout, declared_construct, declared_initializer, declared_member,
-    declared_member_receiver, declared_proto_getter, declared_proto_method,
-    declared_receiver_method, declared_static, declared_static_receiver, declared_super_construct,
-    run_construct, run_function, run_initializer, run_member, run_native, run_receiver,
-    run_super_construct,
+    construct_layout, declared_initializer, declared_member, declared_member_receiver,
+    declared_proto_getter, declared_proto_method, declared_receiver_method, declared_static,
+    declared_static_receiver, declared_super_construct, run_construct, run_function,
+    run_initializer, run_member, run_native, run_receiver, run_super_construct,
 };
 pub(crate) use effects::{declares_open, getter_load, interpretable, setter_run};
 pub(crate) use effects::{host_construct_birth, run_host_construct};
@@ -144,9 +144,11 @@ pub(super) use namespace_calls::modules::declaration_answers_keys;
 pub(crate) use namespace_calls::modules::{
     import_by_spec, require_by_spec, solved_namespace_call, worker_global_call,
 };
+#[cfg(test)]
+pub(crate) use namespace_calls::statics::PROCESS_EVENTS_WITH_ARGS;
 use namespace_calls::statics::{ns_method, ns_method_inner};
 pub(crate) use namespace_calls::statics::{
-    process_emit, process_emitter_call, process_listener_registered, PROCESS_EVENTS_WITH_ARGS,
+    process_emit, process_emitter_call, process_listener_registered,
 };
 use namespace_lookup::{builtin_module_names, node_module, same_builtin, vm_member};
 pub(crate) use namespace_lookup::{
@@ -223,7 +225,10 @@ pub use undeclared::{
 
 /// The template kind of an array iterator (`%ArrayIteratorPrototype%`).
 pub(crate) const ARRAY_ITERATOR_KIND: &str = members::ARRAY_ITERATOR;
-pub(crate) use gen_members::{is_protocol_identity, protocol_call, protocol_call_undefined_this};
+pub(crate) use gen_members::{
+    is_iterator_helper_or_self, is_protocol_identity, iterator_helper_call, protocol_call,
+    protocol_call_undefined_this,
+};
 
 /// Is `identity` the realm member of a generator's protocol or a
 /// CreateAsyncFromSyncIterator wrapper's own closure, read as a value

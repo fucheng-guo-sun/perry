@@ -126,6 +126,7 @@ fn entry_opts() -> CompileOptions {
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
         program_has_tla: false,
+        program_may_register_loader_hooks: false,
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
         namespace_adopts_cjs_exports: false,
@@ -365,6 +366,7 @@ fn concat_accumulator_is_rooted_and_written_back() {
             ],
             type_args: Vec::new(),
             byte_offset: 0,
+            callee_text: None,
         })],
     );
 
@@ -423,6 +425,7 @@ fn string_method_with_non_allocating_args_emits_no_rooting_calls() {
             args: vec![Expr::Number(1.0)],
             type_args: Vec::new(),
             byte_offset: 0,
+            callee_text: None,
         })],
     );
 

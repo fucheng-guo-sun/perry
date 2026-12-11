@@ -4,10 +4,11 @@
 //! options ICU4X cannot compose here (era, dayPeriod, fractionalSecondDigits)
 //! return `None` and keep the existing formatters.
 
+#[cfg(feature = "intl-full-data")]
 use super::*;
 
 /// The resolved hour cycle for a format with an hour field.
-#[cfg(feature = "intl-full-data")]
+#[cfg(feature = "intl-datetime")]
 pub(super) fn resolved_hour_cycle(
     locale: &str,
     hour12: Option<bool>,
@@ -18,7 +19,7 @@ pub(super) fn resolved_hour_cycle(
     ))
 }
 
-#[cfg(not(feature = "intl-full-data"))]
+#[cfg(not(feature = "intl-datetime"))]
 pub(super) fn resolved_hour_cycle(
     _locale: &str,
     _hour12: Option<bool>,
@@ -28,6 +29,7 @@ pub(super) fn resolved_hour_cycle(
 }
 
 /// Field options of one format request, in ECMA-402 terms.
+#[cfg(feature = "intl-full-data")]
 pub(super) struct DateRequest<'a> {
     pub locale: &'a str,
     pub time_zone: &'a str,
@@ -83,16 +85,9 @@ pub(super) fn icu_parts_at(
     })
 }
 
-#[cfg(not(feature = "intl-full-data"))]
-pub(super) fn icu_parts_at(
-    _fields: &DateRequest,
-    _utc_ms: f64,
-) -> Option<Vec<(&'static str, String)>> {
-    None
-}
-
 /// Typed parts for a `Date` (not Temporal) value formatted by a
 /// DateTimeFormat instance, or `None` to use the existing formatter.
+#[cfg(feature = "intl-full-data")]
 pub(super) fn dtf_icu_parts(
     obj: *const ObjectHeader,
     ms: f64,
@@ -147,6 +142,7 @@ pub(super) fn dtf_icu_parts(
     )
 }
 
+#[cfg(feature = "intl-full-data")]
 pub(super) fn join_parts(parts: Vec<(&'static str, String)>) -> String {
     parts.into_iter().map(|(_, value)| value).collect()
 }

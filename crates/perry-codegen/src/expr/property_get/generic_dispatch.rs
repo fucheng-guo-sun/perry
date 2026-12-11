@@ -7,6 +7,7 @@
 //! layout checks.
 
 use super::*;
+use crate::expr::index_get::arguments_rep;
 
 use anyhow::Result;
 use perry_hir::Expr;
@@ -489,6 +490,11 @@ fn lower_property_site(
     // the receiver so a nested `a.b.c` chain keeps the inner `.b` access's more
     // specific location when *it* is the throwing read.
     crate::expr::calls::emit_call_location_at(ctx, byte_offset);
+    // R-ARGS-REP: an arguments-only receiver's `length` is named slot 0 while
+    // the object keeps its birth word; every miss is the site below.
+    let args_arm =
+        (global_reference.is_none() && property == "length" && arguments_rep::picked(ctx, object))
+            .then(|| arguments_rep::begin_length(ctx, &obj_box));
     // #7640 section E audit: this helper lowers only `object`; the property
     // name is compile-time data. The optional debug-location call above only
     // updates TLS (`js_set_call_location`) and cannot allocate or collect, so
@@ -525,8 +531,12 @@ fn lower_property_site(
         Some(arm) => crate::expr::layout_read::finish(ctx, arm, &value),
         None => value,
     };
-    Ok(match family {
+    let value = match family {
         Some(arm) => crate::expr::class_family_read::finish(ctx, arm, &value),
+        None => value,
+    };
+    Ok(match args_arm {
+        Some(arm) => arguments_rep::finish(ctx, arm, &value),
         None => value,
     })
 }
@@ -878,17 +888,17 @@ pub(crate) fn lower_property_site_tail(
         ctx.block()
             .cond_br(&no_meta, &intrinsic_label, &probe_label);
         ctx.current_block = intrinsic_idx;
-        let map_proto = crate::expr::agent_ptr::emit_intrinsic_proto_object(
+        // Only the layout word of each intrinsic slot: an unborn family's
+        // slot is the pristine stand-in, whose word answers the same.
+        let map_word = crate::expr::agent_ptr::emit_intrinsic_shadow_word(
             ctx,
             crate::builtin_proto::BuiltinProto::Map as usize,
         );
-        let set_proto = crate::expr::agent_ptr::emit_intrinsic_proto_object(
+        let set_word = crate::expr::agent_ptr::emit_intrinsic_shadow_word(
             ctx,
             crate::builtin_proto::BuiltinProto::Set as usize,
         );
-        let proto = ctx.block().select(I1, &is_map, PTR, &map_proto, &set_proto);
-        let word_at = ctx.block().gep(I8, &proto, &[(I64, "4")]);
-        let word = ctx.block().load(I32, &word_at);
+        let word = ctx.block().select(I1, &is_map, I32, &map_word, &set_word);
         let unwritten = crate::proto_constants::emit_word_unshadowed(ctx.block(), &word);
         ctx.block()
             .cond_br(&unwritten, &collection_label, &probe_label);

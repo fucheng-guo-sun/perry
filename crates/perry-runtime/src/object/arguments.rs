@@ -304,20 +304,6 @@ fn arguments_desc(strict: bool) -> *const crate::object::layout_desc::PerryLayou
     }
 }
 
-/// %Array.prototype.values%, the value of every arguments object's slot 2.
-fn array_values_intrinsic() -> f64 {
-    let mut addr = crate::array::realm_array_values_addr();
-    if addr == 0 {
-        let _ = crate::object::js_get_global_this();
-        addr = crate::array::realm_array_values_addr();
-    }
-    if addr == 0 {
-        f64::from_bits(crate::value::TAG_UNDEFINED)
-    } else {
-        crate::value::js_nanbox_pointer(addr as i64)
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn test_clear_arguments_object_roots() {
     crate::array::note_realm_restricted_callee_pair(0);
@@ -576,12 +562,14 @@ unsafe fn arguments_birth_young(
         },
     );
     let fields = crate::meta_slots_of!(crate::meta_obj_runtime_born!(obj));
+    // GC_STORE_AUDIT(INIT): slots of the unpublished young newborn above; nothing can collect or trace it before the return.
     fields.write((len as f64).to_bits());
     fields.add(1).write(if restricted_callee {
         crate::value::js_nanbox_pointer(callee_bits as i64).to_bits()
     } else {
         callee_bits
     });
+    // GC_STORE_AUDIT(INIT): same unpublished young newborn; no collection runs before the return.
     fields
         .add(2)
         .write(crate::value::js_nanbox_pointer(values as i64).to_bits());
@@ -724,7 +712,8 @@ fn arguments_object_birth(
     // need no handle of their own. The only value held across the allocation
     // is the sloppy `callee`.
     if crate::array::realm_array_values_unbuilt() {
-        let _ = crate::object::js_get_global_this();
+        // Array's birth builds it (a lazy family: the realm alone does not).
+        crate::array::intrinsic_prototype_addr(crate::object::BuiltinConstructorIdentity::Array);
     }
     if restricted_callee {
         let _ = restricted_callee_pair();
@@ -995,10 +984,13 @@ pub(crate) unsafe fn arguments_born_length(obj: *const ObjectHeader) -> Option<f
     Some(born_arguments_length_value(obj))
 }
 
-/// Named slot 0 (`length`) of an arguments object on its birth layout.
+/// Named slot 0 (`length`) of an arguments object on its birth layout: the
+/// first slot behind the header, at the offset the codegen read arm bakes in.
 unsafe fn born_arguments_length_value(obj: *const ObjectHeader) -> f64 {
-    *(crate::meta_slots_of!(crate::meta_obj_runtime_born!(obj as *mut ObjectHeader)).cast::<f64>())
+    *((obj as usize + crate::codegen_abi::ARGUMENTS_LENGTH_OFFSET) as *const f64)
 }
+const _: () =
+    assert!(crate::codegen_abi::ARGUMENTS_LENGTH_OFFSET == core::mem::size_of::<ObjectHeader>());
 
 /// Borrow the caller's unchanged list after the exact layout proof. A mapped
 /// list must read its cells instead. The borrower enters the callee before

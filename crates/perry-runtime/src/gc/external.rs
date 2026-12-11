@@ -17,7 +17,7 @@ pub(crate) use array_growth::{host_array_growth_prepare, host_array_growth_trans
 #[path = "external_bytes.rs"]
 mod external_bytes;
 #[cfg(test)]
-#[path = "external_test_host.rs"]
+#[path = "external_host_for_tests.rs"]
 pub(crate) mod test_host;
 pub(crate) use external_bytes::host_note_external_bytes;
 #[cfg(test)]
@@ -58,7 +58,7 @@ pub(crate) struct HostState {
     pub(crate) host: Cell<Option<HostGC>>,
     pub(crate) query: Cell<Option<(*mut c_void, LivenessQuery)>>,
 }
-thread_local! {
+crate::perry_thread_local! {
     pub(crate) static STATE: HostState = const { HostState { host: Cell::new(None), query: Cell::new(None) } };
     static TRACING: Cell<bool> = const { Cell::new(false) };
     static EPOCH: Cell<u64> = const { Cell::new(0) };
@@ -287,10 +287,14 @@ pub unsafe extern "C" fn perry_gc_set_host(table: *const HostGC) -> u32 {
     STATE.with(|h| h.host.set(Some(*table)));
     1
 }
-pub(crate) fn host_allocate(size: usize, align: usize, kind: u8) -> Option<*mut u8> {
+/// A birth on the host heap. `birth` is the header kind, optionally with
+/// [`HOST_BIRTH_NO_REALM`]: the host receives the byte as given, the header
+/// gets the kind alone.
+pub(crate) fn host_allocate(size: usize, align: usize, birth: u8) -> Option<*mut u8> {
     if !host_active() {
         return None;
     }
+    let kind = birth & GC_TYPE_MAX;
     require_supported(kind);
     assert!(
         !external_bytes::callback_active(),
@@ -307,7 +311,7 @@ pub(crate) fn host_allocate(size: usize, align: usize, kind: u8) -> Option<*mut 
         "allocation during host trace"
     );
     let size_word = gc_header_size_word(size.checked_add(GC_HEADER_SIZE).unwrap());
-    let payload = unsafe { (host().allocate)(size, align.max(8), kind) };
+    let payload = unsafe { (host().allocate)(size, align.max(8), birth) };
     assert!(!payload.is_null());
     assert_eq!(payload as usize % align.max(8), 0);
     unsafe {
@@ -322,7 +326,7 @@ pub(crate) fn host_allocate(size: usize, align: usize, kind: u8) -> Option<*mut 
         // construction, withdrawn, or no Array exotic published) the per-array
         // guards must follow the creation realm's chain for holes.
         #[cfg(feature = "native-host-objects")]
-        if kind == GC_TYPE_ARRAY
+        if crate::gc_type_is_array!(kind)
             && !crate::object::builtin_proto_host::host_array_default_is_the_cell()
         {
             (*header)._reserved |= GC_ARRAY_CUSTOM_PROTO;
@@ -625,6 +629,7 @@ pub unsafe extern "C" fn perry_gc_host_post_trace_v3(
     super::dead_owner::prune_dead_owner_side_tables_host_post_trace(context, query);
     STATE.with(|q| q.query.set(None));
     super::full_trace::finish_full_trace();
+    super::cycle_malloc_trim::pay_restart_purge();
     PHASE.with(|p| p.set(2));
     1
 }

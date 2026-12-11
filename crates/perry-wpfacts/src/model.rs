@@ -146,131 +146,7 @@ pub mod events_part {
 /// an unseen caller's value) can hold anything; every other token is an
 /// object or a function: truthy, neither `undefined` nor `null`, and no
 /// String (its ToPrimitive may return one or a number).
-pub mod guard {
-    pub const UNDEF: u8 = 0;
-    pub const NOT_UNDEF: u8 = 1;
-    pub const NULLISH: u8 = 2;
-    pub const NOT_NULLISH: u8 = 3;
-    pub const TRUTHY: u8 = 4;
-    pub const FALSY: u8 = 5;
-    /// A value that is no String after ToPrimitive: an operand of `+` that
-    /// lets the other operand's numeric kinds reach the result.
-    pub const NOT_STR: u8 = 6;
-    /// A primitive a sloppy function's `this` boxes (ECMA-262 10.2.1.2
-    /// step 6, ToObject 7.1.18), one test per wrapper kind: a Number, a
-    /// String, a Boolean, a BigInt or Symbol.
-    pub const BOXED_NUM: u8 = 7;
-    pub const BOXED_STR: u8 = 8;
-    pub const BOXED_BOOL: u8 = 9;
-    pub const BOXED_OTHER: u8 = 10;
-    /// A value no call can take (IsCallable false, ECMA-262 7.2.3): every
-    /// primitive, and an object token that is surely no function
-    /// (`builtins::methods::surely_callable`); the `then` read of a value
-    /// a promise resolves with (`Cons::Fulfil`).
-    pub const NOT_CALLABLE: u8 = 11;
-    /// The value of `ArrayBuffer` (`SharedArrayBuffer`) where a failed
-    /// `instanceof` of the name narrows (`Cons::NotBuffer`): any value but
-    /// the intrinsic constructor (a program store, ⊤) lets every value of
-    /// the left-hand side through; a primitive throws and lets none.
-    pub const NOT_BUFFER_CTOR: u8 = 12;
-    pub const NOT_SHARED_BUFFER_CTOR: u8 = 13;
-    /// `=== false` true (`IS_FALSE`) or false (`NOT_FALSE`), and the same
-    /// for `true`: no object is a Boolean, so only `NOT_*` admits one.
-    pub const IS_FALSE: u8 = 14;
-    pub const NOT_FALSE: u8 = 15;
-    pub const IS_TRUE: u8 = 16;
-    pub const NOT_TRUE: u8 = 17;
-    /// Rule G3: `=== lit` true for a String (Number, `null`) literal: only a
-    /// value of that type can be (ECMA-262 7.2.16 step 1); `=== undefined`
-    /// is `UNDEF`. No object is one.
-    pub const IS_STR: u8 = 18;
-    pub const IS_NUM: u8 = 19;
-    pub const IS_NULL: u8 = 20;
-    /// Rule T2: `x.key !== null` true (`=== null` false): every value but
-    /// `null` is not strictly equal to `null` (ECMA-262 7.2.16 step 1, the
-    /// Null type has one value); `undefined` and every object pass.
-    pub const NOT_NULL: u8 = 21;
-    /// Rule T7: the value of `Object` where `x !== Object.prototype` narrows
-    /// (`Cons::NotObjectProto`): any value but the intrinsic constructor (a
-    /// program store, ⊤, a primitive) lets every value of `x` through.
-    pub const NOT_OBJECT_CTOR: u8 = 22;
-    /// A value that is no Object (ECMA-262 10.2.2 [[Construct]] step 10):
-    /// a constructor body result that makes a base `new` yield its `this`.
-    /// Every primitive; no object or function token.
-    pub const NOT_OBJECT: u8 = 23;
-    /// Rule NOT-ERROR: the value of `Error` where a failed `x instanceof
-    /// Error` narrows (`Cons::NotInstance`): any value but the intrinsic
-    /// constructor (a program store, ⊤) lets every value of `x` through; a
-    /// primitive throws and lets none.
-    pub const NOT_ERROR_CTOR: u8 = 24;
-    /// Rule NOT-INSTANCE: the value of `Array` (`Date`) where a failed
-    /// `x instanceof Array` (`Date`) narrows (`Cons::NotInstance`), as
-    /// `NOT_ERROR_CTOR`.
-    pub const NOT_ARRAY_CTOR: u8 = 25;
-    pub const NOT_DATE_CTOR: u8 = 26;
-    /// `typeof x === "symbol"` true (`IS_SYMBOL`) or false (`NOT_SYMBOL`):
-    /// `typeof` gives "symbol" exactly for a Symbol (ECMA-262 13.5.3
-    /// table). No object is one, so only `NOT_SYMBOL` admits one.
-    pub const IS_SYMBOL: u8 = 27;
-    pub const NOT_SYMBOL: u8 = 28;
-
-    /// The primitive kinds (`prim` bits) a test admits.
-    pub fn prims(test: u8) -> u16 {
-        use super::prim as p;
-        match test {
-            UNDEF => p::UNDEF,
-            NOT_UNDEF => p::ALL & !p::UNDEF,
-            NULLISH => p::UNDEF | p::NULL,
-            NOT_NULLISH => p::ALL & !(p::UNDEF | p::NULL),
-            // Every primitive kind but `undefined`/`null` has a truthy value.
-            TRUTHY => p::NUM | p::STR | p::TRUE | p::BIGINT | p::SYMBOL,
-            NOT_STR => p::ALL & !p::STR,
-            BOXED_NUM => p::NUM,
-            BOXED_STR => p::STR,
-            BOXED_BOOL => p::BOOL,
-            BOXED_OTHER => p::BIGINT | p::SYMBOL,
-            NOT_CALLABLE => p::ALL,
-            // A primitive right-hand side throws (InstanceofOperator step
-            // 1): it selects no false side.
-            NOT_BUFFER_CTOR
-            | NOT_SHARED_BUFFER_CTOR
-            | NOT_ERROR_CTOR
-            | NOT_ARRAY_CTOR
-            | NOT_DATE_CTOR => 0,
-            // ECMA-262 7.2.16 IsStrictlyEqual with a Boolean constant: only
-            // that Boolean is (`IS_*`); every other value is not (`NOT_*`).
-            IS_FALSE => p::FALSE,
-            NOT_FALSE => p::ALL & !p::FALSE,
-            IS_TRUE => p::TRUE,
-            NOT_TRUE => p::ALL & !p::TRUE,
-            IS_STR => p::STR,
-            IS_NUM => p::NUM,
-            IS_NULL => p::NULL,
-            NOT_NULL => p::ALL & !p::NULL,
-            NOT_OBJECT_CTOR => p::ALL,
-            NOT_OBJECT => p::ALL,
-            IS_SYMBOL => p::SYMBOL,
-            NOT_SYMBOL => p::ALL & !p::SYMBOL,
-            // `0`, `""`, `false`, `0n`, `null`, `undefined`.
-            _ => p::NUM | p::STR | p::FALSE | p::BIGINT | p::NULL | p::UNDEF,
-        }
-    }
-
-    /// An object or function token admits the test.
-    pub fn objects(test: u8) -> bool {
-        matches!(
-            test,
-            NOT_UNDEF
-                | NOT_NULLISH
-                | TRUTHY
-                | NOT_STR
-                | NOT_FALSE
-                | NOT_TRUE
-                | NOT_NULL
-                | NOT_SYMBOL
-        )
-    }
-}
+pub mod guard;
 
 pub mod prim {
     pub const NUM: u16 = 1 << 0;
@@ -285,6 +161,12 @@ pub mod prim {
     pub const UNDEF: u16 = 1 << 4;
     pub const BIGINT: u16 = 1 << 5;
     pub const SYMBOL: u16 = 1 << 6;
+    /// The decline sentinel of a settled resume (`AsyncStepResumeNow`): no
+    /// language value, so no Number, String or Boolean. Only the binding the
+    /// probe stores and the `AsyncStepDeclined` test of it see it; the
+    /// not-declined branch reads the settled value through
+    /// `AsyncStepAdmitted`. Not in `ALL`.
+    pub const DECLINED: u16 = 1 << 9;
     /// An i32-ranged number (only a subset of NUM; slice 1 never proves it,
     /// the bit exists so the dump format is stable for slice 3).
     pub const ALL: u16 = NUM | STR | BOOL | NULL | UNDEF | BIGINT | SYMBOL;
@@ -306,6 +188,7 @@ pub mod prim {
             (UNDEF, "undef"),
             (BIGINT, "bigint"),
             (SYMBOL, "symbol"),
+            (DECLINED, "declined"),
         ] {
             if bits & b != 0 {
                 v.push(n);
@@ -359,6 +242,8 @@ pub enum BuiltinNs {
     WeakMap,
     /// `WeakSet`: as `Set`, with the members of `%WeakSet.prototype%`.
     WeakSet,
+    /// `Iterator`: the ES2025 global constructor whose `prototype` is `%IteratorPrototype%`.
+    Iterator,
     /// The program's `require` from `module.createRequire` (one per
     /// program: every CommonJS wrapper shares it). A call resolves its
     /// constant specifier ([`Model::call_lit`]): a compiled module's path
@@ -1013,6 +898,11 @@ pub struct CallSite {
     /// root program call of a chain of forwards, so a forward that reaches a
     /// Proxy of the chain again joins that call's operation class.
     pub fwd_of: Option<CallId>,
+    /// Rule R-TOP-ARM (owner 2026-12-08 R-TOP-CALLEE, at every call path):
+    /// the receiver of this method call held ⊤, so the call's implicit
+    /// callee (`⊤.k` is ⊤) holds ⊤: from then on no site of the call runs a
+    /// builtin's native model (`Model::top_arm_skips`). Set by `Cons::MCall`.
+    pub top_recv: bool,
 }
 
 impl CallSite {
@@ -2278,8 +2168,11 @@ pub struct Model {
     /// A binding's facts are read off its shared node and its summary
     /// instance copies (`bindings::BindingNodes`). Off with
     /// `PERRY_FACTS_INSTANCE_NODES=0` and under the negative control
-    /// `PERRY_FACTS_SABOTAGE=instlit`: the shared node alone, which claims
-    /// an instance-born literal's birth state for the Array a callee grew.
+    /// `PERRY_FACTS_SABOTAGE=instlit`: the shared node alone. With rule
+    /// R-OBS-BIRTH that is sound (the copies are precision only); the
+    /// negative control `sharedalone` turns both off, and the shared node
+    /// then claims an instance-born literal's birth state for the Array a
+    /// callee grew.
     pub instance_nodes: bool,
     /// Every node a per-binding fact reads through `BindingNodes::of`
     /// (`bindings::binding_reads`), set before the summaries are built. In
@@ -2557,11 +2450,25 @@ pub struct Model {
     /// run images its `arguments` object under R-RUN-IMAGE again (one object
     /// for every run of the birth site).
     pub argsbirth_off: bool,
+    /// Negative control (`PERRY_FACTS_SPAWN=0`, or
+    /// `PERRY_FACTS_SABOTAGE=spawn`): rule R-SPAWN off, a `child_process`
+    /// call the HIR lowers to its own construct (`Expr::ChildProcessSpawn`
+    /// ...) fails closed again (`Gen::fail_closed`).
+    pub spawn_off: bool,
+    /// Negative control (`PERRY_FACTS_FNBIRTH=0`, or
+    /// `PERRY_FACTS_SABOTAGE=fnbirth`): rule R-FN-BIRTH off, a nested
+    /// function value without outer terms is one template token
+    /// `Func(g, NO_CTX)` for every run of its enclosing body again.
+    pub fnbirth_off: bool,
     /// Negative control (`PERRY_FACTS_ARGSRUN=0`, or
     /// `PERRY_FACTS_SABOTAGE=argsrun`): rule R-ARGS-RUN off, the no-context
     /// run's rest array / `arguments` object is the template token again
     /// (an observation token: unsound).
     pub argsrun_off: bool,
+    /// Negative control (`PERRY_FACTS_ARGSKEY=0`, or
+    /// `PERRY_FACTS_SABOTAGE=argskey`): rule R-ARGS-KEY off, a constant-index
+    /// read `arguments[j]` keys no run (rule M3 sees parameters only).
+    pub argskey_off: bool,
     /// Negative control (`PERRY_FACTS_CONSTSRC=0`, or
     /// `PERRY_FACTS_SABOTAGE=constsrc`): rule R-CONST-SRC off, a builtin
     /// model's constant operand is a new node at every run again.
@@ -2573,11 +2480,21 @@ pub struct Model {
     /// nodes) is made up front again, whether or not a value ever reaches
     /// it.
     pub lazydst_off: bool,
+    /// Rule R-TOP-ARM off (`PERRY_FACTS_TOPCALLEE=0`, negative control
+    /// `PERRY_FACTS_SABOTAGE=topcallee`): a builtin beside ⊤ at a callee
+    /// runs its native model per site again (`top_arm_skips`).
+    pub topcallee_off: bool,
     /// Rule LIT-POS off (`PERRY_FACTS_LITPOS=0`,
     /// `PERRY_FACTS_SABOTAGE=litpos`): an array literal is born without
     /// its index slots, and a read under a canonical index name reads the
     /// object's elements (`field_any`), not its slot.
     pub litpos_off: bool,
+    /// Negative control (`PERRY_FACTS_OBS_BIRTH=0`, or
+    /// `PERRY_FACTS_SABOTAGE=obsbirth`, also under `sharedalone`): rule
+    /// R-OBS-BIRTH off, the shared
+    /// node of a birth slot holds the template token alone, so a read in a
+    /// closure's shared body sees the literal's birth state (unsound).
+    pub obsbirth_off: bool,
     /// R-LAZY-DST: the one program-wide constant source that holds no
     /// value (`Model::no_value`), made at first use.
     pub no_value: Option<NodeId>,
@@ -2666,6 +2583,10 @@ pub struct Model {
     /// a hole (`hole`, `mark_hole`): its iteration never yields the
     /// `undefined` of one, a wrong claim the read's witness must catch.
     pub no_hole_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=declined`): a settled
+    /// resume's result is the settled value alone, without the decline
+    /// sentinel (`prim::DECLINED`), the false rule before AWAITSENT1.
+    pub declined_sabotage: bool,
     /// Negative control `PERRY_FACTS_SABOTAGE=nochan`: no rule CHAN.
     pub chan_sabotage: bool,
     /// `(site, holder, lo, hi)` index intervals already judged.
@@ -2804,6 +2725,11 @@ pub struct Model {
     pub(crate) pending: crate::delta::EventQueue,
     // dedup of bindings / chain walks
     pub bind_done: crate::pts::ProbeSet<(CallId, Tok, Tok)>,
+    /// Namespace-pair calls whose result waits for interpreted code to run.
+    pub ns_pair_replay: Vec<CallId>,
+    /// Runs of a realm accessor's loop-prone steps (`realm_accessor_run`):
+    /// (lone setter argument, `this` node, receiver token).
+    pub realm_accessor_done: crate::pts::FxHashSet<(Option<NodeId>, Option<NodeId>, Option<Tok>)>,
     pub chain_done: crate::pts::FxHashSet<(NodeId, Tok, Key, ChainAct)>,
     /// (value node, `ProtoNode`) pairs a `ProtoGiven` watches.
     pub given_proto: crate::pts::FxHashSet<(NodeId, NodeId)>,
@@ -2936,6 +2862,9 @@ pub struct Model {
     /// The escaped tokens such code holds (`escaped_beside_top`): unknown
     /// code may write any key of them, so beside ⊤ they are that ⊤.
     pub esc_writer_bits: Vec<u64>,
+    /// How many distinct intrinsics have reached unknown code
+    /// (`Model::escape_writes`).
+    pub handed_intrinsics: u32,
     /// The reason each token of `esc_writer_bits` was first held with:
     /// what derive names where such code may change the layout.
     pub esc_writer_why: crate::pts::FxHashMap<Tok, u32>,
@@ -3250,7 +3179,10 @@ pub struct Model {
     /// -> the function whose body makes them.
     pub tmpl_fn: FxHashMap<TmplId, FnIdx>,
     /// Template tokens of literals a summary births per instance: they live
-    /// on observation nodes only, so their own nodes observe too.
+    /// on observation nodes only, so their own nodes observe too. A template
+    /// keeps its birth state; it is never read alone, because the shared
+    /// node of its birth slot also observes every instance's token
+    /// (R-OBS-BIRTH, `summary/fill.rs`).
     pub obs_toks: crate::pts::FxHashSet<Tok>,
     /// Typed-array owner templates born by `TypedArrayNew` with a known
     /// element kind (`perry_hir::TYPED_ARRAY_KIND_*`).
@@ -3270,8 +3202,9 @@ pub struct Model {
     /// The reject functions (`builtins::rejecter`) by the node they feed.
     pub rejecters: FxHashMap<NodeId, Tok>,
     /// The executors of promise capabilities (`builtins::capability_executor`),
-    /// by the node of the value their capability is resolved with.
-    pub executors: FxHashMap<NodeId, Tok>,
+    /// by the nodes of the value their capability is resolved and rejected
+    /// with.
+    pub executors: FxHashMap<(NodeId, NodeId), Tok>,
     /// The function standing for another unit's accessors on the shared
     /// objects (`builtins::other_unit_accessor`).
     pub other_accessor: Option<Tok>,
@@ -3425,6 +3358,14 @@ pub struct Model {
     /// `construct`): a bound target reached by one of them goes through
     /// that bound value's one merged call (`Model::bound_merged`).
     pub bound_synth: crate::pts::FxHashSet<CallId>,
+    /// `NewPromiseCapability(C)` calls from `Promise.*` statics
+    /// (`builtins::namespace_calls::statics::promise_capability_this`).
+    pub promise_cap_calls: crate::pts::FxHashSet<CallId>,
+    /// Class templates whose class declares an instance field (HIR
+    /// `Class::fields` not empty). Every class template has a `field_init`,
+    /// an empty one included, so that alone says nothing
+    /// (`Model::runs_field_inits`).
+    pub fielded_tmpls: crate::pts::FxHashSet<TmplId>,
     /// MATHB1B: the generic-arm call of a namespace pair
     /// `NamespacePatched(N) ? N.m(…) : <intrinsic>` and the member (N, m)
     /// it names (`Gen::namespace_pair`). The pair's intrinsic arm is walked

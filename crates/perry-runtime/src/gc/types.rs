@@ -193,6 +193,12 @@ pub const GC_TYPE_INTERP_FUNCTION: u8 = 38;
 pub const GC_TYPE_ASYNC_RESOURCE_STATE: u8 = 39;
 pub const GC_TYPE_OVERFLOW: u8 = 40;
 pub const GC_TYPE_MAX: u8 = 0x7f;
+/// Bit 7 of the kind byte a host's `allocate` receives (never of a header's
+/// `obj_type`, which is at most [`GC_TYPE_MAX`]): this birth is runtime
+/// metadata with no ECMAScript creation realm (a canonical key list, a
+/// shared RegExp matcher data cell), so the host records no realm for it.
+/// The runtime writes the real kind into the header itself.
+pub const HOST_BIRTH_NO_REALM: u8 = 0x80;
 
 /// Is `obj_type` a `BufferHeader` cell of any flavor (Buffer, Uint8Array,
 /// ArrayBuffer, SharedArrayBuffer, DataView, KeyObject, CryptoKey)?
@@ -1420,7 +1426,7 @@ pub(crate) fn gc_type_large_object_policy(obj_type: u8) -> GcLargeObjectPolicy {
     })
 }
 
-// #854: part of GC type-metadata verification contract (exercised by gc/tests)
+#[cfg(test)]
 #[inline]
 pub(crate) fn gc_type_is_pointer_free(obj_type: u8) -> bool {
     gc_type_info(obj_type).is_none_or(|info| info.pointer_free)
