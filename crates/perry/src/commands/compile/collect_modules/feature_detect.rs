@@ -7,6 +7,7 @@
 //! actually reach. Over-matching only over-includes a subsystem (a size,
 //! not a correctness, cost); the rule throughout is zero false negatives.
 
+mod crypto_names;
 mod global_object;
 mod native_constants;
 mod process_ipc;
@@ -739,6 +740,10 @@ fn detect_optional_feature_usage_with_capabilities(
         || native_constants::module_loader_reached(hir_module)
         || module_reads_process_by_value(hir_module);
     ctx.uses_temporal |= global_object::may_escape(hir_module);
+    // The global `crypto` object resolves its members by name through
+    // perry-stdlib's crypto install (`link_stage/runtime_installs.rs`).
+    ctx.crypto_names_open |= crypto_names::module_reads_global_crypto(hir_module)
+        || global_object::may_escape(hir_module);
     ctx.uses_diagnostics |= global_object::may_escape(hir_module);
     ctx.uses_typedarray |= global_object::may_escape(hir_module)
         || [
@@ -1307,7 +1312,8 @@ fn detect_optional_feature_usage_with_capabilities(
     // `normalize` lowers to a node carrying the name as a `property`.
     // `Segmenter` and `DisplayNames` match the quoted name anywhere, so a
     // computed key (`Intl[k]`, `Reflect.get(Intl, "DisplayNames")`) or a
-    // destructured binding selects the install too.
+    // destructured binding selects the install too. `Intl.DisplayNames` also
+    // matches inside a longer string: the text of a `new Function` body.
     {
         if debug_hir_uses_string_normalization(&hir_debug) {
             ctx.uses_string_normalize = true;
@@ -1315,7 +1321,7 @@ fn detect_optional_feature_usage_with_capabilities(
         if hir_debug.contains("\"Segmenter\"") {
             ctx.uses_intl_segmenter = true;
         }
-        if hir_debug.contains("\"DisplayNames\"") {
+        if hir_debug.contains("\"DisplayNames\"") || hir_debug.contains("Intl.DisplayNames") {
             ctx.uses_intl_display_names = true;
         }
         // `Intl.*` namespace surface (~219 KB). Every `Intl.X` access lowers
@@ -1954,6 +1960,8 @@ class C {
             "const { DisplayNames } = Intl; console.log(new DisplayNames(['en'], { type: 'region' }).of('US'));\n",
             // Deliberate over-approximation: the name alone selects the data.
             "console.log('DisplayNames');\n",
+            // The text of a dynamic-code body names it inside a longer string.
+            "const l = process.argv[2]; console.log(new Function('return new Intl.DisplayNames([\"' + l + '\"], { type: \"region\" })')());\n",
         ] {
             assert!(detect_for_source(source).uses_intl_display_names, "{source}");
         }
@@ -1962,6 +1970,10 @@ class C {
         assert!(ctx.uses_intl_segmenter);
         let ctx = detect_for_source("console.log(new Intl.NumberFormat('en').format(1));\n");
         assert!(!ctx.uses_intl_display_names && !ctx.uses_intl_segmenter);
+        let ctx = detect_for_source(
+            "console.log(new Function('a', 'return a + ' + process.argv[2])(1));\n",
+        );
+        assert!(!ctx.uses_intl_display_names);
     }
 
     /// Same corpus for every gate: a class-body-only use of another token-grep

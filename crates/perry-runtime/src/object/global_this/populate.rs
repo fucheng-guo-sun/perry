@@ -76,6 +76,10 @@ mod lazy_family_tests;
 #[path = "two_phase_tests.rs"]
 mod two_phase_tests;
 
+#[cfg(test)]
+#[path = "global_slot_tests.rs"]
+mod global_slot_tests;
+
 /// Populate the freshly-allocated globalThis singleton with built-in
 /// constructor / namespace properties. Called exactly once from the CAS
 /// winner in `js_get_global_this`. Constructors get a ClosureHeader-
@@ -290,17 +294,17 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let singleton_handle = scope.root_raw_mut_ptr(singleton_at_entry);
     let singleton = || singleton_handle.get_raw_mut_ptr::<ObjectHeader>();
+    // R-GLOBAL-SLOT (LAZY2 step 4): a global born on its declared layout
+    // (`GLOBAL_OBJECT`) is bound by slot stores; a pass on a realm the
+    // program may already observe (phase B) defines, as any other global.
+    let on_layout = phases != RealmPhases::Rest && global_on_declared_layout(singleton());
+    const ALL_ATTRS: super::super::PropertyAttrs =
+        super::super::PropertyAttrs::new(true, true, true);
     if phases.core() {
         let name = b"globalThis";
         let key = super::global_name_key(name);
         let value = crate::value::js_nanbox_pointer(singleton() as i64);
-        super::super::descriptor_state::define_builtin_data_property_bytes(
-            singleton(),
-            key,
-            value,
-            b"globalThis",
-            super::super::PropertyAttrs::new(true, false, true),
-        );
+        bind_global(singleton(), on_layout, key, value, b"globalThis", super::super::PropertyAttrs::new(true, false, true));
     }
     if phases.core() {
         // #4511: Node exposes the global object as `global` too
@@ -310,26 +314,12 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         let name = b"global";
         let key = super::global_name_key(name);
         let value = crate::value::js_nanbox_pointer(singleton() as i64);
-        super::super::descriptor_state::define_builtin_data_property_bytes(
-            singleton(),
-            key,
-            value,
-            b"global",
-            super::super::PropertyAttrs::new(true, true, true),
-        );
+        bind_global(singleton(), on_layout, key, value, b"global", super::super::PropertyAttrs::new(true, true, true));
     }
-    // #2145: pre-allocate the shared `%TypedArray%` intrinsic so per-kind
-    // typed-array constructors can link their `__proto__` to it as they're
-    // built below, and the per-kind `.prototype` objects can be flagged with
-    // `OBJ_FLAG_TYPED_ARRAY_PROTO` for `Object.getPrototypeOf` resolution.
-    // Built by the pass that binds the typed arrays; phase A alone leaves it
-    // to phase B (or to the first reader that asks for it on its own).
-    let typed_array_intrinsic_ctor =
-        if phases.binds(const { super::phase_rows::in_rest("Uint8Array") }) {
-            ensure_typed_array_intrinsic().0
-        } else {
-            std::ptr::null_mut()
-        };
+    // #2145: the shared `%TypedArray%` intrinsic is built by the first
+    // typed-array birth (`birth_family`), not here: the typed arrays are
+    // born at their first observation (LAZY2 step 2), and a realm that
+    // births them eagerly (a `vm` context) builds it with its first kind.
     // The async / generator / async-generator towers are born at their first
     // observation (`ensure_function_kind_tower`), not here: an unborn tower is
     // unwritten by construction. Those born earlier are wired below.
@@ -340,12 +330,11 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
     let mut birth = FamilyBirthState {
         error_ctor_bits: None,
         error_proto_bits: None,
-        typed_array_intrinsic_ctor,
+        typed_array_intrinsic_ctor: std::ptr::null_mut(),
     };
     if phases == RealmPhases::Rest {
         // Phase A bound `Error`: a phase-B family reads it as a lazy birth does.
         birth = FamilyBirthState::of_bound_realm();
-        birth.typed_array_intrinsic_ctor = typed_array_intrinsic_ctor;
     }
     let owns_thread_entries = super::fetch_globals::is_thread_realm_global(singleton());
     for declaration in GLOBAL_THIS_BUILTIN_CONSTRUCTORS {
@@ -354,50 +343,23 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
             continue;
         }
         if name == "Buffer" {
+            if !owns_thread_entries {
+                // A `vm` context has no `Buffer` global (node: `typeof
+                // Buffer` is "undefined" there), and minting the agent's
+                // node:buffer constructor would birth the thread's
+                // Uint8Array (R-V).
+                continue;
+            }
             let name_bytes = name.as_bytes();
             let name_key = super::global_name_key(name_bytes);
             let ctor_value = super::super::native_module::buffer_constructor_value();
 
-            // #9173: Buffer instances resolve to Buffer.prototype, whose own
-            // [[Prototype]] is Uint8Array.prototype. Both objects already
-            // exist here (Buffer is deliberately last in the constructor
-            // table), so link the real prototype objects without recursively
-            // initializing globalThis from buffer_constructor_value().
-            let ctor = JSValue::from_bits(ctor_value.to_bits());
-            if ctor.is_pointer() {
-                let buffer_proto = crate::closure::closure_get_dynamic_prop(
-                    ctor.as_pointer::<crate::closure::ClosureHeader>() as usize,
-                    "prototype",
-                );
-                let buffer_proto_value = JSValue::from_bits(buffer_proto.to_bits());
-                let uint8_proto = builtin_prototype_value("Uint8Array");
-                if buffer_proto_value.is_pointer()
-                    && JSValue::from_bits(uint8_proto.to_bits()).is_pointer()
-                {
-                    super::super::prototype_chain::object_set_static_prototype(
-                        buffer_proto_value.as_pointer::<ObjectHeader>() as usize,
-                        uint8_proto.to_bits(),
-                    );
-                }
-                // #11239: and the constructor side of the same edge —
-                // `Object.getPrototypeOf(Buffer) === Uint8Array`, as for any
-                // `class Buffer extends Uint8Array`.
-                let uint8_ctor =
-                    js_get_global_this_builtin_value("Uint8Array".as_ptr(), "Uint8Array".len());
-                if JSValue::from_bits(uint8_ctor.to_bits()).is_pointer() {
-                    crate::closure::closure_set_static_prototype(
-                        ctor.as_pointer::<crate::closure::ClosureHeader>() as usize,
-                        uint8_ctor.to_bits(),
-                    );
-                }
-            }
-            super::super::descriptor_state::define_builtin_data_property_bytes(
-                singleton(),
-                name_key,
-                ctor_value,
-                name.as_bytes(),
-                super::super::PropertyAttrs::new(true, false, true),
-            );
+            // #9173 / #11239: `class Buffer extends Uint8Array`. The mint
+            // (`buffer_constructor_value`, Buffer's own birth, shared with the
+            // `node:buffer` import) links both edges; this row only binds the
+            // name. It still runs only with phase B: a realm whose phase B
+            // never runs never mints Buffer and never births Uint8Array for it.
+            bind_global(singleton(), on_layout, name_key, ctor_value, name.as_bytes(), super::super::PropertyAttrs::new(true, false, true));
             continue;
         }
         if name == "Object" {
@@ -407,13 +369,7 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
             let (object_ctor, _) = object_intrinsics_for_realm(singleton());
             if !object_ctor.is_null() {
                 let name_key = super::global_name_key(b"Object");
-                super::super::descriptor_state::define_builtin_data_property_bytes(
-                    singleton(),
-                    name_key,
-                    crate::value::js_nanbox_pointer(object_ctor as i64),
-                    name.as_bytes(),
-                    super::super::PropertyAttrs::new(true, false, true),
-                );
+                bind_global(singleton(), on_layout, name_key, crate::value::js_nanbox_pointer(object_ctor as i64), name.as_bytes(), super::super::PropertyAttrs::new(true, false, true));
             }
             continue;
         }
@@ -431,14 +387,16 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         let ctor_value = if declaration.lazy && owns_thread_entries {
             crate::array::note_realm_intrinsic(declaration.identity, 0, closure_ptr as usize);
             // Its declared statics are own keys its base Function shape does
-            // not list, and an interface child's parent constructor is linked
-            // only in its birth: FunctionDictionary, so no read site proves
-            // one of those keys absent (the read reaches the bag and births
-            // the family).
+            // not list, and an interface child's parent constructor (a native
+            // error's `Error`) is linked only in its birth:
+            // FunctionDictionary, so no read site proves one of those keys
+            // absent (the read reaches the bag and births the family). `Iterator` declares none in the realm source, yet
+            // its birth installs `from` and `concat`.
             let inherits_constructor = INTERFACE_PARENTS
                 .iter()
-                .any(|&(child, _, inherits)| inherits && child == name);
-            if !declaration.statics.is_empty() || inherits_constructor {
+                .any(|&(child, _, inherits)| inherits && child == name)
+                || is_native_error_subclass_constructor(name);
+            if !declaration.statics.is_empty() || inherits_constructor || name == "Iterator" {
                 unsafe { crate::closure::shape::closure_become_dictionary(closure_ptr.cast()) };
             }
             crate::value::js_nanbox_pointer(closure_ptr as i64)
@@ -465,13 +423,7 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         }
         let name_bytes = name.as_bytes();
         let name_key = super::global_name_key(name_bytes);
-        super::super::descriptor_state::define_builtin_data_property_bytes(
-            singleton(),
-            name_key,
-            ctor_value,
-            name.as_bytes(),
-            super::super::PropertyAttrs::new(true, false, true),
-        );
+        bind_global(singleton(), on_layout, name_key, ctor_value, name.as_bytes(), super::super::PropertyAttrs::new(true, false, true));
         super::super::native_module::publish_worker_messaging_constructor(
             singleton(),
             name,
@@ -480,19 +432,30 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
     }
     // Interface inheritance carries prototype methods. DOMException has
     // Error.prototype as its instance parent, but no Error constructor parent.
-    // A lazy child links in its own birth (`link_interface_parent`).
+    // In the thread's realm a lazy child links in its own birth
+    // (`link_interface_parent`). A `vm` realm is eager: every child links
+    // here, to the parent its own global holds (R-V: its population reads
+    // and births nothing of the thread's realm).
     for (child, parent, constructor_inherits) in INTERFACE_PARENTS {
         let Some(identity) = crate::object::BuiltinConstructorIdentity::for_name(child) else {
             continue;
         };
         let declaration = identity.declaration();
-        if declaration.lazy || !phases.binds(declaration.phase_b) {
+        if (declaration.lazy && owns_thread_entries) || !phases.binds(declaration.phase_b) {
             continue;
         }
-        let child_ctor = js_get_global_this_builtin_value(child.as_ptr(), child.len());
-        let parent_ctor = js_get_global_this_builtin_value(parent.as_ptr(), parent.len());
-        let child_proto = builtin_prototype_value(child);
-        let parent_proto = builtin_prototype_value(parent);
+        let (child_ctor, parent_ctor, child_proto, parent_proto) = if owns_thread_entries {
+            (
+                js_get_global_this_builtin_value(child.as_ptr(), child.len()),
+                js_get_global_this_builtin_value(parent.as_ptr(), parent.len()),
+                builtin_prototype_value(child),
+                builtin_prototype_value(parent),
+            )
+        } else {
+            let (child_ctor, child_proto) = realm_own_family(singleton(), child);
+            let (parent_ctor, parent_proto) = realm_own_family(singleton(), parent);
+            (child_ctor, parent_ctor, child_proto, parent_proto)
+        };
         if constructor_inherits
             && JSValue::from_bits(child_ctor.to_bits()).is_pointer()
             && JSValue::from_bits(parent_ctor.to_bits()).is_pointer()
@@ -672,13 +635,7 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         let name_bytes = name.as_bytes();
         let name_key = super::global_name_key(name_bytes);
         let fn_value = crate::value::js_nanbox_pointer(closure_ptr as i64);
-        super::super::descriptor_state::define_builtin_data_property_bytes(
-            singleton(),
-            name_key,
-            fn_value,
-            name.as_bytes(),
-            super::super::PropertyAttrs::new(true, enumerable, true),
-        );
+        bind_global(singleton(), on_layout, name_key, fn_value, name.as_bytes(), super::super::PropertyAttrs::new(true, enumerable, true));
         if owns_thread_entries {
             crate::array::note_realm_function(name, closure_ptr as usize);
         }
@@ -766,13 +723,7 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
             // slot can name it.
             super::super::builtin_namespace::seal_namespace_value(name, ns_value.to_bits());
         }
-        super::super::descriptor_state::define_builtin_data_property_bytes(
-            singleton(),
-            name_key,
-            ns_value,
-            name.as_bytes(),
-            super::super::PropertyAttrs::new(true, false, true),
-        );
+        bind_global(singleton(), on_layout, name_key, ns_value, name.as_bytes(), super::super::PropertyAttrs::new(true, false, true));
     }
     // node:perf_hooks `performance` global — bind it to the same singleton the
     // named import resolves to, so `globalThis.performance ===
@@ -781,7 +732,7 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         let pname = b"performance";
         let pkey = super::global_name_key(pname);
         let pval = crate::perf_hook_slots::performance_namespace();
-        js_object_set_field_by_name(singleton(), pkey, pval);
+        bind_global(singleton(), on_layout, pkey, pval, pname, ALL_ATTRS);
     }
     // Perf_hooks constructors are globals identical to the module exports.
     const PERFORMANCE_NAMES: &[&str] = &[
@@ -801,7 +752,7 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         let key = super::global_name_key(name);
         let value =
             super::super::native_module::bound_native_callable_export_value("perf_hooks", name);
-        js_object_set_field_by_name(singleton(), key, value);
+        bind_global(singleton(), on_layout, key, value, name.as_bytes(), ALL_ATTRS);
     }
     // node: `class Performance extends EventTarget`. The singleton's chain is
     // Performance.prototype -> EventTarget.prototype -> Object.prototype, and
@@ -902,23 +853,11 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
             let non_writable = super::super::PropertyAttrs::new(false, false, false);
             for (name, value) in [("NaN", f64::NAN), ("Infinity", f64::INFINITY)] {
                 let key = super::global_name_key(name);
-                super::super::descriptor_state::define_builtin_data_property_bytes(
-                    singleton(),
-                    key,
-                    value,
-                    name.as_bytes(),
-                    non_writable,
-                );
+                bind_global(singleton(), on_layout, key, value, name.as_bytes(), non_writable);
             }
             let undef_key = super::global_name_key(b"undefined");
             let undef_val = f64::from_bits(crate::value::TAG_UNDEFINED);
-            super::super::descriptor_state::define_builtin_data_property_bytes(
-                singleton(),
-                undef_key,
-                undef_val,
-                b"undefined",
-                super::super::PropertyAttrs::new(false, false, false),
-            );
+            bind_global(singleton(), on_layout, undef_key, undef_val, b"undefined", super::super::PropertyAttrs::new(false, false, false));
         }
         // ECMA-262 §23.2.3.33: `%TypedArray%.prototype.toString` must be the
         // same function object as `Array.prototype.toString`. Alias it now that
@@ -939,6 +878,52 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
             started.elapsed().as_micros()
         );
     }
+}
+
+/// Is `global` on the realm global's declared layout (`GLOBAL_OBJECT`), with
+/// no key added, moved or redefined since its birth? Only the thread realm's
+/// global is born there (`js_get_global_this`); a `vm` context's global and
+/// the tests' plain objects are not, and their population defines each key.
+pub(super) fn global_on_declared_layout(global: *mut ObjectHeader) -> bool {
+    // SAFETY: the realm's live global; the descriptor is image data.
+    unsafe {
+        crate::object::layout_desc::layout_word_if_installed(
+            crate::object::runtime_layouts::GLOBAL_OBJECT::desc(),
+        )
+        .is_some_and(|word| (*global).parent_class_id == word)
+    }
+}
+
+/// R-GLOBAL-SLOT (LAZY2 step 4): bind the realm global's declared data key
+/// `name` to `value`. On its declared layout the key, its position and its
+/// attributes are the layout's (the global is born with every key, each slot
+/// `undefined`), so the binding is the slot store and nothing else: the
+/// population runs before anything can observe the global, so no plan, fact
+/// or seal has read the slot. Elsewhere (a `vm` realm, phase B) it is the
+/// builtin definition it always was, with the layout's `attrs`.
+#[inline(never)]
+fn bind_global(
+    global: *mut ObjectHeader,
+    on_layout: bool,
+    key: *const crate::StringHeader,
+    value: f64,
+    name: &[u8],
+    attrs: super::super::PropertyAttrs,
+) {
+    if on_layout {
+        if let Some(slot) = std::str::from_utf8(name)
+            .ok()
+            .and_then(crate::object::runtime_layouts::builtin_global_slot)
+        {
+            // SAFETY: `slot` is a declared position of the global's layout,
+            // an inline slot (every `GLOBAL_OBJECT` slot is inline).
+            unsafe { crate::object::store_object_field_slot(global, slot, value.to_bits()) };
+            return;
+        }
+    }
+    super::super::descriptor_state::define_builtin_data_property_bytes(
+        global, key, value, name, attrs,
+    );
 }
 
 /// Install `%TypedArray%.prototype.toString` as the same closure object as
@@ -967,6 +952,46 @@ impl FamilyBirthState {
                 as *mut crate::closure::ClosureHeader,
         }
     }
+}
+
+/// Is `name` one of the twelve typed-array kinds (the children of `%TypedArray%`)?
+fn is_typed_array_kind(name: &str) -> bool {
+    matches!(
+        name,
+        "Int8Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float16Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+    )
+}
+
+/// A `vm` realm's own constructor of family `name` and its `prototype`, read
+/// off the realm's global (undefined when the realm has no such data global).
+/// Never the thread's intrinsics: a `vm` population births nothing there.
+fn realm_own_family(global: *mut ObjectHeader, name: &str) -> (f64, f64) {
+    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+    if global.is_null() {
+        return (undefined, undefined);
+    }
+    let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+    let ctor = f64::from_bits(js_object_get_field_by_name(global, key).bits());
+    let ctor_value = JSValue::from_bits(ctor.to_bits());
+    if !ctor_value.is_pointer() {
+        return (undefined, undefined);
+    }
+    let proto = crate::closure::closure_get_dynamic_prop(
+        ctor_value.as_pointer::<crate::closure::ClosureHeader>() as usize,
+        "prototype",
+    );
+    (ctor, f64::from_bits(proto.to_bits()))
 }
 
 /// (child, parent, the constructor also inherits) for the interface families.
@@ -1053,6 +1078,17 @@ fn birth_family(
         };
         state.error_ctor_bits = bits(ctor);
         state.error_proto_bits = bits(proto);
+    }
+    if state.typed_array_intrinsic_ctor.is_null() && is_typed_array_kind(name) {
+        // The first typed-array birth builds the shared `%TypedArray%`
+        // (#2145) its kind links to; with `Array` born, its `toString` is
+        // `%Array.prototype.toString%` (ECMA-262 23.2.3.33), aliased here
+        // for a realm of either phase count.
+        let built = crate::object::TYPED_ARRAY_INTRINSIC_PTR.load(Ordering::Acquire) == 0;
+        state.typed_array_intrinsic_ctor = ensure_typed_array_intrinsic().0;
+        if built {
+            alias_typed_array_proto_to_string(singleton());
+        }
     }
     let typed_array_intrinsic_ctor = state.typed_array_intrinsic_ctor;
     // #2889: install static methods (`Object.keys`, `Array.isArray`, ...)
@@ -1260,7 +1296,7 @@ fn birth_family(
                 crate::event_target_hook_slots::install_web_event_proto_methods(name, proto_obj);
             }
         }
-        if declaration.lazy {
+        if declaration.lazy && thread_realm {
             link_interface_parent(name, closure_ptr, proto_obj);
         }
         if name == "Storage" {
@@ -1279,24 +1315,10 @@ fn birth_family(
         // wiring (closure static-prototype side-table for the ctor;
         // `OBJ_FLAG_TYPED_ARRAY_PROTO` + the cached
         // `TYPED_ARRAY_INTRINSIC_PROTO_PTR` for the per-kind proto).
-        if !typed_array_intrinsic_ctor.is_null()
-            && matches!(
-                name,
-                "Int8Array"
-                    | "Uint8Array"
-                    | "Uint8ClampedArray"
-                    | "Int16Array"
-                    | "Uint16Array"
-                    | "Int32Array"
-                    | "Uint32Array"
-                    | "Float16Array"
-                    | "Float32Array"
-                    | "Float64Array"
-                    | "BigInt64Array"
-                    | "BigUint64Array"
-            )
-        {
-            if name == "Uint8Array" {
+        if !typed_array_intrinsic_ctor.is_null() && is_typed_array_kind(name) {
+            // The thread's `Uint8Array` prototype (R-V: a `vm` realm's is
+            // its own, never the agent's `%TypedArray%` capture).
+            if name == "Uint8Array" && thread_realm {
                 crate::closure::js_closure_set_capture_f64(
                     typed_array_intrinsic_ctor,
                     0,

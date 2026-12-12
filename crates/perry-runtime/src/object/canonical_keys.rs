@@ -751,6 +751,57 @@ fn try_with_table<R>(f: impl FnOnce(&mut CanonicalTable) -> R) -> Option<R> {
     CANONICAL_KEYS.try_with(|t| f(&mut t.borrow_mut())).ok()
 }
 
+/// The published lists of this agent whose keys all carry default
+/// attributes, as key names (R-CLASS-KEYS-IMAGE: none may exist before the
+/// static seeds link theirs).
+#[cfg(test)]
+pub(crate) fn published_attribute_free_lists() -> Vec<Vec<String>> {
+    with_table_or(Vec::new(), |t| {
+        t.nodes
+            .iter()
+            .filter(|n| n.published && n.addr != 0 && n.len > 0)
+            .filter(|n| {
+                (0..n.len).all(|i| unsafe {
+                    crate::object::key_attrs::token_of_word(crate::object::key_attrs::key_word(
+                        n.addr as *const ArrayHeader,
+                        i,
+                    )) == 0
+                })
+            })
+            .map(|n| unsafe {
+                let slots = crate::array::array_elements_ptr(n.addr as *const ArrayHeader)
+                    as *const u64;
+                (0..n.len as usize)
+                    .map(|i| {
+                        let v = JSValue::from_bits(*slots.add(i));
+                        if v.is_string() {
+                            let s = v.as_string_ptr();
+                            String::from_utf8_lossy(std::slice::from_raw_parts(
+                                crate::string::string_data(s),
+                                (*s).byte_len as usize,
+                            ))
+                            .into_owned()
+                        } else {
+                            format!("{:#x}", v.bits())
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    })
+}
+
+/// R-SEED-IMAGE P1: room for `nodes` more trie nodes and their edges, sized
+/// by the program table before the static seeds link their image lists, so
+/// startup does not grow the node vector and rehash the edge map step by
+/// step. Capacity only: no node, edge or list exists before it is linked.
+pub(crate) fn reserve_nodes(nodes: usize) {
+    let _ = try_with_table(|t| {
+        t.nodes.reserve(nodes);
+        t.edges.reserve(nodes);
+    });
+}
+
 /// [`try_with_table`] for a caller that must produce a value. `default` is
 /// what a torn-down table means for that caller, stated at the call site.
 fn with_table_or<R>(default: R, f: impl FnOnce(&mut CanonicalTable) -> R) -> R {
@@ -1947,7 +1998,9 @@ pub(crate) use stats::canonical_element_words;
 pub(crate) use stats::canonical_stats;
 pub(crate) use stats::{canonical_storage_stats, canonical_trie_stats};
 #[cfg(test)]
-pub(crate) use stats::{node_publishes_for_test, published_lists_for_test, reset_for_test};
+pub(crate) use stats::{
+    node_publishes_for_test, published_lists_for_test, reset_for_test, sizes_for_test,
+};
 pub(crate) use views::{
     for_each_list_shapes, node_publishes, note_latched_away, published_node_of,
     with_backing_shapes, with_list_shapes,

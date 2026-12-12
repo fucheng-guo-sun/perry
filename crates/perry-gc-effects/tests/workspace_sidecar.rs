@@ -87,7 +87,8 @@ const ISSUE_11522: &[&str] = &[
 /// ordinary `GcRootRegistryGuard` the release can flush a deferred
 /// collection. The registry uses `NonCollectingRootRegistryGuard`, whose drop
 /// has no path to `flush_deferred_gc_request`, so the table proves them Leaf
-/// again, except six that reenter on their own paths.
+/// again, except five that reenter on their own paths (`js_array_note_numeric_write`
+/// is a leaf since BARLEAF2).
 const ISSUE_11523: &[&str] = &[
     "js_gc_note_slot_layout",
     "js_gc_note_slot_layout_aware",
@@ -133,14 +134,13 @@ const PINNED_LEAF: &[&str] = &[
     "js_box_scope_release",
     "js_tdz_suppress_begin",
     "js_tdz_suppress_end",
-    // #11522's split: the plain-array fast lane; RFC S2's IC hit (the store
-    // probe; #12743: its keys-array length fallback must not reach the
-    // generic, JS-capable `js_array_length`).
+    // #11522's split: the plain-array fast lane (#12743: the store probe's
+    // keys-array length fallback must not reach the generic, JS-capable
+    // `js_array_length`).
     "js_array_length_leaf",
     // R-HEAL-HOLDER's resolver: forwarding only, so the heal arm holds its
     // container across it with no root reload.
     "js_array_forwarded_head",
-    "perry_probe_set",
     // The inline slot store's out-of-line obligations (string alias demotion,
     // the gated slot barrier): its call site carries no statepoint.
     "js_slot_store_obligations",
@@ -209,7 +209,7 @@ fn workspace_sidecar_pins_the_runtime_facts_codegen_relies_on() {
         );
         leaf += usize::from(class(&t, name) == Class::Leaf);
     }
-    assert_eq!(leaf, ISSUE_11523.len() - 6, "#11523 Leaf census changed");
+    assert_eq!(leaf, ISSUE_11523.len() - 5, "#11523 Leaf census changed");
 
     // The native shadow-stack helpers were removed (#12023): no export, no
     // leaf claim.
@@ -268,6 +268,10 @@ fn workspace_sidecar_pins_the_runtime_facts_codegen_relies_on() {
         "js_value_length_property_f64",
         "js_value_length_property_key_f64",
         "js_array_get_f64",
+        // RFC S2's store probe: a store onto a locked built-in prototype
+        // throws DEC 250's TypeError (`builtin_proto::throw_locked`), which
+        // allocates its message and error object.
+        "perry_probe_set",
     ] {
         assert_ne!(effect(&t, name), Effect::CannotCollect, "{name}");
     }

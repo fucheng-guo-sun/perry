@@ -209,21 +209,116 @@ fn a_seed_without_an_image_list_is_minted_by_names() {
     assert_eq!(by_names(&[b"alpha", b"beta"]), keys);
 }
 
+/// R-CLASS-KEYS-IMAGE (R1): a module's class keys global may hold a seed's
+/// cell from the link on, so a cell the runtime refuses to link (here it holds
+/// `{done, value}`, not the list the keys name) is a broken image: startup
+/// stops instead of minting the seed by names under a different list.
 #[test]
-fn a_cell_that_does_not_hold_the_atoms_strings_is_refused_and_the_seed_minted_by_names() {
+#[should_panic(expected = "static seed's image key list")]
+fn a_cell_that_does_not_hold_the_atoms_strings_stops_startup() {
     let _list = hold_list();
     crate::test_support::bootstrap_test_thread();
-    // The cell holds {done, value}: not the list the keys name.
     let list = image_list([1, 0]);
     let mut seed = Seed::new(0x304, b"value\0done\0");
+    // Restore the cell for the other tests before the expected panic.
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            image_list([0, 1]);
+        }
+    }
+    let _restore = Restore;
     static_shapes::install_image_seed(&seed.row(Some(keys()), list));
-    let keys = seed.record_keys();
-    assert_ne!(
-        keys, list as u64,
-        "a list the keys do not describe is never linked"
-    );
-    assert!(!crate::value::addr_class::realm::is_image_object(
-        keys as usize
+}
+
+/// R-CLASS-KEYS-IMAGE: an object born from the image cell (what a compiled
+/// `new` of a literal does with the keys global) keeps the cell as its key
+/// list through forced minor and full collections, and so does its record,
+/// and a by-names walk of the same keys still answers the cell.
+#[test]
+fn an_object_born_from_the_cell_keeps_its_identity_through_collections() {
+    let _list = hold_list();
+    crate::test_support::bootstrap_test_thread();
+    // The handle scope is the object's only root. A full collection traces
+    // it only through the handle root scanner; without it the object is
+    // swept and its memory reads as a header of zeros.
+    register_runtime_handle_root_scanner_for_tests();
+    gc_register_mutable_root_scanner(crate::object::shapes::scan_shape_table_rekey_mut);
+    let list = image_list([0, 1]);
+    let mut seed = Seed::new(0x305, b"value\0done\0");
+    static_shapes::install_image_seed(&seed.row(Some(keys()), list));
+    let scope = RuntimeHandleScope::new();
+    let obj = scope.root_raw_mut_ptr(crate::object::js_object_alloc_class_inline_keys_stamped(
+        0,
+        0,
+        2,
+        list,
+        seed.word().0,
+        0,
     ));
-    image_list([0, 1]);
+    for _ in 0..2 {
+        gc_collect_minor();
+        gc_collect_full_mark_sweep_with_trigger(trigger());
+    }
+    let keys = unsafe {
+        crate::object::object_keys(obj.get_raw_mut_ptr::<crate::object::ObjectHeader>())
+    };
+    assert_eq!(keys.arr() as u64, list as u64, "the object's list is the cell");
+    assert_eq!(seed.record_keys(), list as u64, "the record's list is the cell");
+    assert_eq!(by_names(&[b"value", b"done"]), list as u64);
+}
+
+/// R-CLASS-KEYS-IMAGE (R2): the seeds link their cells before any other
+/// attribute-free list exists in the agent. What runs before
+/// `js_shape_run_static_seed` on a fresh agent (gc init: the agent's state,
+/// its atoms, the function families, whose `length`/`name` keys carry
+/// non-default attributes) publishes no list whose keys all have default
+/// attributes, so no literal's sequence can be taken before its seed. A
+/// birth moved earlier (lazy realm work) that publishes one fails here.
+#[test]
+fn nothing_before_the_seeds_publishes_an_attribute_free_list() {
+    let lists = std::thread::spawn(|| {
+        crate::gc::js_gc_init();
+        crate::object::canonical_keys::published_attribute_free_lists()
+    })
+    .join()
+    .expect("a fresh agent starts");
+    assert_eq!(
+        lists,
+        Vec::<Vec<String>>::new(),
+        "attribute-free lists published before the static seeds"
+    );
+}
+
+/// R-SEED-IMAGE P1: sized from the program table's counts before they run,
+/// the seeds link and publish without growing a table: the trie's node
+/// vector and edge map and the exact-facts map keep their capacity.
+#[test]
+fn reserved_seeds_link_without_growing_the_tables() {
+    let _list = hold_list();
+    crate::test_support::bootstrap_test_thread();
+    // A fresh trie: the seed's list and its prefix are new nodes.
+    crate::object::canonical_keys::reset_for_test();
+    let list = image_list([0, 1]);
+    let mut seed = Seed::new(0x306, b"value\0done\0");
+    let rows = [seed.row(Some(keys()), list)];
+    static_shapes::reserve_for_seeds(&rows);
+    let (nodes0, node_cap0, edges0, edge_cap0) = crate::object::canonical_keys::sizes_for_test();
+    let facts_cap0 = crate::state::state().shapes.facts_capacity_for_test();
+    for row in &rows {
+        static_shapes::install_image_seed(row);
+    }
+    let (nodes1, node_cap1, edges1, edge_cap1) = crate::object::canonical_keys::sizes_for_test();
+    assert!(
+        nodes1 > nodes0 && edges1 > edges0,
+        "premise: the seed linked new nodes ({nodes0} -> {nodes1}, {edges0} -> {edges1})"
+    );
+    assert_eq!(node_cap1, node_cap0, "the node vector did not grow");
+    assert_eq!(edge_cap1, edge_cap0, "the edge map did not grow");
+    assert_eq!(
+        crate::state::state().shapes.facts_capacity_for_test(),
+        facts_cap0,
+        "the exact-facts map did not grow"
+    );
+    assert_eq!(seed.record_keys(), list as u64);
 }

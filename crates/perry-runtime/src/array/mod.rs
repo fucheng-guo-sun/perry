@@ -71,6 +71,8 @@ pub(crate) use iterator::native_promise_internal_shape as async_from_sync_intern
 mod iterator_brand;
 pub(crate) use iterator_brand::{has_materialized_iterator_brand, mark_materialized_iterator};
 #[cfg(test)]
+mod callback_element_tests;
+#[cfg(test)]
 mod growth_in_place_tests;
 mod join;
 mod jsvalue_api;
@@ -270,9 +272,9 @@ pub(crate) use self::indexing_support::{
 };
 pub use self::is_array::js_array_is_array;
 pub use self::iter_methods::{
-    js_array_at, js_array_every, js_array_filter, js_array_find, js_array_findIndex,
-    js_array_find_last, js_array_find_last_index, js_array_flatMap, js_array_forEach, js_array_map,
-    js_array_map_discard, js_array_reduce, js_array_some, js_array_some_captureless,
+    js_array_at, js_array_callback_element, js_array_every, js_array_filter, js_array_find,
+    js_array_findIndex, js_array_find_last, js_array_find_last_index, js_array_flatMap,
+    js_array_forEach, js_array_map, js_array_map_discard, js_array_reduce, js_array_some,
     js_array_to_locale_string, js_validate_array_callback, js_validate_array_map_callback,
 };
 pub(crate) use self::iter_methods::{throw_reduce_of_empty, throw_value_not_a_function};
@@ -308,10 +310,11 @@ pub(crate) use self::prototype_addr::{
     forget_unpublished_birth, function_prototype_addr, intrinsic_constructor_addr,
     intrinsic_constructor_addr_if_bound, intrinsic_pair_addr_if_bound, intrinsic_prototype_addr,
     intrinsic_prototype_addr_if_bound, note_object_prototype_intrinsic, note_prototype_addr_row,
-    note_realm_array_values, note_realm_function, note_realm_instance_layout, note_realm_intrinsic,
-    note_realm_namespace, note_realm_restricted_callee_pair, object_prototype_addr,
-    object_prototype_addr_if_resolved, object_prototype_addr_matches, object_prototype_cell,
-    prime_prototype_addr_cache, primitive_wrapper_prototype_addr, realm_array_values_addr,
+    note_realm_array_to_string, note_realm_array_values, note_realm_function,
+    note_realm_instance_layout, note_realm_intrinsic, note_realm_namespace,
+    note_realm_restricted_callee_pair, object_prototype_addr, object_prototype_addr_if_resolved,
+    object_prototype_addr_matches, object_prototype_cell, prime_prototype_addr_cache,
+    primitive_wrapper_prototype_addr, realm_array_to_string_addr, realm_array_values_addr,
     realm_array_values_addr_inline, realm_array_values_unbuilt, realm_function_value,
     realm_instance_layout, realm_namespace_value, realm_restricted_callee_pair_addr,
     RealmBirthScope, RealmIntrinsics,
@@ -360,10 +363,10 @@ pub use self::jsvalue_api::{
     js_array_push_jsvalue, js_array_set, js_array_set_jsvalue, js_array_set_jsvalue_extend,
 };
 pub(crate) use self::push_pop::array_set_length_reflect;
+pub(crate) use self::push_pop::push_guard;
 pub(crate) use self::push_pop::reserve_capacity;
 #[cfg(test)]
 pub(crate) use self::push_pop::GrowInPlaceTestGuard;
-pub(crate) use self::push_pop::{guard_writable_length, push_guard};
 pub use self::push_pop::{
     js_array_delete, js_array_grow, js_array_grow_for_push, js_array_numeric_push_f64_unboxed,
     js_array_pop_f64, js_array_push_f64, js_array_push_f64_spec, js_array_push_hole,
@@ -382,7 +385,9 @@ pub use self::sort::{
 };
 #[cfg(test)]
 pub(crate) use self::splice_slice::test_collect_after_splice_roots_once;
-pub(crate) use self::splice_slice::{array_slice_value_to_index, index_operand_across};
+pub(crate) use self::splice_slice::{
+    array_slice_value_to_index, index_operand_across, splice_with_object_operand,
+};
 pub use self::splice_slice::{
     js_array_slice, js_array_slice_values, js_array_splice, js_array_splice_delete_count,
 };

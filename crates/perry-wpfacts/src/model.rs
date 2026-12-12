@@ -83,6 +83,8 @@ pub const IDX_ENUM_CHAIN: u16 = 66;
 pub const IDX_HOLE_IN: u16 = 67;
 /// `Model::instanceof_walk`: the chain walk of one `instanceof` left side.
 pub const IDX_INSTANCEOF_WALK: u16 = 68;
+/// R-B1-CONV: the watch of one view's buffer (`Model::conv_buffer_watch`).
+pub const IDX_CONV_BUFFER_WATCH: u16 = 74;
 pub const IDX_OWN_PRIM: u16 = 46;
 /// `Cons::Spread` of a String source: the store of its characters (10.4.3).
 pub const IDX_SPREAD_STR: u16 = 47;
@@ -2345,6 +2347,18 @@ pub struct Model {
     /// Rest parameter arrays (`Model::is_rest_arr`): index-exact
     /// (`Model::index_slot`) from their birth.
     pub rest_param_tmpls: crate::pts::FxHashSet<TmplId>,
+    /// Rule R-FROM-ARGS: `Array.from(arguments)` templates of a strict
+    /// function's own (unmapped) `arguments` object, each with that
+    /// object's template. ECMA-262 23.1.2.1 step 5 with 10.4.4.6 step 20
+    /// (`@@iterator` = %Array.prototype.values%, 23.1.5.1): index `k` of the
+    /// copy is what index `k` of the run's `arguments` object holds
+    /// (CreateDataPropertyOrThrow(A, k, arguments[k])), so the copy is
+    /// index-exact as a rest array is (`Model::is_rest_arr`).
+    pub args_copies: FxHashMap<TmplId, TmplId>,
+    /// Rule R-FROM-ARGS: each copy token with its run's `arguments` token
+    /// (`Model::args_copy_source`), checked again once the worklist is
+    /// empty (`Model::settle_args_copies`).
+    pub args_copy_pairs: FxHashMap<Tok, Tok>,
     /// Rule ARGS-POS: `arguments` templates whose objects are index-exact
     /// (`Model::is_index_exact`) from their birth: an unmapped object
     /// (strict code, ECMA-262 10.4.4.6) or a mapped one of a function with no
@@ -2450,6 +2464,10 @@ pub struct Model {
     /// run images its `arguments` object under R-RUN-IMAGE again (one object
     /// for every run of the birth site).
     pub argsbirth_off: bool,
+    /// Negative control (`PERRY_FACTS_FROMARGS=0`, or
+    /// `PERRY_FACTS_SABOTAGE=fromargs`): rule R-FROM-ARGS off,
+    /// `Array.from(arguments)` is an array of every argument again.
+    pub fromargs_off: bool,
     /// Negative control (`PERRY_FACTS_SPAWN=0`, or
     /// `PERRY_FACTS_SABOTAGE=spawn`): rule R-SPAWN off, a `child_process`
     /// call the HIR lowers to its own construct (`Expr::ChildProcessSpawn`
@@ -2579,6 +2597,11 @@ pub struct Model {
     /// `undefined` the solve withheld; a shrink adds it
     /// (`Model::arr_len_top`).
     pub kept_reads: crate::pts::FxHashMap<Tok, Vec<(NodeId, NodeId)>>,
+    /// Rule R-B1-CONV: the result nodes of converted reads
+    /// (`Cons::IdxLoad::conv`), whose values meet only a numeric operator.
+    /// A node, not a scoped flag: whatever reaches the read's node later
+    /// (a chain visit, a Proxy forward) meets only that operator too.
+    pub conv_reads: crate::pts::FxHashSet<NodeId>,
     /// Negative control (`PERRY_FACTS_SABOTAGE=nohole`): no Array ever holds
     /// a hole (`hole`, `mark_hole`): its iteration never yields the
     /// `undefined` of one, a wrong claim the read's witness must catch.
@@ -2704,8 +2727,10 @@ pub struct Model {
     /// lost beside ⊤ (`escaped_beside_top`), so the census still finds a
     /// method's home field after ⊤ covered it there. `None` otherwise.
     pub k3_held: Option<crate::pts::FxHashMap<NodeId, Vec<Tok>>>,
-    /// The work counter when the last late-escape prune ran.
+    /// The work counter when the last late-escape prune ended.
     pub late_esc_at: u64,
+    /// The work the last late-escape prune took.
+    pub late_esc_cost: u64,
     pub reasons: Vec<String>,
     pub reason_index: FxHashMap<String, u32>,
     pub top_node: NodeId,
@@ -2771,6 +2796,11 @@ pub struct Model {
     /// that made one ordinary, object/⊤ keys that ran the full lookup.
     pub own_read_census: [u64; 3],
     pub callthis_done: crate::pts::FxHashSet<(NodeId, CallId, Tok)>,
+    /// (prototype node, receiver, stored value node) of a `StoreTopProto`:
+    /// one rule per store, not per receiver. An unknown prototype on the
+    /// chain may hold a setter that gets the value of every store through
+    /// it (ECMA-262 10.1.9.2 OrdinarySetWithOwnDescriptor step 2.b).
+    pub store_top_done: crate::pts::FxHashSet<(NodeId, Tok, NodeId)>,
     /// Rule PXCHAIN: (object, key, key node) whose `in` runs on its
     /// prototype closure, and those closure nodes (`Cons::HasProp`).
     pub chain_has_done: crate::pts::FxHashSet<(Tok, Key, NodeId)>,
@@ -4496,6 +4526,14 @@ pub struct Act {
     pub woken: Vec<FnIdx>,
     /// The bodies generation walked (inert mode; `walked` is derived).
     pub walked_fns: Vec<FnIdx>,
+    /// The fixed set's invariant broken: transfers of the analysis after
+    /// the activation pass that solved to a body the pass classified and
+    /// left inactive (`Model::activate`). Must be 0; any makes the body
+    /// reach incomplete (every body may run) and the solve claim nothing.
+    pub missed: usize,
+    /// R-ACT-CLOSE-ITER: the keys of the missed bodies (each in `seen`, not
+    /// in `on`); the next round solves with them active.
+    pub missed_keys: crate::pts::FxHashSet<(u32, u32, String)>,
 }
 
 /// `Act::state` values.
