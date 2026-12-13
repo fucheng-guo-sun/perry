@@ -1,0 +1,143 @@
+// Inline after ui_dom.js in the loader's scope. Unlike the legacy bridge, the
+// host only receives callable functions from the guest callback resolver.
+function callWasmClosure(callback, ...args) {
+  return callback(...args);
+}
+
+// The shared font-weight conversion uses the legacy runtime's Math alias.
+const __Math = Math;
+
+function createWebDomImports({ getMemory, resolveCallback, onRun }) {
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  // Stacks set display:flex inline. Preserve it without requiring a stylesheet.
+  const hiddenDisplays = new WeakMap();
+
+  function readString(pointer) {
+    if (!pointer) return "";
+    // perry-runtime's StringHeader pins byte_len at +4 and the payload at
+    // +20. Copy now: growth can detach the buffer and GC can move the string.
+    const address = Number(pointer);
+    const buffer = getMemory().buffer;
+    const length = new DataView(buffer).getUint32(address + 4, true);
+    return decoder.decode(new Uint8Array(buffer, address + 20, length));
+  }
+
+  // perry-dispatch's Text, textSetString and widgetAddChild take raw Str
+  // pointers and Widget handles. Native lowering expands App and stacks
+  // into positional calls, not the legacy options/children forms.
+  return {
+    __proto__: null,
+    perry_ui_text_create(text) {
+      return BigInt(perry_ui_text_create(readString(text)));
+    },
+    perry_ui_text_set_string(widget, text) {
+      perry_ui_text_set_string(Number(widget), readString(text));
+    },
+    perry_ui_text_set_color(widget, r, g, b, a) {
+      perry_ui_text_set_color(Number(widget), r, g, b, a);
+    },
+    perry_ui_text_set_font_family(widget, family) {
+      perry_ui_set_font_family(Number(widget), readString(family));
+    },
+    perry_ui_text_set_font_size(widget, size) {
+      perry_ui_set_font_size(Number(widget), size);
+    },
+    perry_ui_text_set_font_weight(widget, size, weight) {
+      perry_ui_text_set_font_weight(Number(widget), size, weight);
+    },
+    perry_ui_widget_set_background_color(widget, r, g, b, a) {
+      perry_ui_set_background(Number(widget), r, g, b, a);
+    },
+    perry_ui_widget_set_corner_radius(widget, radius) {
+      perry_ui_set_corner_radius(Number(widget), radius);
+    },
+    perry_ui_widget_set_edge_insets(widget, top, left, bottom, right) {
+      perry_ui_widget_set_edge_insets(Number(widget), top, left, bottom, right);
+    },
+    perry_ui_widget_set_max_width(widget, width) {
+      perry_ui_widget_set_max_width(Number(widget), width);
+    },
+    perry_ui_widget_set_shadow(widget, r, g, b, a, blur, offsetX, offsetY) {
+      perry_ui_widget_set_shadow(Number(widget), r, g, b, a, blur, offsetX, offsetY);
+    },
+    perry_ui_widget_set_border_color(widget, r, g, b, a) {
+      perry_ui_widget_set_border_color(Number(widget), r, g, b, a);
+    },
+    perry_ui_widget_set_border_width(widget, width) {
+      perry_ui_widget_set_border_width(Number(widget), width);
+    },
+    perry_ui_widget_set_opacity(widget, opacity) {
+      perry_ui_set_opacity(Number(widget), opacity);
+    },
+    perry_ui_widget_set_enabled(widget, enabled) {
+      // Inline boolean styles carry the unboxed TAG_FALSE payload (3), not integer zero.
+      perry_ui_set_enabled(Number(widget), enabled !== 0n && enabled !== 3n);
+    },
+    perry_ui_widget_set_tooltip(widget, text) {
+      perry_ui_set_tooltip(Number(widget), readString(text));
+    },
+    perry_ui_set_widget_hidden(widget, hidden) {
+      const element = uiGet(Number(widget));
+      if (!element) return;
+      element.hidden = hidden !== 0n;
+      const style = element.style;
+      if (element.hidden) {
+        if (!hiddenDisplays.has(element)) {
+          hiddenDisplays.set(element, [style.display, style.getPropertyPriority("display")]);
+        }
+        style.setProperty("display", "none", "important");
+      } else if (hiddenDisplays.has(element)) {
+        const [display, priority] = hiddenDisplays.get(element);
+        style.setProperty("display", display, priority);
+        hiddenDisplays.delete(element);
+      }
+    },
+    perry_ui_widget_add_child(parent, child) {
+      perry_ui_widget_add_child(Number(parent), Number(child));
+    },
+    perry_ui_vstack_create(spacing) {
+      return BigInt(perry_ui_vstack_create(spacing));
+    },
+    perry_ui_hstack_create(spacing) {
+      return BigInt(perry_ui_hstack_create(spacing));
+    },
+    perry_ui_spacer_create() {
+      return BigInt(perry_ui_spacer_create());
+    },
+    perry_ui_divider_create() {
+      return BigInt(perry_ui_divider_create());
+    },
+    // The guest retains the closure and forwards only an opaque i32 ID.
+    perry_web_button_create(label, callbackId) {
+      const text = readString(label);
+      const invoke = resolveCallback(callbackId);
+      if (typeof invoke !== "function") throw new TypeError("Expected a callable Button handler");
+      return BigInt(perry_ui_button_create(text, invoke));
+    },
+    perry_web_toggle_create(label, callbackId) {
+      return BigInt(perry_ui_toggle_create(readString(label), resolveCallback(callbackId, "Toggle")));
+    },
+    perry_web_slider_create(min, max, callbackId) {
+      // The shared helper defaults a falsy maximum to 100. Preserve an explicit zero.
+      return BigInt(perry_ui_slider_create(min, String(max), resolveCallback(callbackId, "Slider")));
+    },
+    perry_web_textfield_create(placeholder, callbackId) {
+      return BigInt(perry_ui_textfield_create(readString(placeholder), resolveCallback(callbackId)));
+    },
+    perry_web_textfield_set_string(widget, text) {
+      const element = uiGet(Number(widget));
+      // A queued edit is newer than this write and reaches the state when it drains.
+      if (element && !element._perryCallback?.pending()) element.value = readString(text);
+    },
+    perry_ui_app_create(title, width, height) {
+      return BigInt(perry_ui_app_create(readString(title), width, height));
+    },
+    perry_ui_app_set_body(app, root) {
+      perry_ui_app_set_body(Number(app), Number(root));
+    },
+    perry_ui_app_run(app) {
+      perry_ui_app_run();
+      onRun(app);
+    },
+  };
+}

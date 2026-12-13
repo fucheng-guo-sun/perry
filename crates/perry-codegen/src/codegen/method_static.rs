@@ -465,6 +465,7 @@ pub(in crate::codegen) fn compile_static_method(
         poll_stride_counter_slot: None,
         nopoll_clone_depth: 0,
         nopoll_typed: Default::default(),
+        ta_int_cmp_off: false,
         nopoll_live: Default::default(),
         nopoll_region_sites: Default::default(),
         call_free_tier_loops: 0,
@@ -536,7 +537,7 @@ pub(in crate::codegen) fn compile_static_method(
         fusible_uppercase_locals: native_facts.fusible_uppercase_locals().clone(),
         suffix_cursor_locals: native_facts.suffix_cursor_locals().clone(),
         suffix_cursors: std::collections::HashMap::new(),
-        utf16_cursors: crate::collectors::unrebound_params(&f.params, &f.body)
+        utf16_cursors: crate::collectors::utf16_cursor_bindings(&f.params, &f.body)
             .into_iter()
             .map(|id| (id, None))
             .collect(),

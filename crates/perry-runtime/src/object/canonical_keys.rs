@@ -113,9 +113,11 @@ pub(crate) mod static_seed;
 pub(crate) use static_seed::from_static_layout;
 pub(crate) use static_seed::link_image_list;
 pub(crate) use static_seed::{
-    broken_seed_image, link_seed_image_list, note_plain_list_verified, plain_lists_verified, seed_image_verifies,
-    set_seed_image_verifies, trie_minted, SeedImageLink,
+    birth_seed_nodes, broken_seed_image, note_plain_list_verified, plain_lists_verified, seed_image_node_keys,
+    seed_image_verifies, set_seed_image_verifies, trie_minted,
 };
+#[cfg(test)]
+pub(crate) use static_seed::{with_node_row_sabotage, NodeRowSabotage};
 
 /// Retain the image spelling of a confirmed equal key in its existing owner.
 /// This changes only a string's representation, never its value, position,
@@ -155,7 +157,7 @@ pub(crate) use records::{CanonicalKeys, LiveObject, SharedLayout};
 
 /// No trie node: an owned (dictionary) list, or a list whose holder never
 /// learned one. Shared with `ObjectKeys` and the shape record's packed field.
-pub(crate) const NO_NODE: u32 = u32::MAX;
+pub(crate) const NO_NODE: u32 = perry_abi::facts::NO_NODE;
 /// Node ids are below this: the shape record carries a node in 24 bits
 /// (`ShapeRecord::keys_node`), beside the element kind's byte. An encoding
 /// capacity, like the ShapeId space: ids of pruned nodes are reused, so it
@@ -163,7 +165,7 @@ pub(crate) const NO_NODE: u32 = u32::MAX;
 /// ShapeId exhaustion does.
 pub(crate) const NODE_ID_LIMIT: u32 = (1 << 24) - 1;
 /// The permanent empty node. Its optional backing follows the weak prune.
-pub(crate) const ROOT_NODE: u32 = 0;
+pub(crate) const ROOT_NODE: u32 = perry_abi::facts::ROOT_NODE;
 
 struct Node {
     /// Weak backing array. A published node's list is its first `len`

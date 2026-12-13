@@ -1,0 +1,79 @@
+# Testing the web-runtime target
+
+Use the Node version in `.node-version` and the repository's locked npm
+dependencies. Set `PERRY_BIN` to the absolute path of the compiler and
+`PERRY_RUNTIME_DIR` to the directory containing the **wasm32-wasip1**
+`libperry_runtime.a`, not a native archive. Put `wasm-ld` on `PATH`.
+
+## Program parity
+
+```sh
+reports=$(mktemp -d)
+python3 -B scripts/parity.py run \
+  language/math/test_gap_math_args_extra.ts \
+  language/math/test_gap_math_args_missing.ts \
+  --mode web-runtime --jobs 2 --report "$reports/web-runtime.json"
+```
+
+Each case compiles into its own temporary directory. Node runs the generated
+`perry-host.js` and its Wasm module. The runner compares normalized, merged
+stdout and stderr and the exit status against the usual Node oracle or
+explicit expectations. Legacy `--mode web` still uses the HTML host.
+
+The runner reads `tests/parity/snapshots/<platform>-web-runtime/<subject>.json`.
+A missing snapshot means no known failures, not a skipped check. Exit 0 means
+the selection matches its snapshots, 1 means divergence, and 2 means a harness
+error. Keep reports outside the snapshot tree. Do not use `--update` or
+`accept` to make an exploratory run green.
+
+## Browser smoke
+
+With an existing `playwright-core` installation visible to Node and its matching
+browser binaries available, run:
+
+```sh
+node scripts/web_runtime_browser_smoke.cjs          # Chromium
+node scripts/web_runtime_browser_smoke.cjs webkit   # optional
+```
+
+The smoke compiles a timer program and opens the generated page in a fresh
+headless browser context. Requests for the HTML, JavaScript and Wasm are
+fulfilled from disk; other requests are blocked. The check requires visible
+`start` and `timer` lines and guest exit status 7. A successful smoke exits 0.
+
+For CI, provision the compiler, WASIP1 archive, linker and pinned Node environment
+before the parity job. Start with the two cases above; use `--shard N/M` and
+distinct report paths when expanding coverage. Preserve each runner's exit
+status and archive its report even on failure. Only the separate browser job
+needs Playwright and Chromium.
+
+## Performance harness
+
+`scripts/web_runtime_perf.cjs` compiles the same UI programs with `--target web`
+and `--target web-runtime`, serves them from `127.0.0.1` and measures both in
+Chromium and WebKit. It needs the environment above, `python3` and
+`playwright-core` with both browsers. It reports numbers and has no thresholds;
+it is not part of CI.
+
+```sh
+node scripts/web_runtime_perf.cjs > "$reports/perf.json"            # 3 runs
+node scripts/web_runtime_perf.cjs --runs 10 > "$reports/perf.json"  # less noise
+```
+
+The programs are `docs/examples/ui/counter.ts`, generated lists of 10, 100 and
+1000 buttons with one State-bound label, and a Slider whose callback writes
+State. Each sample uses a fresh browser context. Every value is the median and
+p95 across runs; times are milliseconds.
+
+| Key | Meaning |
+| --- | --- |
+| `firstPaintMs` | navigation to the second frame after the widgets mount |
+| `createWidgetsMs` | first button or input created to the tree mounted |
+| `clickP50Ms`, `clickP95Ms` | 200 clicks, each from a fresh frame, to the label's DOM write |
+| `sliderBacklogMs`, `sliderCallbacks` | 200 `input` events in one task: time to the final value, and State writes seen |
+| `wasmMemoryBytes` | linear memory after the interactions |
+| `compileStartAtMs`, `compiledAtMs`, `instantiatedAtMs`, `appRunAtMs` | timestamps since navigation, `web-runtime` only |
+
+`bytes` sums raw, gzip and br over every emitted file, as
+`scripts/web_runtime_size.py` defines them. A browser without JSPI fails the run.
+

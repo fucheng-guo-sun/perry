@@ -78,21 +78,21 @@ fn wasi_sdk(flavour: Flavour) -> Result<PathBuf> {
     )
 }
 
-/// The opt-in host imports a `--target wasip1` link may add. Each loads one
-/// runtime archive member; without them the module imports only
-/// `wasi_snapshot_preview1`. A WASIp2 link ignores both.
+/// Optional host imports and exports for Preview 1. P2 ignores them.
 #[derive(Clone, Copy, Default)]
-pub(super) struct HostImports {
+pub(super) struct HostBindings {
+    web_loop: bool,
     /// `PERRY_WASM_NET=1`: the `perry_net` functions.
     pub(super) net: bool,
     /// `PERRY_WASM_DISCARD=1`: `perry_host.discard_pages`.
     pub(super) discard: bool,
 }
 
-impl HostImports {
-    fn from_env() -> Self {
+impl HostBindings {
+    fn for_link(web_loop: bool) -> Self {
         let on = |name: &str| std::env::var(name).as_deref() == Ok("1");
         Self {
+            web_loop,
             net: on("PERRY_WASM_NET"),
             discard: on("PERRY_WASM_DISCARD"),
         }
@@ -110,7 +110,7 @@ pub(super) fn link_args(
     runtime: &Path,
     output: &Path,
     keep_symbols: bool,
-    host: HostImports,
+    host: HostBindings,
 ) -> Vec<String> {
     let mut flags: Vec<Vec<String>> = Vec::new();
     let mut flag = |tokens: &[&str]| flags.push(tokens.iter().map(|t| t.to_string()).collect());
@@ -122,6 +122,11 @@ pub(super) fn link_args(
     if flavour == Flavour::P2 {
         // The component adapter allocates through the module's allocator.
         flag(&["--export=cabi_realloc"]);
+    }
+    if host.web_loop && flavour == Flavour::P1 {
+        flag(&["--export=js_set_event_loop_host_driven"]);
+        flag(&["--export=js_event_loop_host_driven"]);
+        flag(&["--export=perry_web_loop_turn"]);
     }
     if host.net && flavour == Flavour::P1 {
         // Load the runtime archive member that imports the `perry_net` host
@@ -317,6 +322,8 @@ pub(crate) fn archive_library(
 /// `output`.
 pub(crate) fn link_wasi(
     flavour: Flavour,
+    web_loop: bool,
+    web_ui: bool,
     objects: &[PathBuf],
     runtime: &Path,
     output: &Path,
@@ -375,8 +382,29 @@ pub(crate) fn link_wasi(
         runtime,
         core.as_deref().unwrap_or(output),
         keep_symbols,
-        HostImports::from_env(),
+        HostBindings::for_link(web_loop),
     );
+    // Keep the import list alive until the linker has read it. Other unresolved
+    // symbols, including unsupported UI calls, remain hard link errors.
+    let _dom_imports = if web_ui && flavour == Flavour::P1 {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(include_bytes!("web_dom_imports.txt"))?;
+        args.push(format!("--allow-undefined-file={}", file.path().display()));
+        for symbol in [
+            "perry_web_callback_invoke",
+            "perry_web_control_invoke",
+            "perry_web_input_reserve",
+            "perry_web_text_invoke",
+            "perry_web_callback_release",
+            "perry_web_dispose",
+        ] {
+            args.push(format!("--export={symbol}"));
+        }
+        Some(file)
+    } else {
+        None
+    };
     if optimizer.is_some() && flavour == Flavour::P2 {
         args.insert(0, "-Wl,--skip-wit-component".to_string());
     }
@@ -501,10 +529,10 @@ mod tests {
     use super::*;
 
     fn link(flavour: Flavour, keep_symbols: bool) -> Vec<String> {
-        link_host(flavour, keep_symbols, HostImports::default())
+        link_host(flavour, keep_symbols, HostBindings::default())
     }
 
-    fn link_host(flavour: Flavour, keep_symbols: bool, host: HostImports) -> Vec<String> {
+    fn link_host(flavour: Flavour, keep_symbols: bool, host: HostBindings) -> Vec<String> {
         link_args(
             flavour,
             Some(Path::new("/sdk")),
@@ -516,17 +544,17 @@ mod tests {
         )
     }
 
-    fn net_only() -> HostImports {
-        HostImports {
+    fn net_only() -> HostBindings {
+        HostBindings {
             net: true,
-            ..HostImports::default()
+            ..HostBindings::default()
         }
     }
 
-    fn discard_only() -> HostImports {
-        HostImports {
+    fn discard_only() -> HostBindings {
+        HostBindings {
             discard: true,
-            ..HostImports::default()
+            ..HostBindings::default()
         }
     }
 
@@ -640,13 +668,35 @@ mod tests {
             Path::new("/rt/libperry_runtime.a"),
             Path::new("app.wasm"),
             false,
-            HostImports::default(),
+            HostBindings::default(),
         );
         let with_sdk: Vec<_> = link(Flavour::P1, false)
             .into_iter()
             .filter(|arg| arg != "b.o" && !arg.contains("wasi-sysroot"))
             .collect();
         assert_eq!(args, with_sdk);
+    }
+
+    #[test]
+    fn web_loop_exports_are_opt_in_and_preview_one_only() {
+        let host = HostBindings {
+            web_loop: true,
+            ..HostBindings::default()
+        };
+        let mut args = link_host(Flavour::P1, false, host);
+        for symbol in [
+            "js_set_event_loop_host_driven",
+            "js_event_loop_host_driven",
+            "perry_web_loop_turn",
+        ] {
+            let flag = format!("--export={symbol}");
+            args.remove(args.iter().position(|arg| arg == &flag).unwrap());
+        }
+        assert_eq!(args, link(Flavour::P1, false));
+        assert_eq!(
+            link_host(Flavour::P2, false, host),
+            link(Flavour::P2, false)
+        );
     }
 
     #[test]
@@ -698,9 +748,10 @@ mod tests {
         let both = link_host(
             Flavour::P1,
             false,
-            HostImports {
+            HostBindings {
                 net: true,
                 discard: true,
+                ..HostBindings::default()
             },
         );
         assert!(both.windows(2).any(|w| w == FLAG));

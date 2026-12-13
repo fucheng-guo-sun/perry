@@ -113,6 +113,13 @@ pub(crate) use shapes_evaluation_brand::{
 };
 #[path = "shapes_worker_seed.rs"]
 mod shapes_worker_seed;
+#[path = "shapes_seed_records.rs"]
+mod shapes_seed_records;
+#[cfg(test)]
+pub(crate) use shapes_seed_records::{with_seed_record_sabotage, SeedRecordSabotage};
+pub(crate) use shapes_seed_records::birth_seed_records;
+#[cfg(test)]
+pub(crate) use shapes_seed_records::born_seed_record_differs;
 #[cfg(test)]
 pub(crate) use shapes_prototype::clear_class_identity_words;
 #[cfg(any(test, debug_assertions))]
@@ -3708,6 +3715,7 @@ pub const REGION_LOOP_WORD_VALUE_TEST: u64 = 1 << 63;
 /// so F is entered only through the full guard.
 pub const REGION_LOOP_WORD_PRESENCE_TEST: u64 = 1 << 62;
 
+crate::cteval!(pure);
 /// Compute a loop region's word ([`js_region_loop_pack`]) and publish it; the
 /// loop-region publisher, with a single atomic word for the id and slots.
 /// `last` is non-zero on the site's final bounded attempt: a refusal then
@@ -5165,7 +5173,7 @@ pub(crate) unsafe fn restamp_object_proto_id(obj: *mut crate::object::ObjectHead
 // ---------------------------------------------------------------------------
 
 /// The default prototype identity: the realm's `Object.prototype`.
-pub(crate) const PROTO_ID_DEFAULT: u64 = 0;
+pub(crate) const PROTO_ID_DEFAULT: u64 = perry_abi::facts::PROTO_ID_DEFAULT;
 /// A null [[Prototype]].
 pub(crate) const PROTO_ID_NULL: u64 = u64::MAX;
 const PROTO_ID_TAG_SHIFT: u32 = 62;
@@ -5809,6 +5817,8 @@ pub(crate) unsafe fn object_shape_descriptor(
 pub(crate) unsafe fn object_shape_record(
     obj: *const crate::object::ObjectHeader,
 ) -> Option<ShapeRecordRef> {
+    #[cfg(debug_assertions)]
+    super::static_shapes::debug_assert_static_row_born((object_shape_stamp(obj)).0);
     shape_record_of_receiver((object_shape_stamp(obj)).0)
 }
 

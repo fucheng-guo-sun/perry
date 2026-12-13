@@ -98,7 +98,7 @@ impl Model {
             return true;
         };
         let n = &self.nodes[k as usize];
-        n.dropped || !n.pts.is_empty() || n.prim & (prim::STR | prim::SYMBOL) != 0
+        n.dropped() || !n.pts.is_empty() || n.prim & (prim::STR | prim::SYMBOL) != 0
     }
 
     /// Record a write under `key` (`None`: a definition or prototype change
@@ -971,6 +971,8 @@ impl Model {
             key_value: None,
             proto_named: false,
             assign: false,
+            copy_define: false,
+            proto_checked: false,
             proto_of: None,
             in_loop: None,
             define_attrs: None,
@@ -993,6 +995,8 @@ impl Model {
             key_value: None,
             proto_named: false,
             assign: false,
+            copy_define: false,
+            proto_checked: false,
             proto_of: None,
             in_loop: None,
             define_attrs: None,

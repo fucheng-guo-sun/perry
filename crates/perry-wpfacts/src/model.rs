@@ -1643,9 +1643,11 @@ pub enum GuardWake {
 }
 
 mod node_constraints;
+mod node_vec;
 mod succ_list;
 pub use cons::*;
 pub use node_constraints::NodeConstraints;
+pub use node_vec::NodeVec;
 pub use succ_list::SuccList;
 pub mod range;
 pub use range::{Iv, RangeOp, Rg};
@@ -1694,6 +1696,17 @@ pub struct Node {
     /// `prim` has `prim::STR`. It only grows. `STRS_RUN` marks a set that
     /// may hold a String a rule made.
     pub strs: StrSet,
+    /// The strings last delivered along every out-edge (a pop whose
+    /// delivery carried STR, `solve_fixpoint`): each successor holds them,
+    /// so a later pop sends only the atoms gained since (`Model::strs_delta`).
+    pub strs_sent: StrSet,
+    /// `Model::strs_epoch` of the pop that delivered `strs_sent`.
+    pub strs_sent_at: u32,
+    /// `Model::strs_epoch` when the node's strings went from any string to
+    /// a finite set (a reflective one, `strs_join`), dropping the atoms it
+    /// held before; 0 when they never did. A finite node's atoms hold every
+    /// set it joined since then (`Model::join_strs_delta`).
+    pub strs_restart: u32,
     /// Rule SYM-ID (DECISIONS 243 (6)): the identities of the Symbols the
     /// node may hold (`StrSet` of symbol key atoms: `@@__perry_wk_<name>`,
     /// `@@__perry_sf_<s>`, `@@__perry_sy_<site>`): `STRS_NONE` without a
@@ -1702,10 +1715,6 @@ pub struct Node {
     pub syms: StrSet,
     pub succ: SuccList,
     pub cons: NodeConstraints,
-    /// A delivery left out a marker that reads as ⊤ here (DECISIONS 42):
-    /// this node no longer holds every value of its sources, so it never
-    /// takes a source's set by sharing (`copy_to`, `try_copy_delivery`).
-    pub dropped: bool,
     /// Successor set, once the list is long (exact edge dedup for hubs: a
     /// function's return node can be offered the same edge millions of
     /// times).
@@ -1715,9 +1724,6 @@ pub struct Node {
     /// read sites; only read rules apply to it, it never feeds a node that
     /// is not an observation node, and its effects are skipped.
     pub obs: bool,
-    /// A parameter node (an instance's, a function's): it holds its
-    /// argument marker in place of the markers that arrive (DECISIONS 44).
-    pub param: bool,
     /// The run this node belongs to (DECISIONS 44 (b)): an instance + 1, or
     /// `FN_RUN | f` for a function with one body for every call (another
     /// unit's function); 0: none. Its fresh slots, the field nodes of its
@@ -1727,36 +1733,23 @@ pub struct Node {
     /// No value leaves the node (no successor, its rules only use what it
     /// holds): a value entering it reaches no run (DECISIONS 44 (b)).
     pub sink: bool,
-    /// A parameter slot only the instance's calls write: its argument
-    /// marker is the caller's argument at each call's result
-    /// (DECISIONS 44 (b)).
-    pub rel: bool,
-    /// The result node of a run: what it returns of no parameter of the
-    /// run leaves through it as one marker (MRK, `Model::crosses`).
-    pub result: bool,
     /// The integer interval of the Numbers it holds (`range::Iv`).
     pub range: range::Iv,
     /// Growths of `range` so far (widening, `range::WIDEN_STEPS`).
     pub rsteps: u8,
-    /// Rule INT-OR-NAN (ECMA-262 7.1.4 ToNumber): some Number it holds may
-    /// be other than NaN, an infinity, `-0` or an integer in
-    /// `[-2^53, 2^53]`. Beside `range`: a node whose interval is top because
-    /// it may hold NaN (`++` of a function) keeps the fact that it holds no
-    /// fraction. Grows like `range`: a value copy carries it (`Rg::frac`),
-    /// any other Number arrival sets it, a rule's result takes it from the
-    /// rule only.
-    pub frac: bool,
     /// The code interval of the Strings it holds (`range::CHAR_ANY`: each
     /// is `""` or one code unit); ⊤ says nothing.
     pub crange: range::Iv,
     /// Growths of `crange` so far.
     pub csteps: u8,
-    /// One of its values can reach an int consumer (`demand::solve`).
-    pub int_demand: bool,
     /// The node's one-bit fields (`node_flags!` below): read and written
     /// through their accessors.
     flags: u32,
 }
+
+// The node record stays at 168 bytes (it is the solve's largest array).
+#[cfg(all(not(test), target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<Node>() == 168);
 
 /// One-bit fields of a node, stored as bits of `Node::flags`: `f()` reads
 /// one, `set_f(v)` writes it.
@@ -1838,6 +1831,30 @@ node_flags! {
     /// −0 tolerance: the node keeps its integer interval although it may
     /// hold `-0`, which no use observes (`zero_sign::solve`).
     16 zs_tol set_zs_tol;
+    /// Rule INT-OR-NAN (ECMA-262 7.1.4 ToNumber): some Number it holds may
+    /// be other than NaN, an infinity, `-0` or an integer in
+    /// `[-2^53, 2^53]`. Beside `range`: a node whose interval is top because
+    /// it may hold NaN (`++` of a function) keeps the fact that it holds no
+    /// fraction. Grows like `range`: a value copy carries it (`Rg::frac`),
+    /// any other Number arrival sets it, a rule's result takes it from the
+    /// rule only.
+    17 frac set_frac;
+    /// One of its values can reach an int consumer (`demand::solve`).
+    18 int_demand set_int_demand;
+    /// A delivery left out a marker that reads as ⊤ here (DECISIONS 42):
+    /// this node no longer holds every value of its sources, so it never
+    /// takes a source's set by sharing (`copy_to`, `try_copy_delivery`).
+    19 dropped set_dropped;
+    /// A parameter node (an instance's, a function's): it holds its
+    /// argument marker in place of the markers that arrive (DECISIONS 44).
+    20 param set_param;
+    /// A parameter slot only the instance's calls write: its argument
+    /// marker is the caller's argument at each call's result
+    /// (DECISIONS 44 (b)).
+    21 rel set_rel;
+    /// The result node of a run: what it returns of no parameter of the
+    /// run leaves through it as one marker (MRK, `Model::crosses`).
+    22 result set_result;
 }
 
 /// A store site: where, and whether it is a construction-phase writer for
@@ -1879,6 +1896,20 @@ pub struct StoreSite {
     /// Set(to, key, v, true), so a source own key `"__proto__"` runs the
     /// Object.prototype setter; a spread / rest copy defines (13.2.5.5).
     pub assign: bool,
+    /// An object spread or object rest copy (CopyDataProperties, ECMA-262
+    /// 7.3.25): each key is written by CreateDataPropertyOrThrow, a
+    /// [[DefineOwnProperty]] that calls no setter, the `__proto__` accessor
+    /// included (10.1.6.3): `Model::own_define_site`.
+    pub copy_define: bool,
+    /// DECISIONS 217 (OPT2): the compiled program checks this [[Set]]
+    /// site's key before the write: every site a [[Set]] node with a
+    /// non-literal key makes (`perry_hir::proto_key::checked_set_key`, set in
+    /// `Gen::expr` through `Gen::set_checked`), an `Object.assign` copy, a
+    /// dynamic `Reflect.set`. Without
+    /// `--allow-computed-proto-writes` such a site never stores under
+    /// `"__proto__"` (`Model::store_into`): the program stops first. Every
+    /// other site keeps the Node treatment.
+    pub proto_checked: bool,
     /// SKINROOT12: on the named store `D["__proto__"] = S["__proto__"]` of
     /// a same-key copy, the copy's site. That store runs into a receiver
     /// only when the copy's key may be `"__proto__"` there: when the copy's
@@ -1991,9 +2022,9 @@ pub struct Model {
     pub site_toks: FxHashMap<TmplId, Vec<Tok>>,
     pub tmpls: Vec<Template>,
     pub funcs: Vec<FuncInfo>,
-    pub nodes: Vec<Node>,
+    pub nodes: NodeVec<Node>,
     pub node_names: Vec<String>,
-    pub labels: Vec<&'static str>,
+    pub labels: NodeVec<&'static str>,
     /// Points-to entries ever inserted (work bound; see `max_pts`).
     pub pts_entries: u64,
     pub max_pts: u64,
@@ -2014,6 +2045,11 @@ pub struct Model {
     /// `json_key_optimistic`. NOT Node semantics: an assumption on the
     /// program's input data.
     pub optimistic_json_key: bool,
+    /// `FactsConfig::computed_proto_writes` (`--allow-computed-proto-writes`):
+    /// a computed or copied key may be `"__proto__"` as in Node. Off (the
+    /// default, DECISIONS 217): a `proto_checked` site never stores under
+    /// `"__proto__"`; the program checks it.
+    pub computed_proto_writes: bool,
     /// `FactsConfig::json_positions`: `JSON.parse` results are position
     /// classes (`solve::json_pos`); off, one token per parse.
     pub json_positions: bool,
@@ -2765,6 +2801,10 @@ pub struct Model {
     /// (`prune_late_escaped`, R-ESCLATE): that prune's work list, which it
     /// empties.
     pub late_esc: Vec<Tok>,
+    /// The nodes whose set holds ⊤, a bit per node (`set_top_holder`): the
+    /// late-escape prune's node list. ⊤ enters a set only in `add_tokens_s`
+    /// and `adopt_delivery`, and no set loses it.
+    pub top_holders: Vec<u64>,
     /// K3 census only (`PERRY_K3_CENSUS`): the function tokens each node
     /// lost beside ⊤ (`escaped_beside_top`), so the census still finds a
     /// method's home field after ⊤ covered it there. `None` otherwise.
@@ -2907,6 +2947,16 @@ pub struct Model {
     pub fallback_group_calls: FxHashMap<(Tok, bool), (NodeId, NodeId, NodeId, NodeId)>,
     /// Reused token buffers (no allocation per rule application).
     pub bufs: Vec<Vec<Tok>>,
+    /// Scratch of a pop (`solve_fixpoint`): the string atoms the node gained
+    /// since its last delivery (`Model::strs_delta`).
+    pub(crate) strs_scratch: Vec<Atom>,
+    /// Counts the pops that delivered strings (`solve_fixpoint`), stopping
+    /// at `u32::MAX` (then two events of one count are never ordered, and a
+    /// delivery takes the whole set): orders a node's restart
+    /// (`Node::strs_restart`) against a source's last delivery.
+    pub(crate) strs_epoch: u32,
+    /// The delivering source's `Node::strs_sent_at` during its pop.
+    pub(crate) strs_src_at: u32,
     /// The solve's interned points-to sets (`crate::pts::SetTable`).
     pub sets: crate::pts::SetTable,
     /// Scratch of `add_tokens`: the members new to the node, in arrival
@@ -4513,7 +4563,7 @@ pub struct Model {
     pub cur_fn: FnIdx,
     /// Owner of each node: the function whose body made it (`Gen::tmp`,
     /// `Gen::tok_node`, `Gen::local`), `NO_FN` for every other node.
-    pub node_fn: Vec<FnIdx>,
+    pub node_fn: NodeVec<FnIdx>,
     /// (node, function): a function references a node another function
     /// owns (a local, a parameter, or the enclosing `this` of an arrow).
     pub captures: crate::pts::FxHashSet<(NodeId, FnIdx)>,

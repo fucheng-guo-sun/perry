@@ -90,7 +90,7 @@ pub struct CompileArgs {
     /// Input TypeScript file
     pub input: PathBuf,
 
-    /// Output executable name
+    /// Output executable name, or a directory for web-runtime (default: dist)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -146,7 +146,7 @@ pub struct CompileArgs {
 
     /// Target platform: ios-simulator, ios, visionos-simulator, visionos,
     /// android, android-x86_64, ios-widget, ios-widget-simulator, watchos-widget,
-    /// watchos-widget-simulator, android-widget, wearos-tile, web, wasm,
+    /// watchos-widget-simulator, android-widget, wearos-tile, web, wasm, web-runtime,
     /// windows, windows-x86_64, windows-aarch64, linux (default: native host).
     /// See docs/src/cli/flags.md
     /// for the full target table.
@@ -447,6 +447,16 @@ pub struct CompileArgs {
     /// See `docs/src/cli/fast-math.md` for the full behavior contract.
     #[arg(long)]
     pub fast_math: bool,
+
+    /// Turn off the prototype-pollution assumption (DECISIONS 217): by
+    /// default perry assumes that a property write whose key is not the
+    /// literal `__proto__` (`o[k] = v`, a for-in or `Object.assign` copy,
+    /// `Reflect.set`) never has the key `"__proto__"`, and the program stops
+    /// with an error when one does. With this flag such a write sets the
+    /// prototype as in Node. Also settable via
+    /// `PERRY_ALLOW_COMPUTED_PROTO_WRITES=1`.
+    #[arg(long)]
+    pub allow_computed_proto_writes: bool,
 
     /// Control floating-point contraction separately from broad fast-math.
     /// `off` preserves independent multiply/add rounding. `on` and `fast`
@@ -816,6 +826,8 @@ pub struct CompilationContext {
     /// destructive Phase-2 ArkUI harvest (see `harmonyos_index_ets`) — UI
     /// is rendered declaratively from the emitted `.ets`, not via FFIs.
     pub needs_ui: bool,
+    /// Only a complete web-runtime HIR proof may discharge UI as a pattern producer.
+    pub(crate) web_dom_is_closed: bool,
     /// HarmonyOS Phase 2: ArkUI source harvested from the entry module's
     /// `App({body: ...})` call by `perry-codegen-arkts::emit_index_ets`.
     /// `Some(...)` means the link path can skip the perry-ui-* lib (UI
@@ -1197,7 +1209,7 @@ pub struct CompilationContext {
     /// elsewhere) silently iterates 0 times because the iterable's static
     /// type is unknown and the `SetValues`/`MapEntries` wrap is skipped at
     /// `lower_decl.rs:3737-3747`. See ECS demo-simple repro / #412.
-    pub cross_module_class_field_types: HashMap<String, Vec<(String, perry_hir::types::Type)>>,
+    pub cross_module_class_field_types: perry_hir::ImportedClassFields,
     /// #10848: program-wide union of built-in members the program replaces
     /// (`console.log = f`, `Object.defineProperty(Math, "max", …)`, …),
     /// scanned from each module's AST before it is lowered and installed on
@@ -1220,7 +1232,7 @@ pub struct CompilationContext {
     /// constructor writes as data fields when `x` is an inherited accessor
     /// from an imported superclass. Getter and setter names stay separate so
     /// imported accessors preserve their JavaScript descriptor capabilities.
-    pub cross_module_class_accessors: HashMap<String, perry_hir::ClassAccessorNames>,
+    pub cross_module_class_accessors: perry_hir::ImportedClassAccessors,
     /// Minimum Windows version for `--target windows` builds. One of `"7"`,
     /// `"8"`, `"10"`. `"10"` (default) means "no subsystem version suffix";
     /// `"7"` and `"8"` emit `,5.1` / `,6.02` on the linker `/SUBSYSTEM:` flag
@@ -1603,6 +1615,7 @@ impl CompilationContext {
             bun_platform: false,
             native_browser_code_type: None,
             needs_ui: false,
+            web_dom_is_closed: false,
             harmonyos_index_ets: None,
             needs_plugins: false,
             needs_stdlib: false,
@@ -1699,13 +1712,13 @@ impl CompilationContext {
             uses_upgrade_to_tls: false,
             uses_dns: false,
             needs_thread: false,
-            cross_module_class_field_types: HashMap::new(),
+            cross_module_class_field_types: Default::default(),
             patched_builtins: Default::default(),
             realm_reach: Default::default(),
             patched_builtins_lowered_modules: 0,
             patched_builtins_grew_after_lower: false,
             proto_census: Default::default(),
-            cross_module_class_accessors: HashMap::new(),
+            cross_module_class_accessors: Default::default(),
             min_windows_version: "10".to_string(),
             windows_subsystem: "auto".to_string(),
             entry_canonical: None,

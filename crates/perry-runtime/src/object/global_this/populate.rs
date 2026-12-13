@@ -376,6 +376,35 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
             }
             continue;
         }
+        if name == "Function" && owns_thread_entries {
+            // %Function% / %Function.prototype% are born on their own (a
+            // class value needs them without the realm global,
+            // `ensure_function_intrinsics`); the thread's realm global adopts
+            // them. A `vm`/eval realm births its own family below.
+            let _ = super::function_intrinsic::ensure_function_intrinsics();
+            let ctor = crate::array::intrinsic_constructor_addr_if_bound(declaration.identity);
+            if ctor != 0 {
+                let name_key = super::global_name_key(b"Function");
+                bind_global(singleton(), on_layout, name_key, crate::value::js_nanbox_pointer(ctor as i64), name.as_bytes(), super::super::PropertyAttrs::new(true, false, true));
+            }
+            continue;
+        }
+        if declaration.lazy && owns_thread_entries {
+            // A lazy family born before this realm global existed
+            // (`birth_without_realm_global`): the global adopts its
+            // constructor, so there is one per realm whichever side asks first.
+            let bound = crate::array::intrinsic_constructor_addr_if_bound(declaration.identity);
+            if bound != 0 {
+                if name == "Storage" {
+                    // The accessors bound ahead of `Storage` (below), also when
+                    // a storage read before the global birthed the family.
+                    crate::web_storage::install_global_accessors(singleton());
+                }
+                let name_key = super::global_name_key(name.as_bytes());
+                bind_global(singleton(), on_layout, name_key, crate::value::js_nanbox_pointer(bound as i64), name.as_bytes(), super::super::PropertyAttrs::new(true, false, true));
+                continue;
+            }
+        }
         let closure_ptr =
             super::super::global_this_tables::alloc_builtin_constructor(declaration.identity);
         if closure_ptr.is_null() {
@@ -388,23 +417,10 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         // thread (a `vm` context) births its families here, into its own
         // global, and never writes the thread's entries.
         let ctor_value = if declaration.lazy && owns_thread_entries {
-            crate::array::note_realm_intrinsic(declaration.identity, 0, closure_ptr as usize);
-            // Its declared statics are own keys its base Function shape does
-            // not list, and an interface child's parent constructor (a native
-            // error's `Error`) is linked only in its birth:
-            // FunctionDictionary, so no read site proves one of those keys
-            // absent (the read reaches the bag and births the family). `Iterator` declares none in the realm source, yet
-            // its birth installs `from` and `concat`.
-            let inherits_constructor = INTERFACE_PARENTS
-                .iter()
-                .any(|&(child, _, inherits)| inherits && child == name)
-                || is_native_error_subclass_constructor(name);
-            if !declaration.statics.is_empty() || inherits_constructor || name == "Iterator" {
-                unsafe { crate::closure::shape::closure_become_dictionary(closure_ptr.cast()) };
-            }
+            bind_lazy_constructor(declaration, closure_ptr);
             crate::value::js_nanbox_pointer(closure_ptr as i64)
         } else {
-            birth_family(declaration, closure_ptr, &singleton, &mut birth)
+            birth_family(declaration, closure_ptr, owns_thread_entries, &mut birth)
         };
         if phases == RealmPhases::Rest {
             // The replace-lock of a phase-B family prototype is set here,
@@ -663,7 +679,16 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         }
         let name_bytes = name.as_bytes();
         let name_key = super::global_name_key(name_bytes);
-        let ns_value = if matches!(name, "console" | "process") {
+        let early = if owns_thread_entries && realm_built_namespace(name).is_some() {
+            crate::array::realm_namespace_value(name)
+        } else {
+            f64::from_bits(crate::value::TAG_UNDEFINED)
+        };
+        let ns_value = if JSValue::from_bits(early.to_bits()).is_pointer() {
+            // Born before this realm global existed
+            // (`namespace_without_realm_global`): the global adopts it.
+            early
+        } else if matches!(name, "console" | "process") {
             // #6230: dynamic method calls on the namespace *value* (`const p =
             // process; p.exit(1)`, `process["exit"](1)`, dynamic `console.log`)
             // need the module's runtime dispatch bucket. It is NOT installed
@@ -674,12 +699,8 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
             // `js_install_global_value_surfaces` at every site that can yield
             // one of these values (see perry-codegen `global_value_installs`).
             js_create_native_module_namespace(name_bytes.as_ptr(), name_bytes.len())
-        } else if name == "Math" {
-            crate::value::js_nanbox_pointer(super::web_hooks::math_namespace() as i64)
-        } else if name == "JSON" {
-            crate::value::js_nanbox_pointer(super::web_hooks::json_namespace() as i64)
-        } else if name == "Reflect" {
-            crate::value::js_nanbox_pointer(super::web_hooks::reflect_namespace() as i64)
+        } else if let Some(create) = realm_built_namespace(name) {
+            crate::value::js_nanbox_pointer(create() as i64)
         } else if name == "WebAssembly" {
             super::global_this_webassembly::create_webassembly_namespace()
         } else {
@@ -856,7 +877,7 @@ fn populate_rows(singleton_at_entry: *mut ObjectHeader, phases: RealmPhases) {
         // ECMA-262 §23.2.3.33: `%TypedArray%.prototype.toString` must be the
         // same function object as `Array.prototype.toString`. Alias it now that
         // both the Array constructor and the TypedArray intrinsic are set up.
-        alias_typed_array_proto_to_string(singleton());
+        alias_typed_array_proto_to_string();
         // #10497: memoize the intrinsic prototype identities while every
         // `globalThis.<Builtin>` still names its intrinsic — before any user code
         // can reassign the writable `globalThis.Function`.
@@ -1085,19 +1106,20 @@ fn link_interface_parent(
 /// the constructor's own properties, the prototype's members and hooks, and
 /// the realm's [[Intrinsics]] entry. Returns the constructor value.
 // Once per family, compacted like the population that calls it. One instance
-// for both callers (the population and `birth_lazy_family`): the realm global
-// comes as `&dyn Fn`, so the body is not monomorphized per caller.
+// for every caller (the population, `birth_lazy_family`,
+// `ensure_function_intrinsics`). It reads nothing of the realm global.
 #[optimize(size)]
-fn birth_family(
+pub(super) fn birth_family(
     declaration: &BuiltinConstructorDeclaration,
     closure_ptr: *mut crate::closure::ClosureHeader,
-    singleton: &dyn Fn() -> *mut ObjectHeader,
+    thread_realm: bool,
     state: &mut FamilyBirthState,
 ) -> f64 {
     let name = declaration.name;
     // R-V: only the thread's realm writes the thread's [[Intrinsics]] entries
     // and its `Error` root; a `vm` realm's births stay in its own global.
-    let thread_realm = super::fetch_globals::is_thread_realm_global(singleton());
+    // The caller says which realm: `ensure_function_intrinsics` births the
+    // thread's Function family before its realm global exists.
     // The same gate for the noters this birth reaches without the realm
     // global (a prototype's declared instance layout, Array's values).
     let _realm_birth = crate::array::RealmBirthScope::enter(thread_realm);
@@ -1124,7 +1146,7 @@ fn birth_family(
         let built = crate::object::TYPED_ARRAY_INTRINSIC_PTR.load(Ordering::Acquire) == 0;
         state.typed_array_intrinsic_ctor = ensure_typed_array_intrinsic().0;
         if built {
-            alias_typed_array_proto_to_string(singleton());
+            alias_typed_array_proto_to_string();
         }
     }
     let typed_array_intrinsic_ctor = state.typed_array_intrinsic_ctor;
@@ -1160,7 +1182,7 @@ fn birth_family(
             crate::realm_decl! { birth crate::object::layout_desc::alloc_layout_prototype(
                 crate::object::runtime_layouts::FUNCTION_PROTOTYPE::desc(),
                 0,
-            ); realm { Function.prototype, members = { length = 0.0, attrs = configurable; name = "", attrs = configurable; constructor; apply; bind; call; toString; arguments = accessor(get = "Function.prototype.arguments.<get>", set = "Function.prototype.arguments.<set>"); caller = accessor(get = "Function.prototype.caller.<get>", set = "Function.prototype.caller.<set>"); [Symbol.hasInstance], attrs = writable | enumerable | configurable; }; } }
+            ); realm { Function.prototype, members = { length = 0.0, attrs = configurable; name = "", attrs = configurable; constructor; apply; bind; call; toString; arguments = accessor(get = "Function.prototype.arguments.<get>", set = "Function.prototype.arguments.<set>"); caller = accessor(get = "Function.prototype.caller.<get>", set = "Function.prototype.caller.<set>"); [Symbol.hasInstance], attrs = none; }; } }
         }
     } else if name == "Iterator" {
         crate::object::iterator_ctor::iterator_prototype_object()
@@ -1305,7 +1327,9 @@ fn birth_family(
             // SAFETY: as above; runtime layouts name it by this serial.
             unsafe { crate::object::builtin_proto::seal_runtime_prototype(proto_obj, serial) };
         }
-        if name == "Function" {
+        // The thread realm only (R-V): a vm realm publishing its own here made
+        // every later class value of the program link to the vm Function.prototype.
+        if name == "Function" && thread_realm {
             crate::closure::shape::FUNCTION_PROTOTYPE_PTR
                 .store(proto_obj as i64, std::sync::atomic::Ordering::Release);
         }
@@ -1540,6 +1564,155 @@ fn unwind_in_birth_for_test(declaration: &BuiltinConstructorDeclaration, late: b
 /// constructor yet (realm setup itself).
 #[cold]
 #[inline(never)]
+/// The thread realm's unborn `lazy` constructor `closure_ptr`, bound as
+/// realm setup binds it: the realm's [[Intrinsics]] entry holds it (prototype
+/// half 0) until `birth_lazy_family` births the rest. Run under the caller's
+/// no-move window (the entry is the root; `closure_ptr` is held raw).
+fn bind_lazy_constructor(
+    declaration: &BuiltinConstructorDeclaration,
+    closure_ptr: *mut crate::closure::ClosureHeader,
+) {
+    let name = declaration.name;
+    crate::array::note_realm_intrinsic(declaration.identity, 0, closure_ptr as usize);
+    // Its declared statics are own keys its base Function shape does
+    // not list, and an interface child's parent constructor (a native
+    // error's `Error`) is linked only in its birth:
+    // FunctionDictionary, so no read site proves one of those keys
+    // absent (the read reaches the bag and births the family). `Iterator` declares none in the realm source, yet
+    // its birth installs `from` and `concat`.
+    let inherits_constructor = INTERFACE_PARENTS
+        .iter()
+        .any(|&(child, _, inherits)| inherits && child == name)
+        || is_native_error_subclass_constructor(name);
+    if !declaration.statics.is_empty() || inherits_constructor || name == "Iterator" {
+        unsafe { crate::closure::shape::closure_become_dictionary(closure_ptr.cast()) };
+    }
+}
+
+/// Can `declaration`'s family be born while this thread has no realm global?
+/// A `lazy` family whose birth reads nothing of that global: not one whose
+/// members come from outside (`external`), not a phase-B family (its phase
+/// is the complete realm), not `Number` (it aliases the global
+/// `parseFloat`/`parseInt`), and not an interface child (it links to its
+/// parent's constructor as the global bound it). `Array` and the typed-array
+/// kinds qualify: `%TypedArray%.prototype.toString` is aliased from the
+/// realm's `%Array.prototype%` entry, never through the global.
+fn born_without_realm_global(declaration: &BuiltinConstructorDeclaration) -> bool {
+    let name = declaration.name;
+    declaration.lazy
+        && !declaration.external
+        && !declaration.phase_b
+        && name != "Number"
+        && !INTERFACE_PARENTS.iter().any(|&(child, _, _)| child == name)
+}
+
+/// A family with its own birth point, born for an intrinsic read that comes
+/// before this thread's realm global exists, instead of all of realm phase A:
+/// `%Function%` (`ensure_function_intrinsics`) and every lazy family whose
+/// birth needs nothing of the global ([`born_without_realm_global`]; the
+/// first regex literal births `%RegExp%` alone). Its constructor is bound as
+/// setup binds it ([`bind_lazy_constructor`]) and [`birth_lazy_family`] births
+/// the rest; the realm global, when it is built, adopts the constructor
+/// (`populate_rows`). False for any other family: the caller builds the realm.
+pub(crate) fn birth_without_realm_global(
+    identity: crate::object::BuiltinConstructorIdentity,
+) -> bool {
+    if bind_without_realm_global(identity) == 0 {
+        return false;
+    }
+    if identity.declaration().name != "Function" {
+        birth_lazy_family(identity);
+    }
+    true
+}
+
+/// The constructor half of [`birth_without_realm_global`]: the family's
+/// constructor bound as realm phase A binds it, and nothing else (the rest
+/// is born at the first ask for its prototype, as after phase A). Its
+/// address, or 0 for a family without its own birth point. The answer of a
+/// compiled read of the family's global before the realm global exists
+/// (`js_global_unbuilt_get`); the global, when built, adopts it.
+pub(crate) fn bind_without_realm_global(
+    identity: crate::object::BuiltinConstructorIdentity,
+) -> usize {
+    let declaration = identity.declaration();
+    if declaration.name == "Function" {
+        let _ = super::function_intrinsic::ensure_function_intrinsics();
+        return crate::array::intrinsic_constructor_addr_if_bound(identity);
+    }
+    if !born_without_realm_global(declaration) {
+        return 0;
+    }
+    // As for %Object% and %Function%: this birth can precede js_gc_init.
+    crate::gc::ensure_gc_initialized();
+    // The [[Prototype]] of its constructor and of its prototype, born first.
+    let _ = super::function_intrinsic::ensure_function_intrinsics();
+    if crate::array::intrinsic_constructor_addr_if_bound(identity) == 0 {
+        let _no_move = crate::gc::GcSuppressScope::new();
+        let _realm = crate::snap_census::realm_build();
+        crate::object::own_override::as_builtin_definition(|| {
+            let ctor = super::super::global_this_tables::alloc_builtin_constructor(identity);
+            if !ctor.is_null() {
+                bind_lazy_constructor(declaration, ctor);
+            }
+        });
+    }
+    crate::array::intrinsic_constructor_addr_if_bound(identity)
+}
+
+/// A namespace a compiled read of its global births before the realm global
+/// exists: a phase-A namespace object the realm builds itself (`Math`,
+/// `JSON`, `Reflect`), not a node module's namespace (`console`, `process`,
+/// installed by the read's own installer) and not a phase-B one. Built as
+/// the population builds it and noted in the realm's namespace cell (a GC
+/// root); the global, when built, adopts it. Its address, or 0.
+pub(crate) fn namespace_without_realm_global(name: &str) -> usize {
+    const IN_REST: u64 = super::phase_rows::rest_mask(GLOBAL_THIS_BUILTIN_NAMESPACES);
+    let Some(index) = GLOBAL_THIS_BUILTIN_NAMESPACES.iter().position(|n| *n == name) else {
+        return 0;
+    };
+    if IN_REST & (1 << index) != 0 {
+        return 0;
+    }
+    let existing = crate::array::realm_namespace_value(name);
+    if JSValue::from_bits(existing.to_bits()).is_pointer() {
+        return (existing.to_bits() & crate::value::POINTER_MASK) as usize;
+    }
+    let Some(create) = realm_built_namespace(name) else {
+        return 0;
+    };
+    crate::gc::ensure_gc_initialized();
+    let _ = super::function_intrinsic::ensure_function_intrinsics();
+    {
+        let _no_move = crate::gc::GcSuppressScope::new();
+        let _realm = crate::snap_census::realm_build();
+        let _thread_realm = crate::array::RealmBirthScope::enter(true);
+        let ns = crate::object::own_override::as_builtin_definition(create);
+        if !ns.is_null() {
+            crate::array::note_realm_namespace(name, ns as usize);
+        }
+    }
+    // Read back from the cell: the collection the closed window owes may
+    // have moved it.
+    let born = crate::array::realm_namespace_value(name);
+    if JSValue::from_bits(born.to_bits()).is_pointer() {
+        (born.to_bits() & crate::value::POINTER_MASK) as usize
+    } else {
+        0
+    }
+}
+
+/// The realm's own builder of the namespace `name` (the population's
+/// branch), `None` for a namespace whose value is not the realm's object.
+fn realm_built_namespace(name: &str) -> Option<fn() -> *mut ObjectHeader> {
+    match name {
+        "Math" => Some(super::web_hooks::math_namespace),
+        "JSON" => Some(super::web_hooks::json_namespace),
+        "Reflect" => Some(super::web_hooks::reflect_namespace),
+        _ => None,
+    }
+}
+
 pub(crate) fn birth_lazy_family(identity: crate::object::BuiltinConstructorIdentity) {
     let declaration = identity.declaration();
     debug_assert!(declaration.lazy && !matches!(declaration.name, "Object" | "Function"));
@@ -1594,7 +1767,12 @@ fn birth_lazy_family_trapped(
     // never the host's `globalThis` (a birth there would be another realm's
     // under R-V and record nothing: born again at every observation).
     let global = fetch_globals::thread_realm_global();
-    debug_assert!(!global.is_null(), "a bound constructor without its realm");
+    // Null only for a family born before its realm global
+    // (`birth_without_realm_global`), whose birth reads none of it.
+    debug_assert!(
+        !global.is_null() || born_without_realm_global(declaration),
+        "a bound constructor without its realm"
+    );
     let mut state = FamilyBirthState::of_bound_realm();
     // Outside the trap, so that they close on a throw too: the builtin
     // definition flag and the birth's realm (`birth_family` enters its own).
@@ -1604,7 +1782,7 @@ fn birth_lazy_family_trapped(
             birth_family(
                 declaration,
                 ctor as *mut crate::closure::ClosureHeader,
-                &|| global,
+                true,
                 &mut state,
             );
             // The rest of a complete birth, once (R-BIRTH-COMPLETE): the
@@ -1616,7 +1794,7 @@ fn birth_lazy_family_trapped(
             let proto = crate::array::intrinsic_prototype_addr_if_bound(identity);
             crate::array::note_prototype_addr_row(identity, proto);
             if declaration.name == "Array" {
-                alias_typed_array_proto_to_string(global);
+                alias_typed_array_proto_to_string();
             }
             if declaration.name == "Number" {
                 alias_number_statics_at_birth();
@@ -1767,7 +1945,7 @@ fn unborn_lazy_identity(
 // Inlined into its callers (the population's two copies, and `%TypedArray%`'s
 // late build), as it was when the population was its only caller.
 #[inline(always)]
-pub(super) fn alias_typed_array_proto_to_string(_singleton_at_entry: *mut ObjectHeader) {
+pub(super) fn alias_typed_array_proto_to_string() {
     let ta_proto_addr = crate::object::TYPED_ARRAY_INTRINSIC_PROTO_PTR.load(Ordering::Acquire);
     if ta_proto_addr == 0 {
         return;

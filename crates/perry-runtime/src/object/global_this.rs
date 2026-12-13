@@ -79,6 +79,8 @@ pub(crate) mod host_reflect_intrinsics;
 pub(crate) mod host_regexp_intrinsics;
 #[cfg(feature = "native-host-objects")]
 pub(crate) mod host_string_intrinsics;
+mod function_intrinsic;
+pub(crate) use function_intrinsic::ensure_function_intrinsics;
 mod object_intrinsic;
 pub(super) mod phase_rows;
 mod populate;
@@ -212,7 +214,7 @@ pub(crate) use object_intrinsic::{
     object_prototype_intrinsic_bits,
 };
 pub(crate) use populate::{
-    birth_lazy_family, birth_unborn_family_of, default_prepare_stack_trace_func_ptr,
+    birth_lazy_family, birth_unborn_family_of, birth_without_realm_global, bind_without_realm_global, namespace_without_realm_global, default_prepare_stack_trace_func_ptr,
     populate_global_this_builtins, populate_realm_core, populate_realm_rest,
     is_unborn_lazy_constructor, scan_error_constructor_root_mut, unborn_declared_statics_of, RealmPhases,
     ERROR_CONSTRUCTOR_PTR,

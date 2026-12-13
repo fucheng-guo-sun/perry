@@ -391,6 +391,7 @@ mod regex_track_build;
 mod regexp_chain_methods;
 mod regexp_exec;
 mod registry_prefix_runs;
+mod req_names;
 mod require_literal_runs;
 mod respget1;
 mod respjson1;
@@ -512,6 +513,18 @@ pub(crate) fn fixture_source_path(name: &str) -> String {
 
 fn facts(src: &str) -> ProgramFacts {
     facts_with(src, FactsConfig::default())
+}
+
+/// `facts` with `--allow-computed-proto-writes` (DECISIONS 217): a computed or
+/// copied key may run the `__proto__` setter, as in Node.
+fn facts_allow_proto(src: &str) -> ProgramFacts {
+    facts_with(
+        src,
+        FactsConfig {
+            computed_proto_writes: true,
+            ..FactsConfig::default()
+        },
+    )
 }
 
 fn facts_with(src: &str, mut cfg: FactsConfig) -> ProgramFacts {
@@ -2019,6 +2032,8 @@ mod prim_call;
 mod prim_recv;
 mod proto_recv;
 mod proto_set_own;
+mod spread_proto_define;
+mod computed_proto_writes;
 mod r6next;
 mod r9birth1;
 mod r9birth2;
