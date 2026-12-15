@@ -2354,11 +2354,9 @@ pub unsafe extern "C-unwind" fn js_declared_map_get(receiver: f64, key: f64) -> 
         ) && !crate::object::cell_meta::builtin_cell_has_own_key_or_proto(
             raw as usize,
             crate::gc::GC_TYPE_MAP,
-        )
-            && crate::object::builtin_proto::pristine(
-                crate::object::builtin_proto::BuiltinProto::Map,
-            )
-        {
+        ) && crate::object::builtin_proto::pristine(
+            crate::object::builtin_proto::BuiltinProto::Map,
+        ) {
             return map_get_resolved(raw, key);
         }
     }
@@ -3210,21 +3208,33 @@ pub(crate) fn map_init_iterable(map: *mut MapHeader, value: f64) -> *mut MapHead
     let value_handle = scope.root_nanbox_f64(value);
     let map_handle = scope.root_raw_mut_ptr(map);
 
-    let adder = crate::collection_iter::require_callable(
-        map_handle.with_mut_ptr::<MapHeader, _>(|map| {
-            crate::collection_iter::constructor_adder(
-                "set",
-                crate::value::js_nanbox_pointer(map as i64),
-            )
-        }),
-        "Map.prototype.set",
+    // R-UNBORN-CALL: an unborn `%Map.prototype%` holds its declared `set`,
+    // which runs natively below; no `Get`, so no birth.
+    let declared = crate::collection_iter::constructor_adder_declared(
+        crate::object::BuiltinConstructorIdentity::Map,
+        map_handle.get_raw_mut_ptr::<MapHeader>() as usize,
+        b"set",
     );
+    let adder = if declared {
+        f64::from_bits(crate::value::TAG_UNDEFINED)
+    } else {
+        crate::collection_iter::require_callable(
+            map_handle.with_mut_ptr::<MapHeader, _>(|map| {
+                crate::collection_iter::constructor_adder(
+                    "set",
+                    crate::value::js_nanbox_pointer(map as i64),
+                )
+            }),
+            "Map.prototype.set",
+        )
+    };
     let adder = crate::collection_iter::normalize_callable_value(adder);
     let adder_handle = scope.root_nanbox_f64(adder);
 
     fn add_entry(
         map_handle: crate::gc::RuntimeHandle<'_>,
         adder_handle: crate::gc::RuntimeHandle<'_>,
+        declared: bool,
         entry: f64,
         iter_to_close: Option<f64>,
     ) {
@@ -3241,7 +3251,7 @@ pub(crate) fn map_init_iterable(map: *mut MapHeader, value: f64) -> *mut MapHead
             let args = [key, val];
             let adder = adder_handle.get_nanbox_f64();
             let map = map_handle.get_raw_mut_ptr::<MapHeader>();
-            if crate::object::is_builtin_map_set_value(adder) {
+            if declared || crate::object::is_builtin_map_set_value(adder) {
                 crate::map::js_map_set(map, key, val);
                 f64::from_bits(crate::value::TAG_UNDEFINED)
             } else {
@@ -3278,7 +3288,7 @@ pub(crate) fn map_init_iterable(map: *mut MapHeader, value: f64) -> *mut MapHead
                             as *const crate::array::ArrayHeader;
                         crate::array::js_array_get_f64(arr, i)
                     };
-                    add_entry(map_handle, adder_handle, entry, None);
+                    add_entry(map_handle, adder_handle, declared, entry, None);
                 }
             }
             map_handle.get_raw_mut_ptr::<MapHeader>()
@@ -3294,7 +3304,7 @@ pub(crate) fn map_init_iterable(map: *mut MapHeader, value: f64) -> *mut MapHead
                 let Some(entry) = next else {
                     break;
                 };
-                add_entry(map_handle, adder_handle, entry, Some(iter));
+                add_entry(map_handle, adder_handle, declared, entry, Some(iter));
             }
             map_handle.get_raw_mut_ptr::<MapHeader>()
         }

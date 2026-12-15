@@ -23,6 +23,7 @@ mod event_loop;
 use event_loop::emit_event_loop_liveness;
 
 mod async_module;
+mod folded_owners;
 mod module_frame;
 mod module_init;
 mod ns_populate;
@@ -961,7 +962,10 @@ pub(super) fn compile_module_entry(
             // the candidate inits and captures their module values, then
             // exits; otherwise it returns at once.
             if cteval {
-                blk.call_void("js_cteval_enter", &[(PTR, &format!("@{}", super::cteval::RUNNER))]);
+                blk.call_void(
+                    "js_cteval_enter",
+                    &[(PTR, &format!("@{}", super::cteval::RUNNER))],
+                );
             }
             if snap_image {
                 let a = crate::stubs::SNAP_TLS_ANCHORS.map(|n| format!("@{n}"));
@@ -1123,6 +1127,7 @@ pub(super) fn compile_module_entry(
             program_has_worker: cross_module.program_has_worker,
             program_has_tla: cross_module.program_has_tla,
             program_may_register_loader_hooks: cross_module.program_may_register_loader_hooks,
+            performance_now_is_clock: cross_module.performance_now_is_clock,
             program_has_thread_agents: cross_module.program_has_thread_agents,
             func: main,
             module_slug: crate::expr::native_region_slug(strings.module_prefix()),

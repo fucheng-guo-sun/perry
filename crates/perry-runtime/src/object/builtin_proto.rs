@@ -784,18 +784,23 @@ unsafe fn locked_violation(
     };
     // The one decision (`perry_abi::lock::refuses`) with the key's class: an
     // image position is `Image`, a key that is not own `Absent`, and
-    // `constructor` `Constructor` in either case (owner ruling 2026-11-03).
-    // The key text is built only when the class alone would be refused.
+    // `constructor` `Constructor` in either case (owner ruling 2026-11-03);
+    // `"__proto__"` that is not own `Proto` (G1, owner 2026-12-13). The key
+    // text is built only when the class alone, or a key that is not own
+    // spelled `__proto__`, would be refused.
     let decide = |class: LockKey,
                   m: LockMutation,
                   text: &dyn Fn() -> String,
                   wrap: fn(String) -> Violation| {
-        if !refuses(holder, class, m) {
+        let not_own = class == LockKey::Absent;
+        if !refuses(holder, class, m) && !(not_own && refuses(holder, LockKey::Proto, m)) {
             return None;
         }
         let k = text();
         let class = if k == ".constructor" {
             LockKey::Constructor
+        } else if not_own && k == ".__proto__" {
+            LockKey::Proto
         } else {
             class
         };
@@ -845,7 +850,10 @@ unsafe fn locked_violation(
             &|| key_text(key),
             Violation::Add,
         ),
-        Mutation::Stamp(published) if refuses(holder, LockKey::Absent, LockMutation::Add) => {
+        Mutation::Stamp(published)
+            if refuses(holder, LockKey::Absent, LockMutation::Add)
+                || refuses(holder, LockKey::Proto, LockMutation::Add) =>
+        {
             let k = stamped_add(obj, keys, published)?;
             decide(
                 LockKey::Absent,
@@ -1536,6 +1544,15 @@ unsafe fn select_and_call(
     call_builtin: bool,
     refresh: Option<(&mut f64, &mut [f64])>,
 ) -> Option<f64> {
+    // R-UNBORN-CALL: a receiver whose `Get` would birth an unborn declared
+    // prototype only to select its builtin method runs that builtin natively
+    // (no `Get`, no birth, no code run: `recv` and `args` are unchanged).
+    if !call_builtin
+        && holder.to_bits() == this.to_bits()
+        && super::typed_array_chain::unborn_chain_builtin_method(this, name)
+    {
+        return None;
+    }
     let scope = crate::gc::RuntimeHandleScope::new();
     let this_h = scope.root_nanbox_f64(this);
     let original: &[f64] = if argc > 0 && !args.is_null() {

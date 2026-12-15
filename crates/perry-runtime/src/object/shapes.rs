@@ -111,15 +111,10 @@ pub(crate) use shapes_evaluation_brand::{
     evaluation_copy_birth_edges, evaluation_holder_slot, object_evaluation_brand,
     prepare_evaluation_holder, stamp_evaluation_holder, EVALUATION_HOLDER_BRAND,
 };
-#[path = "shapes_worker_seed.rs"]
-mod shapes_worker_seed;
 #[path = "shapes_seed_records.rs"]
 mod shapes_seed_records;
-#[cfg(test)]
-pub(crate) use shapes_seed_records::{with_seed_record_sabotage, SeedRecordSabotage};
-pub(crate) use shapes_seed_records::birth_seed_records;
-#[cfg(test)]
-pub(crate) use shapes_seed_records::born_seed_record_differs;
+#[path = "shapes_worker_seed.rs"]
+mod shapes_worker_seed;
 #[cfg(test)]
 pub(crate) use shapes_prototype::clear_class_identity_words;
 #[cfg(any(test, debug_assertions))]
@@ -128,6 +123,11 @@ pub(crate) use shapes_prototype::{
     identity_prototype_word, identity_word_slot, identity_word_slot_in, note_full_trace_begin,
     proto_id_carries_word, prune_dead_shape_prototypes, shape_prototype_word, write_identity_word,
 };
+pub(crate) use shapes_seed_records::birth_seed_records;
+#[cfg(test)]
+pub(crate) use shapes_seed_records::born_seed_record_differs;
+#[cfg(test)]
+pub(crate) use shapes_seed_records::{with_seed_record_sabotage, SeedRecordSabotage};
 #[path = "shapes_store_kind.rs"]
 pub(crate) mod store_kind;
 use crate::codegen_abi::{LayoutWord, ShapeId};
@@ -442,6 +442,23 @@ impl ShapeDescriptor {
 pub(crate) struct ShapeRecordRef(std::ptr::NonNull<ShapeRecord>);
 
 impl ShapeRecordRef {
+    /// See [`ShapeRecord::holds_no_minor_edge`] (R-LEAF-NO-SCAN).
+    #[inline(always)]
+    pub(crate) fn holds_no_minor_edge(self, copy_young: bool) -> bool {
+        // SAFETY: a live slab record (type docs).
+        unsafe { (*self.0.as_ptr()).holds_no_minor_edge(copy_young) }
+    }
+
+    /// Does a minor's shape-table root visit this record's keys word
+    /// (`family_has_root_carrier`'s gate: an old carrier or a cache or
+    /// external owner)?
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn keys_rooted_by_minor_table(self) -> bool {
+        // SAFETY: a live slab record (type docs).
+        let record = unsafe { &*self.0.as_ptr() };
+        record.has(RECORD_FLAG_OLD_CARRIER) || record.cache_carrier()
+    }
+
     /// See [`ShapeRecord::proves_no_function_method_keys`].
     #[inline(always)]
     pub(crate) fn proves_no_function_method_keys(self) -> bool {
@@ -3056,6 +3073,46 @@ pub(crate) unsafe fn stamp_key_add_shape_id_with_carrier_note(
     stamp_object_shape_id_with_carrier_note_impl(obj, id, Publish::KeyAdd(key))
 }
 
+/// Every store of a nonzero ShapeId into a receiver's header word calls this
+/// right after the store, the funnel included (`stamp_object_shape_id_with_
+/// carrier_note_impl`); a raw stamp that does not names its reason where it
+/// stores (keyless record, static external record, the receiver's own word).
+///
+/// During an incremental full's mark the table holds the stamped shape's keys
+/// array only weakly, and a receiver emits its keys edge only when it is
+/// traced. One traced before this stamp, or born marked (every birth during
+/// the mark), is never traced again, so the keys array could be swept while
+/// the receiver still names it. The stamp logs the keys slot like a dropped
+/// word, so this cycle shades the array. One relaxed load when no cycle marks.
+// Out of line: 23 call sites, several inside inlined funnels. Inlining the
+// test cost ~23 KB of .text over the AWFY binaries (register spills around
+// the cold call); the call costs a few instructions per stamp (measured
+// within +-0.1% Ir).
+#[inline(never)]
+pub(crate) unsafe fn log_stamped_shape_keys(id: u32) {
+    if crate::gc::satb_marking() {
+        log_stamped_shape_keys_marking(id);
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn log_stamped_shape_keys_marking(id: u32) {
+    if let Some(record) = shape_record_of_receiver(id) {
+        crate::gc::satb_pre_store(record.keys_slot());
+    }
+}
+
+/// A raw birth stamp that logs nothing because its record has no keys array:
+/// the site's own keyless predicate decided it, checked here in debug builds.
+#[inline(always)]
+pub(crate) fn debug_assert_keyless_stamp(id: u32) {
+    debug_assert!(
+        shape_record_of_receiver(id).is_none_or(|record| record.keys() == 0),
+        "a raw stamp that does not log names a keyed record: {id:#x}"
+    );
+}
+
 /// How a stamp publishes the layout word's shadow bit.
 #[derive(Clone, Copy)]
 enum Publish {
@@ -3116,16 +3173,7 @@ unsafe fn stamp_object_shape_id_with_carrier_note_impl(
     if marked {
         crate::object::proto_validity::note_marked_object_shape_stamped(obj as usize);
     }
-    // An incremental full's mark: the table holds the new shape's keys array
-    // only weakly, and a young receiver emits the edge only when it is traced.
-    // One traced before this stamp, or born marked, never is again, so the
-    // keys array could be swept while the receiver still names it. Log it
-    // like a dropped word so this cycle shades it.
-    if crate::gc::satb_marking()
-        && let Some(record) = shape_record_of_receiver(id.0)
-    {
-        crate::gc::satb_pre_store(record.keys_slot());
-    }
+    log_stamped_shape_keys(id.0);
     if !crate::arena::pointer_in_nursery(obj as usize) {
         // The header store above made `obj` the carrier of `id`.
         let record = shape_record_of_receiver((id).0);
@@ -3137,6 +3185,9 @@ unsafe fn stamp_object_shape_id_with_carrier_note_impl(
         if let Some(record) = record {
             note_shape_carrier_candidate(record.keys());
         }
+        // A program image cell is a root of a full trace only while
+        // remembered: one on a record that needs a carrier is remembered.
+        crate::gc::image_cells::note_program_cell_restamped(obj as usize);
     }
     // Charter step 3 (R6): every publication is checked in debug builds and
     // under `shape-fact-audit`; compiled out otherwise.
@@ -4019,9 +4070,15 @@ unsafe fn install_cached_object_shape_version_impl(
             Some(key) => super::shadow::publish_key_add_word(obj, previous, target_shape_id, key).0,
             None => super::shadow::publish_word(obj, previous, target_shape_id).0,
         };
+        // The cache carrier roots the record from the next trace on, not in a
+        // mark already past its root scans.
+        log_stamped_shape_keys(target_shape_id.0);
         if marked {
             crate::object::proto_validity::note_marked_object_shape_stamped(obj as usize);
         }
+        // The cache roots the record, but a program image cell still owes
+        // the full trace its visit (`gc::image_cells::root_cells`).
+        crate::gc::image_cells::note_program_cell_restamped(obj as usize);
     } else if let Some(key) = added_key {
         stamp_key_add_shape_id_with_carrier_note(obj, target_shape_id, key);
     } else {

@@ -255,12 +255,15 @@ unsafe fn report_disagreement(obj: *const ObjectHeader) -> ! {
 /// `obj` is a live shaped `ObjectHeader`; `id` names a live descriptor.
 unsafe fn stamp_twin(obj: *mut ObjectHeader, id: LayoutWord) {
     (*obj).parent_class_id = crate::object::layout_desc::carry_shadow((*obj).parent_class_id, id).0;
+    super::log_stamped_shape_keys(id.0);
     if !crate::arena::pointer_in_nursery(obj as usize) {
         let record = shape_record_of_receiver((id).0);
         super::note_old_generation_carrier(record);
         if let Some(record) = record {
             super::note_shape_carrier_candidate(record.keys());
         }
+        // As the funnel: a program image cell on this record is remembered.
+        crate::gc::image_cells::note_program_cell_restamped(obj as usize);
     }
 }
 

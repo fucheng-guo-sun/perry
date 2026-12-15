@@ -18,7 +18,7 @@ pub(crate) use driver::build_optimized_libs;
 pub(crate) use features::{
     auto_optimized_cross_features, gc_collector_diagnostics_requested, gc_diagnostics_requested,
     gc_instruments_requested, gc_trace_requested, hot_diag_requested,
-    instrumented_variant_requested, variant_archive_name,
+    instrumented_variant_requested, links_perf_hooks, variant_archive_name,
 };
 pub(crate) use wrapper_libs::links_better_sqlite3;
 
@@ -27,18 +27,111 @@ pub(crate) use paths::android_global_dynamic_tls_rustflag;
 #[cfg(test)]
 mod tests;
 
+// The `perry/ui` names the closed-DOM proof admits. Each lowers to a DOM import
+// or a runtime binding that reaches no JSON parser and no pattern compiler.
+#[cfg(feature = "target-wasi")]
+const WEB_DOM_CONSTRUCTORS: &[&str] = &[
+    "App",
+    "VStack",
+    "HStack",
+    "Text",
+    "Button",
+    "State",
+    "Spacer",
+    "Divider",
+    "Toggle",
+    "Slider",
+    "TextField",
+    "Picker",
+    "ProgressView",
+    "Section",
+    "ZStack",
+    "ScrollView",
+    "SecureField",
+    "TextArea",
+    "ImageSymbol",
+    "VStackWithInsets",
+    "HStackWithInsets",
+    "LazyVStack",
+    "NavStack",
+    "SplitView",
+    "ImageFile",
+];
+#[cfg(feature = "target-wasi")]
+const WEB_DOM_FUNCTIONS: &[&str] = &[
+    "stateOnChange",
+    "stateBindTextNumeric",
+    "stateBindTextfield",
+    "stateBindVisibility",
+    "textSetString",
+    "textSetColor",
+    "textSetFontFamily",
+    "textSetFontSize",
+    "textSetFontWeight",
+    "widgetAddChild",
+    "widgetSetBackgroundColor",
+    "widgetSetBorderColor",
+    "widgetSetBorderWidth",
+    "setCornerRadius",
+    "setPadding",
+    "widgetSetEdgeInsets",
+    "widgetSetEnabled",
+    "widgetSetHidden",
+    "widgetSetMaxWidth",
+    "widgetSetOpacity",
+    "widgetSetShadow",
+    "widgetSetTooltip",
+    "pickerAddItem",
+    "scrollviewSetChild",
+    "scrollViewSetChild",
+    "widgetSetWidth",
+    "widgetSetHeight",
+    "widgetSetBackgroundGradient",
+    "buttonSetBordered",
+    "textSetDecoration",
+    "widgetAddChildAt",
+    "widgetRemoveChild",
+    "widgetReorderChild",
+    "widgetClearChildren",
+    "widgetAddOverlay",
+    "widgetSetOverlayFrame",
+    "widgetMatchParentWidth",
+    "widgetMatchParentHeight",
+    "widgetSetHugging",
+    "stackSetAlignment",
+    "stackSetDistribution",
+    "stackSetDetachesHidden",
+    "splitViewAddChild",
+    "navstackPush",
+    "navstackPop",
+    "lazyvstackUpdate",
+    "widgetAnimateOpacity",
+    "widgetAnimatePosition",
+    "widgetSetAccessibilityLabel",
+    "textSetSelectable",
+    "textSetWraps",
+    "textSetLetterSpacing",
+    "textSetLineHeight",
+    "textSetNumberOfLines",
+    "textSetTextAlignment",
+    "textfieldSetBorderless",
+    "textfieldSetBackgroundColor",
+    "textfieldSetTextColor",
+    "textfieldSetFontSize",
+    "buttonSetTitle",
+    "buttonSetTextColor",
+    "buttonSetContentTintColor",
+    "buttonSetImage",
+    "buttonSetImagePosition",
+    "imageSetSize",
+    "imageSetTint",
+];
+
 /// A closed DOM program can only render values and invoke its own callbacks.
 /// An import check alone misses computed reads and calls inside those callbacks.
 #[cfg(feature = "target-wasi")]
 pub(super) fn web_dom_is_closed(ctx: &CompilationContext) -> bool {
     use perry_hir::{BinaryOp, Expr, ImportSpecifier, Module, ModuleKind, Stmt};
-
-    fn widget(name: &str) -> bool {
-        matches!(
-            name,
-            "App" | "VStack" | "HStack" | "Text" | "Button" | "State"
-        )
-    }
 
     fn body(module: &Module, stmts: &[Stmt], depth: usize) -> bool {
         stmts.iter().all(|stmt| match stmt {
@@ -61,8 +154,10 @@ pub(super) fn web_dom_is_closed(ctx: &CompilationContext) -> bool {
             | Expr::Bool(_)
             | Expr::LocalGet(_) => true,
             Expr::Array(items, _) => items.iter().all(child),
+            // Coercion runs only the closed program's own methods.
+            Expr::TemplateStringCoerce(operand) => child(operand),
             Expr::Binary {
-                op: BinaryOp::Add,
+                op: BinaryOp::Add | BinaryOp::Sub,
                 left,
                 right,
                 ..
@@ -83,8 +178,8 @@ pub(super) fn web_dom_is_closed(ctx: &CompilationContext) -> bool {
                 module == "perry/ui"
                     && match object {
                         None => {
-                            widget(method)
-                                || matches!(method.as_str(), "stateOnChange" | "textSetString")
+                            WEB_DOM_CONSTRUCTORS.contains(&method.as_str())
+                                || WEB_DOM_FUNCTIONS.contains(&method.as_str())
                         }
                         Some(receiver) => {
                             matches!(method.as_str(), "value" | "set") && child(receiver)
@@ -142,9 +237,11 @@ pub(super) fn web_dom_is_closed(ctx: &CompilationContext) -> bool {
                 && !import.is_dynamic_target
                 && !import.is_deferred_require
                 && !import.specifiers.is_empty()
-                && import.specifiers.iter().all(
-                    |s| matches!(s, ImportSpecifier::Named { imported, .. } if widget(imported)),
-                )
+                && import.specifiers.iter().all(|s| {
+                    matches!(s, ImportSpecifier::Named { imported, .. }
+                        if WEB_DOM_CONSTRUCTORS.contains(&imported.as_str())
+                            || WEB_DOM_FUNCTIONS.contains(&imported.as_str()))
+                })
         })
         && module.functions.is_empty()
         && module.extern_funcs.is_empty()

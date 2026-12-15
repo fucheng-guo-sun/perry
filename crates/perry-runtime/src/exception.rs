@@ -200,6 +200,29 @@ pub fn trap<R>(f: impl FnOnce() -> R) -> Option<R> {
     trap_with::<false, R, _>(f)
 }
 
+/// Run a callback fired from the event loop (a timer, frame, watcher or
+/// child-process event) the way Node does: a throw out of `f` is raised as
+/// `process` `'uncaughtException'` and the loop goes on. The uncaught path
+/// runs under the next `trap`, so a throw out of that listener lands here
+/// again; that throw ends the process (exit 7), so the loop runs at most twice.
+pub(crate) fn with_uncaught_trap<F: FnOnce()>(f: F) {
+    let mut f = Some(f);
+    loop {
+        let completed = trap(|| {
+            if let Some(f) = f.take() {
+                f();
+            } else {
+                let exc = js_get_exception();
+                js_clear_exception();
+                crate::os_hook_slots::emit_process_uncaught_exception(exc);
+            }
+        });
+        if completed.is_some() {
+            break;
+        }
+    }
+}
+
 fn trap_with<const BASE: bool, R, F: FnOnce() -> R>(f: F) -> Option<R> {
     struct Ctx<F, R> {
         f: Option<F>,
@@ -661,10 +684,11 @@ pub(crate) unsafe fn string_header_to_string(ptr: *const crate::string::StringHe
 /// collapsed one arm of an A/B (ZOD-NOTES §3, fixed in #7993). A new knob does
 /// not get to repeat that.
 fn emit_uncaught_backtrace() {
-    let on = matches!(
-        std::env::var("PERRY_UNCAUGHT_BACKTRACE").ok().as_deref(),
-        Some("1") | Some("on") | Some("true")
-    );
+    let on = cfg!(perry_diagnostics)
+        && matches!(
+            std::env::var("PERRY_UNCAUGHT_BACKTRACE").ok().as_deref(),
+            Some("1") | Some("on") | Some("true")
+        );
     if !on {
         return;
     }

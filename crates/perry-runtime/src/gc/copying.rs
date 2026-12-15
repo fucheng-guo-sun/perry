@@ -44,11 +44,23 @@ pub(super) struct MinorHeap {
     /// `restore_surviving_dirty_coverage`) can only insert nothing, and are
     /// skipped. `debug_assert_no_remembering_possible` re-derives the premise at
     /// runtime in debug builds.
+    ///
+    /// R-PROBE-DISCARDS: the second premise is a cycle that never commits. A
+    /// bounded probe always rolls back (finished under its cap or at it), so
+    /// no entry it could create is kept, and every remembered bit it reads
+    /// must still be there for its retry. With young-large objects in use it
+    /// could create entries (old to young-large edges); it skips them all the
+    /// same, and it reads the bits without consuming them. The retry decides
+    /// its own remembering from scratch.
     pub(super) skip_remembering: bool,
     /// R-ENTER-OLD-LIVE (TRIGFULL1): this minor runs inside an open budgeted
     /// full whose mark births objects coloured, so a promoted copy keeps the
     /// mark the minor gave it (see `OpenFullScan`). Read once at the start.
     pub(super) open_full_colour: bool,
+    /// R-LEAF-NO-SCAN may leave leaf objects unqueued: neither a full trace
+    /// (whose walk notes every carrier) nor a layout-scan trace (which counts
+    /// every slot) is in progress. Read once at the start.
+    pub(super) skip_leaves: bool,
 }
 
 /// One copying minor: the shared [`MinorHeap`] and the state of the worker
@@ -96,6 +108,14 @@ pub(super) struct CopyingNurseryCollector<const PAR: bool = false> {
     pub(super) sticky: StickyRememberedSet,
     pub(super) stats: CopyingNurseryTraceStats,
     pub(super) live_from_bytes: usize,
+    /// R-PROBE-BOUNDED: the byte cap of a bounded probe
+    /// (`promote_in_place::bounded_probe_cap_bytes`), `usize::MAX` on every
+    /// other minor. The probe is the promoting cycle's own mark; once
+    /// `live_from_bytes` reaches the cap it has proven what the untraced
+    /// promotion needs to know (the cohort is not dying), so the drain and
+    /// the remembered walk stop and the cycle rolls back (see
+    /// [`Self::probe_capped`]).
+    pub(super) probe_cap: usize,
     /// `PERRY_GC_DIAG=1`: per-minor survival attribution (gc/survival_diag.rs).
     pub(super) survival: Option<Box<super::survival_diag::SurvivalDiag>>,
     /// Weak target slots (WeakRef referent / WeakMap-WeakSet entry key /
@@ -205,6 +225,8 @@ impl CopyingNurseryCollector {
                 skip_remembering: false,
                 open_full_colour: super::minor_in_cycle::active()
                     && super::gc_birth_extra_flags() & GC_FLAG_MARKED != 0,
+                skip_leaves: !super::full_trace::full_trace_active()
+                    && !super::telemetry::layout_scan_trace_active(),
             },
             worklist: Vec::with_capacity(estimate),
             scan_from: 0,
@@ -224,6 +246,7 @@ impl CopyingNurseryCollector {
                 ..CopyingNurseryTraceStats::default()
             },
             live_from_bytes: 0,
+            probe_cap: usize::MAX,
             survival: (DIAGNOSTICS && crate::gc::gc_diag_enabled())
                 .then(|| Box::new(super::survival_diag::SurvivalDiag::new())),
             weak_slots: Vec::new(),
@@ -409,7 +432,7 @@ impl<const PAR: bool> CopyingNurseryCollector<PAR> {
                     let flags = crate::gc::mark_state::flags_in(bits, ptr.header);
                     if flags & GC_FLAG_MARKED == 0 && !super::pin::pinned_counts_as_marked(flags) {
                         crate::gc::mark_state::set_marked_in(bits, ptr.header);
-                        self.queue_child_scan::<DIAGNOSTICS>(ptr.header);
+                        self.queue_child_scan::<DIAGNOSTICS>(ptr.header, false);
                         self.marked_headers.push(ptr.header);
                     } else if flags & GC_FLAG_MARKED != 0
                         && !matches!(ptr.kind, CopyingPointerKind::YoungLarge)
@@ -420,7 +443,7 @@ impl<const PAR: bool> CopyingNurseryCollector<PAR> {
                     {
                         // Marked by the open full, not by this minor: see
                         // `OpenFullScan`.
-                        self.queue_child_scan::<DIAGNOSTICS>(ptr.header);
+                        self.queue_child_scan::<DIAGNOSTICS>(ptr.header, false);
                     }
                 }
                 addr
@@ -469,7 +492,7 @@ impl<const PAR: bool> CopyingNurseryCollector<PAR> {
         if flags & GC_FLAG_MARKED == 0 {
             crate::gc::mark_state::set_marked_in(bits, header);
             let total = (*header).size as usize;
-            self.queue_child_scan::<DIAGNOSTICS>(header);
+            self.queue_child_scan::<DIAGNOSTICS>(header, false);
             #[cfg(perry_gc_instruments)]
             if DIAGNOSTICS {
                 super::diagnostic_hooks::life_reached(user, user);
@@ -635,7 +658,7 @@ impl<const PAR: bool> CopyingNurseryCollector<PAR> {
         // survivor: `clear_marks` walks it, so a header missing from it carries
         // GC_FLAG_MARKED past the end of the cycle and reads as live to the
         // next full sweep. Only the worklist push is skipped.
-        self.queue_child_scan::<DIAGNOSTICS>(new_header);
+        self.queue_child_scan::<DIAGNOSTICS>(new_header, !promote);
         #[cfg(perry_gc_instruments)]
         if DIAGNOSTICS {
             super::diagnostic_hooks::life_reached(old_user as usize, new_user as usize);
@@ -737,7 +760,9 @@ impl<const PAR: bool> CopyingNurseryCollector<PAR> {
         if super::pin::copying_walk_phase() == Some("remembered_set") {
             TEST_WALK_DRAINS.with(|n| n.set(n.get() + 1));
         }
-        while self.scan_from < self.worklist.len() {
+        // A capped probe stops here: the rest of its grey list is rolled back
+        // unscanned with the marks (R-PROBE-BOUNDED).
+        while self.scan_from < self.worklist.len() && !self.probe_capped() {
             if let Some(&ahead) = self
                 .worklist
                 .get(self.scan_from + super::prefetch::PREFETCH_DISTANCE)
@@ -764,6 +789,9 @@ impl<const PAR: bool> CopyingNurseryCollector<PAR> {
     pub(super) unsafe fn drain<const DIAGNOSTICS: bool>(&mut self) {
         loop {
             self.drain_grey::<DIAGNOSTICS>();
+            if self.probe_capped() {
+                break;
+            }
             let before = self.reached_objects();
             self.shade_ephemerons::<DIAGNOSTICS>();
             if self.worklist.is_empty() && before == self.reached_objects() {
@@ -832,6 +860,13 @@ impl<const PAR: bool> CopyingNurseryCollector<PAR> {
         }
     }
 
+    /// R-PROBE-BOUNDED: has this cycle's bounded probe marked its cap? Never
+    /// true on a cycle that is not a probe (`probe_cap` is `usize::MAX`).
+    #[inline(always)]
+    pub(super) fn probe_capped(&self) -> bool {
+        self.live_from_bytes >= self.probe_cap
+    }
+
     /// Clear every mark this minor set. Objects marked in place (few) one
     /// by one; copies and in-place promoted blocks by address range
     /// (R-RANGE-CLEAR): one bitmap word per 512 bytes of copies instead of a
@@ -869,7 +904,11 @@ impl<const PAR: bool> CopyingNurseryCollector<PAR> {
             let mut below_tams = 0usize;
             for &(start, end) in &coloured {
                 let tams = crate::arena::MarkBits::of(start).tams();
-                below_tams += if tams == 0 { end } else { tams.clamp(start, end) } - start;
+                below_tams += if tams == 0 {
+                    end
+                } else {
+                    tams.clamp(start, end)
+                } - start;
             }
             super::barrier::note_cycle_old_bit_birth_bytes(below_tams);
         }
@@ -964,6 +1003,62 @@ thread_local! {
     /// trace with young-large containers in use.
     pub(in crate::gc) static OPEN_JUDGED_SABOTAGED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Sabotage for the R-PROBE-BOUNDED fixtures: `NO_PROBE` skips the probe
+    /// (an untraced promotion on faith, as before the rule), `UNCAPPED` runs
+    /// it without a cap.
+    pub(in crate::gc) static BOUNDED_PROBE_SABOTAGE: std::cell::Cell<u8> =
+        const { std::cell::Cell::new(0) };
+}
+/// Sabotage for the R-PROBE-BOUNDED fixtures: a bounded probe's rollback keeps
+/// its marks. Always false outside tests.
+#[inline(always)]
+fn probe_rollback_keeps_marks(bounded_probe: bool) -> bool {
+    #[cfg(test)]
+    {
+        bounded_probe
+            && BOUNDED_PROBE_SABOTAGE.with(std::cell::Cell::get)
+                == bounded_probe_sabotage::KEEP_MARKS
+    }
+    #[cfg(not(test))]
+    {
+        let _ = bounded_probe;
+        false
+    }
+}
+
+#[cfg(test)]
+fn probe_sabotage() -> u8 {
+    BOUNDED_PROBE_SABOTAGE.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(in crate::gc) mod bounded_probe_sabotage {
+    pub(in crate::gc) const NO_PROBE: u8 = 1;
+    pub(in crate::gc) const UNCAPPED: u8 = 2;
+    /// The probe's rollback keeps its marks.
+    pub(in crate::gc) const KEEP_MARKS: u8 = 3;
+    /// R-PROBE-DISCARDS: the probe remembers as a committing cycle does
+    /// (records entries, consumes bits) when young-large objects are in use.
+    pub(in crate::gc) const PROBE_REMEMBERS: u8 = 4;
+    /// R-PROBE-DISCARDS: the probe also requires the commit terms (no young
+    /// large bytes, no young store holder), as before the rule.
+    pub(in crate::gc) const COMMIT_TERMS: u8 = 5;
+    /// R-PROBE-DISCARDS: the probe drops the opener term.
+    pub(in crate::gc) const NO_OPENER_TERM: u8 = 6;
+
+    /// Arms one sabotage on this thread until dropped.
+    pub(in crate::gc) struct Guard;
+    impl Guard {
+        pub(in crate::gc) fn arm(sabotage: u8) -> Self {
+            super::BOUNDED_PROBE_SABOTAGE.with(|c| c.set(sabotage));
+            Guard
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            super::BOUNDED_PROBE_SABOTAGE.with(|c| c.set(0));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1373,11 +1468,18 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
     // The parent probe has the same rollback obligations as the first-cycle
     // attempt: no malloc payloads or young native-buffer owners, no instrument
     // requiring movement, and no previous rollback in this collection.
-    let can_speculate = may_speculate
-        && young_large_bytes == 0
+    // R-PROBE-DISCARDS: those terms are of two kinds. `can_roll_back` holds
+    // what any attempt needs to be undone: no previous rollback, no malloc
+    // payload, no instrument requiring movement. The other two are commit
+    // terms: a kept speculation needs remembering for young-large objects
+    // (`skip_remembering`), and would carry dead store holders into old-gen.
+    // A speculation that may commit needs both kinds; one that never commits
+    // (the bounded probe) needs only the first.
+    let can_roll_back = may_speculate
         && ptrs.malloc_registry_empty_at_start
-        && !crate::arena::young_owned_stores_may_exist()
         && untraced_promotion_instrument_veto::<DIAGNOSTICS>().is_none();
+    let can_speculate =
+        can_roll_back && young_large_bytes == 0 && !crate::arena::young_owned_stores_may_exist();
     let speculate_first_cycle = can_speculate && super::should_attempt_first_cycle_promotion();
     let speculate_parent_probe = can_speculate
         && !super::should_promote_young_in_place()
@@ -1394,7 +1496,44 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
     let promote_on_reading = super::should_promote_young_in_place() && !measure_after_untraced;
     let speculate_after_untraced =
         can_speculate && measure_after_untraced && super::should_promote_young_in_place();
-    let speculate = speculate_first_cycle || speculate_parent_probe || speculate_after_untraced;
+    // R-PROBE-BOUNDED: a cycle that would promote untraced first probes, where
+    // it can roll back. The untraced path only has to rule out a dying cohort,
+    // and a dying cohort is exactly one whose mark from the roots and the
+    // remembered set ends under a small cap; a live one reaches the cap after
+    // a small, bounded fraction of a full trace. So the probe marks up to the
+    // cap: finished under it, the cohort is measured (the predictor is fed and
+    // the cycle evacuates); at the cap, it rolls back and promotes untraced as
+    // before. The gates are the untraced binding's below: `can_roll_back`
+    // holds the malloc registry and the instrument veto, the opener term is
+    // `opener_must_judge` (such a cycle is traced anyway, and the untraced
+    // retry after a capped probe would be refused), and the reading that
+    // admits `promote_on_reading` is the one `should_promote_young_untraced`
+    // reads. R-PROBE-DISCARDS: the probe never commits, so it carries no
+    // commit term. Young-large objects and young store holders do not stop
+    // it: it records and consumes nothing (`skip_remembering`), and a dead
+    // holder is finalized by the retry, after the rollback point. Exclusive
+    // with the other probes: those need no reading, a reading below the
+    // promotion threshold, or a spent run.
+    let probe_opener_term = !(opens_full && young_large_bytes != 0);
+    #[cfg(test)]
+    let probe_opener_term =
+        probe_opener_term || probe_sabotage() == bounded_probe_sabotage::NO_OPENER_TERM;
+    let speculate_bounded_probe = can_roll_back
+        && probe_opener_term
+        && promote_on_reading
+        && !crate::weakref::weak_target_holders_allocated()
+        && super::should_promote_young_untraced();
+    #[cfg(test)]
+    let speculate_bounded_probe = speculate_bounded_probe
+        && match probe_sabotage() {
+            bounded_probe_sabotage::NO_PROBE => false,
+            bounded_probe_sabotage::COMMIT_TERMS => can_speculate,
+            _ => true,
+        };
+    let speculate = speculate_first_cycle
+        || speculate_parent_probe
+        || speculate_after_untraced
+        || speculate_bounded_probe;
     let promotion_phase_start = PhaseDiag::start(&phase_diag);
     let promotion = if promote_on_reading || speculate {
         crate::arena::retag_young_for_in_place_promotion(speculate)
@@ -1411,6 +1550,13 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
     // holes; the scope lists the last extent's rest when the minor ends.
     let _promotion_extent = super::old_free::PromotionExtentScope::open();
     let mut collector = CopyingNurseryCollector::<false>::new::<DIAGNOSTICS>(ptrs);
+    if speculate_bounded_probe && promoting_in_place {
+        collector.probe_cap = super::bounded_probe_cap_bytes(from_space_bytes);
+        #[cfg(test)]
+        if BOUNDED_PROBE_SABOTAGE.with(std::cell::Cell::get) == bounded_probe_sabotage::UNCAPPED {
+            collector.probe_cap = usize::MAX;
+        }
+    }
     collector.stats.eligible = true;
     collector.stats.fallback_reason = CopiedMinorFallbackReason::None;
     collector.stats.malloc_sweep_due = malloc_sweep_due;
@@ -1423,9 +1569,15 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
     collector.stats.first_cycle_promotion_attempted = speculate_first_cycle || first_cycle_rollback;
     collector.stats.first_cycle_promotion_rolled_back = first_cycle_rollback;
     collector.stats.in_place_promoted_blocks = promotion.block_count();
-    // See `CopyingNurseryCollector::skip_remembering` for the proof.
+    // See `CopyingNurseryCollector::skip_remembering` for the proof: no entry
+    // can be created (no young large object), or none is kept (R-PROBE-DISCARDS:
+    // the bounded probe never commits).
+    let probe_discards = speculate_bounded_probe;
+    #[cfg(test)]
+    let probe_discards =
+        probe_discards && probe_sabotage() != bounded_probe_sabotage::PROBE_REMEMBERS;
     collector.heap.skip_remembering = promoting_in_place
-        && young_large_bytes == 0
+        && (young_large_bytes == 0 || probe_discards)
         && collector.heap.ptrs.malloc_registry_empty_at_start;
     if collector.heap.skip_remembering {
         debug_assert_no_remembering_possible();
@@ -1646,12 +1798,15 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
     let mut remembered_entries = 0usize;
     let mut remembered_slots = 0usize;
     let mut rem_diag = RememberedWalkDiag::default();
-    if !untraced {
+    if !untraced && !collector.probe_capped() {
         let _phase = super::pin::CopyingWalkPhaseGuard::enter("remembered_set");
         let remembered_stats = scan_remembered_dirty_slots_copying::<DIAGNOSTICS>(
             &snapshot,
             Some(&mut dirty_scan_covered),
             |slot, header, external, stats| unsafe {
+                if collector.probe_capped() {
+                    return;
+                }
                 if let Some(d) = collector.survival.as_mut().filter(|_| DIAGNOSTICS) {
                     d.remembered_parent_type = (*header).obj_type;
                 }
@@ -1678,6 +1833,9 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
         // drain on its own (an ordered `rdtsc` that waits for the walk's
         // in-flight child loads) and made the minors after a full slower.
         let bit_slots = visit_minor_remembered_slots(consume, |bits, slot| unsafe {
+            if collector.probe_capped() {
+                return;
+            }
             if DIAGNOSTICS {
                 rem_diag.record(&collector.heap.ptrs, slot);
             }
@@ -1707,6 +1865,28 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
     super::tenuring::note_fixed_cost_drain(drain_started);
     if let Some(diag) = phase_diag.as_mut().filter(|_| DIAGNOSTICS) {
         diag.record(Phase::CopyEvacuation, copy_phase_start);
+    }
+    // R-PROBE-BOUNDED: the probe reached its cap, which proves the cohort is
+    // not dying. Roll back exactly as the decision point below does (the
+    // retag and the minor's own marks are the whole commitment; every other
+    // step so far is a no-op on a promoting cycle, see there), and let the
+    // retry promote untraced: it cannot speculate, so it takes the untraced
+    // branch on the same reading. Nothing is measured, so nothing is fed.
+    if collector.probe_capped() {
+        super::note_bounded_probe(true, collector.live_from_bytes);
+        if DIAGNOSTICS && crate::gc::gc_diag_enabled() {
+            eprintln!(
+                "[gc-bounded-probe] capped=true young_bytes={} cap_bytes={} marked_bytes={}",
+                from_space_bytes, collector.probe_cap, collector.live_from_bytes
+            );
+        }
+        if !probe_rollback_keeps_marks(true) {
+            unsafe {
+                collector.clear_marks();
+            }
+        }
+        crate::arena::undo_in_place_promotion_retag(&promotion);
+        return CopiedMinorAttempt::ProbeCapped;
     }
     let rewrite_root_scan_phase_start = PhaseDiag::start(&phase_diag);
     {
@@ -1853,7 +2033,11 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
     // attempting) means no remembered-set entry was created or consumed.
     // `remembered_set_clear()` and the from-space reset are both below here.
     if speculate && promoting_in_place {
-        let holds_up = if speculate_first_cycle {
+        // A bounded probe that finished under its cap measured a dying cohort:
+        // it never keeps the promotion.
+        let holds_up = if speculate_bounded_probe {
+            false
+        } else if speculate_first_cycle {
             super::first_cycle_promotion_holds_up(from_space_bytes, collector.live_from_bytes)
         } else {
             super::parent_probe_promotion_holds_up(from_space_bytes, collector.live_from_bytes)
@@ -1872,11 +2056,23 @@ pub(super) fn run_copied_minor_attempt<const DIAGNOSTICS: bool>(
             // cohort was waiting for; record it before the retry decides, or the
             // retry reads the stale ratio and promotes this young generation
             // anyway.
-            if speculate_after_untraced {
+            // The bounded probe's finished mark is the same kind of measurement.
+            if speculate_after_untraced || speculate_bounded_probe {
                 super::note_young_survival(from_space_bytes, collector.live_from_bytes);
             }
-            unsafe {
-                collector.clear_marks();
+            if speculate_bounded_probe {
+                super::note_bounded_probe(false, collector.live_from_bytes);
+                if DIAGNOSTICS && crate::gc::gc_diag_enabled() {
+                    eprintln!(
+                        "[gc-bounded-probe] capped=false young_bytes={} cap_bytes={} marked_bytes={}",
+                        from_space_bytes, collector.probe_cap, collector.live_from_bytes
+                    );
+                }
+            }
+            if !probe_rollback_keeps_marks(speculate_bounded_probe) {
+                unsafe {
+                    collector.clear_marks();
+                }
             }
             crate::arena::undo_in_place_promotion_retag(&promotion);
             return CopiedMinorAttempt::RolledBack;

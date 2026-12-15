@@ -58,16 +58,19 @@ pub(super) fn write_object(
 }
 
 /// R-SEED-IMAGE P3: emit the seed image (`perry_abi::PerrySeedImageV1`) in
-/// the seed unit, `Some(verify)`, only for a native executable with a
-/// permanent image: a dylib's weak image symbol could resolve to another
-/// image's in its host, and a wasm runtime keeps the computed link. A
-/// dynamic-layout image has no seed unit at all.
+/// the seed unit, `Some(verify)`, only for a native executable or staticlib
+/// with a permanent image: a dylib's weak image symbol could resolve to
+/// another image's in its host, and a wasm runtime keeps the computed link. A
+/// dynamic-layout image has no seed unit at all. SEEDSHAPE1: a staticlib host
+/// links the seed unit already (it defines the `perry_static_seeds` the
+/// layout image names, so even as an archive member it is pulled), and its
+/// image then replaces the runtime's weak fallback; no extra object.
 fn seed_image(args: &CompileArgs, target: &Option<String>) -> Option<bool> {
     let wasm = target
         .as_deref()
         .is_some_and(|t| t.starts_with("wasm") || t.contains("wasi"));
     if wasm
-        || args.output_type != "executable"
+        || !matches!(args.output_type.as_str(), "executable" | "staticlib")
         || !perry_codegen::CompileOptions::image_is_permanent(
             &args.output_type,
             args.unloadable_image,
@@ -87,17 +90,20 @@ fn seed_image_verify() -> bool {
 /// R-SEED-IMAGE P2: the program's atom image object (`perry_codegen::stubs::
 /// atom_image_ll`), from the key records the program's objects define: every
 /// object here is in the link, so the image covers exactly those records. Only
-/// for an executable with a permanent image: a dylib's weak image symbol could
-/// resolve to another image's in its host. Any object the scan cannot read
-/// leaves the program without an image (the runtime then computes its table).
+/// for an executable or a staticlib with a permanent image (SEEDEXT1: the host
+/// links a staticlib's image as an object of its own): a dylib's weak
+/// image symbol could resolve to another image's in its host. Any object the
+/// scan cannot read leaves the program without an image (the runtime then
+/// computes its table).
 ///
 /// SEEDLINK S1: the image also carries the first agent's atom slot array,
 /// sized for every atom birth tables: the one-character strings, the entries,
 /// and every other atom spelling the `perry_atoms` records of the program's
 /// objects and of `runtime_archives` (the archives the link resolves the
-/// runtime from) define, each spelling once ([`AtomCensus`]). Without a
-/// readable archive there is no slot array (birth places the image into a
-/// table of its own, as before).
+/// runtime from) define, each spelling once ([`AtomCensus`]). Its rows are
+/// the runtime's atom table entries, laid out as those archives say
+/// (SEEDEXT1). Without a readable archive that says it there is no slot array
+/// (birth places the image into a table of its own, as before).
 pub(super) fn write_atom_image(
     args: &CompileArgs,
     obj_paths: &[PathBuf],
@@ -108,7 +114,7 @@ pub(super) fn write_atom_image(
 ) -> Result<Option<PathBuf>> {
     use object::{Object, ObjectSymbol};
     if dynamic_layouts
-        || args.output_type != "executable"
+        || !matches!(args.output_type.as_str(), "executable" | "staticlib")
         || !perry_codegen::CompileOptions::image_is_permanent(
             &args.output_type,
             args.unloadable_image,
@@ -140,9 +146,23 @@ pub(super) fn write_atom_image(
         return Ok(None);
     }
     let verify = seed_image_verify();
-    let bound = census.add_archives(runtime_archives).then(|| census.atoms_beyond(&keys));
-    let bytes =
-        perry_codegen::stubs::generate_atom_image_object(&keys, verify, bound, target.as_deref())?;
+    let runtime_atoms = census
+        .add_archives(runtime_archives)
+        .then(|| census.entry_layout())
+        .flatten()
+        .map(
+            |(entry_bytes, entry_align)| perry_codegen::stubs::RuntimeAtoms {
+                bound: census.atoms_beyond(&keys),
+                entry_bytes,
+                entry_align,
+            },
+        );
+    let bytes = perry_codegen::stubs::generate_atom_image_object(
+        &keys,
+        verify,
+        runtime_atoms,
+        target.as_deref(),
+    )?;
     let path = object_output_dir.join("_perry_atom_image.o");
     fs::write(&path, &bytes)?;
     Ok(Some(path))
@@ -160,6 +180,9 @@ struct AtomCensus {
     /// Spellings, and `\u{1}` + the name of a record named otherwise.
     spellings: std::collections::HashSet<Vec<u8>>,
     unnamed: usize,
+    /// SEEDEXT1: each distinct atom table entry layout (size, alignment) a
+    /// runtime archive exports (`perry_abi::ATOM_ENTRY_LAYOUT_SYMBOL`).
+    entry_layouts: std::collections::BTreeSet<(u32, u32)>,
 }
 
 impl AtomCensus {
@@ -168,11 +191,16 @@ impl AtomCensus {
     fn add_object<'d, R: object::ReadRef<'d>>(&mut self, file: &object::File<'d, R>) {
         use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
         let mut records = std::collections::HashMap::new();
-        for section in file
-            .sections()
-            .filter(|s| matches!(s.name(), Ok("perry_atoms" | "__perry_atoms" | ".perryatm$m")))
-        {
-            records.insert(section.index(), (section.size() / perry_abi::STATIC_ATOM_RECORD_BYTES, 0u64));
+        for section in file.sections().filter(|s| {
+            matches!(
+                s.name(),
+                Ok("perry_atoms" | "__perry_atoms" | ".perryatm$m")
+            )
+        }) {
+            records.insert(
+                section.index(),
+                (section.size() / perry_abi::STATIC_ATOM_RECORD_BYTES, 0u64),
+            );
         }
         if records.is_empty() {
             return;
@@ -191,7 +219,10 @@ impl AtomCensus {
                 continue;
             }
             *named += 1;
-            let bare = name.strip_prefix('_').filter(|n| n.starts_with("perry_atom_")).unwrap_or(name);
+            let bare = name
+                .strip_prefix('_')
+                .filter(|n| n.starts_with("perry_atom_"))
+                .unwrap_or(name);
             match bare.strip_prefix("perry_atom_").and_then(hex_spelling) {
                 Some(spelling) if spelling.len() > 1 => {
                     self.spellings.insert(spelling);
@@ -224,6 +255,9 @@ impl AtomCensus {
                 continue;
             };
             read_any = true;
+            if let Some(layout) = entry_layout_in(&data, &members) {
+                self.entry_layouts.insert(layout);
+            }
             for member in members.members().flatten() {
                 let (offset, size) = member.file_range();
                 if !seen.insert((member.name().to_vec(), size)) {
@@ -237,6 +271,17 @@ impl AtomCensus {
         read_any
     }
 
+    /// The runtime's atom table entry layout: the one every archive that
+    /// exports one agrees on. None without one, or when two disagree (the link
+    /// would hold two runtimes: no slot array then).
+    fn entry_layout(&self) -> Option<(u32, u32)> {
+        let mut layouts = self.entry_layouts.iter();
+        match (layouts.next(), layouts.next()) {
+            (Some(&layout), None) => Some(layout),
+            _ => None,
+        }
+    }
+
     /// The atoms counted here that are not among the image's entries (the
     /// spellings of `keys` longer than one byte).
     fn atoms_beyond(&self, keys: &std::collections::BTreeSet<(bool, Vec<u8>)>) -> usize {
@@ -248,6 +293,42 @@ impl AtomCensus {
             .len();
         self.spellings.len() - covered + self.unnamed
     }
+}
+
+/// SEEDEXT1: the atom table entry layout an archive's runtime exports: the
+/// two `u32` (size, alignment) of `perry_abi::ATOM_ENTRY_LAYOUT_SYMBOL`, read
+/// from the member the archive's symbol index names (Mach-O and 32-bit COFF
+/// spell it with a leading `_`). None when the archive does not define it.
+fn entry_layout_in<'d>(
+    data: &'d object::ReadCache<fs::File>,
+    archive: &object::read::archive::ArchiveFile<'d, &'d object::ReadCache<fs::File>>,
+) -> Option<(u32, u32)> {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    let wanted = perry_abi::ATOM_ENTRY_LAYOUT_SYMBOL.as_bytes();
+    let is_wanted = |name: &[u8]| name.strip_prefix(b"_").unwrap_or(name) == wanted;
+    let symbol = archive
+        .symbols()
+        .ok()??
+        .flatten()
+        .find(|s| is_wanted(s.name()))?;
+    let member = archive.member(symbol.offset()).ok()?;
+    let (offset, size) = member.file_range();
+    let object = object::File::parse(data.range(offset, size)).ok()?;
+    let symbol = object
+        .symbols()
+        .find(|s| s.is_definition() && s.name_bytes().is_ok_and(is_wanted))?;
+    let section = object.section_by_index(symbol.section_index()?).ok()?;
+    let bytes = section.data_range(symbol.address(), 8).ok()??;
+    let word = |at: usize| {
+        let word: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+        if object.is_little_endian() {
+            u32::from_le_bytes(word)
+        } else {
+            u32::from_be_bytes(word)
+        }
+    };
+    let (size, align) = (word(0), word(4));
+    (size != 0 && align.is_power_of_two()).then_some((size, align))
 }
 
 /// The bytes a `perry_atom_<hex>` name spells, if the rest is hex pairs.
@@ -279,14 +360,36 @@ mod atom_census_tests {
     #[test]
     fn atoms_beyond_the_entries_count_each_spelling_once() {
         let mut census = AtomCensus::default();
-        for s in [&b"length"[..], b"name", b"other", b"\x01well_known_iterator"] {
+        for s in [
+            &b"length"[..],
+            b"name",
+            b"other",
+            b"\x01well_known_iterator",
+        ] {
             census.spellings.insert(s.to_vec());
         }
         census.unnamed = 2;
-        let keys: std::collections::BTreeSet<(bool, Vec<u8>)> =
-            [(false, b"length".to_vec()), (true, b"length".to_vec()), (false, b"name".to_vec()), (false, b"x".to_vec())]
-                .into_iter()
-                .collect();
+        let keys: std::collections::BTreeSet<(bool, Vec<u8>)> = [
+            (false, b"length".to_vec()),
+            (true, b"length".to_vec()),
+            (false, b"name".to_vec()),
+            (false, b"x".to_vec()),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(census.atoms_beyond(&keys), 2 + 2);
+    }
+
+    /// SEEDEXT1: the slot array is laid out only for the one entry layout
+    /// every runtime archive of the link agrees on.
+    #[test]
+    fn the_entry_layout_is_the_one_all_archives_agree_on() {
+        let mut census = AtomCensus::default();
+        assert_eq!(census.entry_layout(), None);
+        census.entry_layouts.insert((16, 8));
+        census.entry_layouts.insert((16, 8));
+        assert_eq!(census.entry_layout(), Some((16, 8)));
+        census.entry_layouts.insert((24, 8));
+        assert_eq!(census.entry_layout(), None);
     }
 }

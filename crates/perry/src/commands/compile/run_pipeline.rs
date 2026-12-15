@@ -39,6 +39,8 @@ mod link_stage;
 mod module_job;
 mod module_options;
 #[cfg(feature = "target-wasi")]
+mod web_ffi;
+#[cfg(feature = "target-wasi")]
 mod web_runtime;
 use dylib_target::{apple_dylib_cross_target, apple_sdk_sysroot, verify_dylib_target_linkable};
 
@@ -179,6 +181,10 @@ fn compile_target(
         });
     }
 
+    // #15750: needs the whole static import graph, and runs before every
+    // backend and HIR transform reads the module bodies.
+    class_tdz::apply(&mut ctx);
+
     if let Some(result) = tiny_program::try_compile(&args, &ctx, format, verbose)? {
         return Ok(result);
     }
@@ -274,6 +280,7 @@ fn compile_target(
         &i18n_config,
         &i18n_translations,
         trace_hir,
+        verbose,
     );
 
     let mut obj_paths = Vec::new();
@@ -456,6 +463,13 @@ fn compile_target(
     // A program that can register a loader hook, or resolve a builtin by a
     // run-time name, can reach `node:crypto` by name.
     ctx.crypto_names_open |= program_may_register_loader_hooks;
+    // A registered loader hook can import `node:perf_hooks` and replace
+    // `performance.now`, so a `performance.now()` site stays a property read
+    // and the family it reads is installed.
+    if program_may_register_loader_hooks && ctx.uses_performance_now {
+        ctx.uses_perf_hooks = true;
+        ctx.uses_thread_codec = true;
+    }
 
     let codegen_schedule::Schedule {
         total_codegen_modules,
@@ -791,7 +805,11 @@ fn compile_target(
     )?;
     // A CTEVAL build compiles every module: the candidate set comes from
     // each module's codegen, which a cached object would skip.
-    let object_cache = ObjectCache::new(&ctx.cache_dir, cache_target_dir, cache_enabled && cteval.is_none());
+    let object_cache = ObjectCache::new(
+        &ctx.cache_dir,
+        cache_target_dir,
+        cache_enabled && cteval.is_none(),
+    );
     let source_need = super::source_need::start(need, &dropped_source, source_need_seconds)?;
     // fninfer (decision 140): per-function inferred signatures over the
     // final HIR. Measurement dump only (`PERRY_FNINFER_DUMP=<path>`).
@@ -832,7 +850,8 @@ fn compile_target(
                 program_class_shape_ids.restricted_to(class_ids.iter().copied());
         }
     };
-    let prepared_options = module_options::prepare_all(
+    #[cfg_attr(not(feature = "target-wasi"), allow(unused_mut))]
+    let mut prepared_options = module_options::prepare_all(
         &ctx,
         &module_pool,
         &codegen_modules,
@@ -863,6 +882,10 @@ fn compile_target(
     #[cfg(feature = "target-wasi")]
     if web_runtime && ctx.needs_ui && ctx.native_modules.contains_key(&entry_path) {
         ctx.web_dom_is_closed = optimized_libs::web_dom_is_closed(&ctx);
+    }
+    #[cfg(feature = "target-wasi")]
+    if web_runtime {
+        ctx.web_ffi = web_ffi::bind_declares(&ctx, &codegen_modules, &mut prepared_options);
     }
     let mut owned_modules = std::mem::take(&mut ctx.native_modules);
     for (path, module) in &owned_modules {
@@ -947,6 +970,8 @@ fn compile_target(
     }
     link_stage::finish(link_stage::LinkInputs {
         args,
+        #[cfg(feature = "target-wasi")]
+        web_runtime,
         #[cfg(feature = "target-wasi")]
         web_loop: web_runtime && (ctx.needs_ui || !program_is_synchronous),
         native_class_receipt,

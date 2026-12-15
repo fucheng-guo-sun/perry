@@ -246,7 +246,7 @@ fn boxed_promise_value(promise: *mut crate::promise::Promise) -> f64 {
 /// zero cost in normal builds. Used to localize the bundle's
 /// "Iterator result is not an object" wall.
 pub(crate) fn iter_bt_dump(tag: &str, value: f64) {
-    if std::env::var("PERRY_ITER_BT").is_err() {
+    if !cfg!(perry_diagnostics) || std::env::var("PERRY_ITER_BT").is_err() {
         return;
     }
     let bits = value.to_bits();
@@ -273,7 +273,7 @@ pub(crate) fn iter_bt_dump(tag: &str, value: f64) {
     eprintln!(
         "[PERRY_ITER_BT] site={tag} bits={bits:#018x} kind={kind} raw={raw:#x} handle_band={in_handle_band}",
     );
-    let bt = std::backtrace::Backtrace::force_capture();
+    let bt = crate::diagnostic_backtrace();
     eprintln!("{bt}");
 }
 

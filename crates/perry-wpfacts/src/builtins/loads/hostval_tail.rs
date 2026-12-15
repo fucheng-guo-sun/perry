@@ -280,7 +280,7 @@ pub(super) fn require_coercion_member(m: &mut Model, t: Tok, key: Key, dst: Node
     true
 }
 
-/// HOSTVAL what-if (env PERRY_HOSTVAL=1): a member of a host object the
+/// HOSTVAL what-if: a member of a host object the
 /// runtime makes reads the value the runtime's realm declaration gives it
 /// (realm-v1.json, generated from the `realm_decl!` sites of the runtime
 /// source: `process` at perry-runtime object/native_module.rs:860). A data
@@ -540,4 +540,39 @@ pub(super) fn hostval_global(m: &mut Model, t: Tok, key: Key, n: &str, dst: Node
         return false;
     };
     hostval_member(m, t, e, a, n, false, dst)
+}
+
+/// A member the realm declares on host object `owner` whose value no arm
+/// models. The read is unknown (every value, as the read of a member that
+/// holds a value of no declared type must be), under a name of its own, so
+/// the facts' ⊤ sources list it; it never stops the compile. A member
+/// declared `any` (`runtime(process.permission, any)`) reads here by
+/// declaration; for any other, the compile reports the gap once, and
+/// `realmval_every_host_member_has_a_value` fails.
+pub(super) fn unmodelled_member(m: &mut Model, owner: &str, name: &str, dst: NodeId) {
+    if !declared_any(owner, name) {
+        static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let member = format!("{owner} member `{name}`");
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&member) {
+            eprintln!(
+                "perry: whole-program facts: {member} has no modelled value; its reads are unknown"
+            );
+            seen.insert(member);
+        }
+    }
+    m.add_top(dst, |_| format!("undescribed realm member {owner}.{name}"));
+    m.add_prim(dst, prim::ALL);
+}
+
+/// Does the realm declare `owner`'s member `name` a runtime value of no one
+/// type (`runtime(path, any)`)?
+pub(crate) fn declared_any(owner: &str, name: &str) -> bool {
+    use perry_hir::realm_manifest::RealmOwnValue as V;
+    members::realm_entry(owner).is_some_and(|e| {
+        e.own
+            .iter()
+            .any(|o| o.key == name && matches!(o.value, V::Any))
+    })
 }

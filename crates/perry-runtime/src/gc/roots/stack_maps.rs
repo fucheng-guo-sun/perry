@@ -1414,7 +1414,7 @@ pub(super) fn visit_stack_map_root_slots(
         WalkerMode::Fast => visit_fast(index, visit),
         // `PERRY_STACKMAP_WALKER=verify` is a diagnostic setting: only the slot
         // the diagnostics installer fills can honour it. Uninstalled, it is
-        // ignored like `PERRY_GC_VERIFY` and the ordinary walk runs.
+        // ignored and the ordinary walk runs.
         WalkerMode::Verify => match VERIFY_WALK.get() {
             Some(verify_walk) => verify_walk(index, visit),
             None => visit_fast(index, visit),
@@ -1508,9 +1508,10 @@ mod unwind {
         // `PERRY_GC_STACKMAP_TRACE=0` ENABLE the trace, which is the opposite of
         // what every other GC knob does and what anyone typing `=0` means. The
         // shared parser fails toward the knob's documented default (OFF here).
-        *crate::once_init::get_or_init(&ON, || {
-            crate::gc::env_flag_enabled("PERRY_GC_STACKMAP_TRACE")
-        })
+        cfg!(perry_diagnostics)
+            && *crate::once_init::get_or_init(&ON, || {
+                crate::gc::env_flag_enabled("PERRY_GC_STACKMAP_TRACE")
+            })
     }
 
     unsafe extern "C" fn walk_frame<F: FnMut(ResolvedRoot)>(

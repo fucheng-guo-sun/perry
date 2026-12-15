@@ -72,21 +72,20 @@ pub(crate) use call_effects::host_events::{
 };
 pub(crate) use call_effects::results::runtime_global_event;
 use call_effects::results::{all_arg_values, arg, ret_prim, ret_tok};
-pub(crate) use call_effects::site_births::{clone_tree, json_value};
 pub(crate) use call_effects::site_births::{
     buffer_pool, native_new_instance, site_dense_arr_result, site_tmpl_born, site_tmpl_image,
     site_tmpl_result, slice_births_enabled, to_object, to_object_into, trap_args_array,
     trap_descriptor, viewed_buffer,
 };
 pub(crate) use call_effects::site_births::{clone_kinds, clone_site};
+pub(crate) use call_effects::site_births::{clone_tree, json_value};
 use call_effects::site_births::{
     object_ctor_result, site_dense_arr, site_new_array, site_slice_arr, site_tmpl, site_view,
 };
 pub use call_effects::unknown::other_unit_accessor;
 use call_effects::unknown::{
     implicit_args, unknown_method, unknown_method_at, unknown_method_proto, unknown_ns_method,
-    unknown_prim_method,
-    Recv,
+    unknown_prim_method, Recv,
 };
 pub(crate) use collections::construct_into;
 pub(crate) use collections::name_fold_own;
@@ -128,6 +127,8 @@ pub(crate) use intrinsic::receivers::{
 pub(crate) use intrinsic::writes::intrinsic_miss_on;
 pub use intrinsic::writes::intrinsic_written;
 use intrinsic::writes::{intrinsic_miss, intrinsic_unwritten};
+#[cfg(test)]
+pub(crate) use loads::declared_any;
 pub use loads::*;
 pub(crate) use members::realm_parent_constructor;
 pub use members::Family;

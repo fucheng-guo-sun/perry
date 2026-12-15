@@ -16,11 +16,16 @@ const PAGE: &str = r#"<!doctype html>
 <script type="module" src="./perry-host.js"></script>
 </html>
 "#;
-const HOST: &str = include_str!("perry-host.js");
+const HOST: &str = concat!(
+    include_str!("perry-host.js"),
+    include_str!("wasi-fs.js"),
+    include_str!("page-host.js"),
+    include_str!("page-audio.js")
+);
 
 fn with_dom(host: &str) -> String {
     let mut page = host.to_owned();
-    page.push_str("\nfunction createPerryDomSession(getGuest) {\n");
+    page.push_str("\nfunction createPerryDomSession(getGuest, page) {\n");
     page.push_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../perry-codegen-wasm/src/ui_dom.js"
@@ -491,6 +496,29 @@ pub(super) fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_host_filesystem_never_leaves_a_granted_directory() {
+        let tests = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/commands/compile/run_pipeline/wasi-fs.test.mjs"
+        );
+        let result = match std::process::Command::new("node")
+            .args(["--test", tests])
+            .output()
+        {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                eprintln!("skipped {tests}: node is not on PATH");
+                return;
+            }
+            result => result.expect("running the web-runtime host tests"),
+        };
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    }
 
     #[test]
     fn publication_installs_complete_files_without_clobbering_a_competing_file() {

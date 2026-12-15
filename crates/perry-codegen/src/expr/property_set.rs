@@ -38,10 +38,9 @@ use crate::type_analysis::{
 use crate::types::{DOUBLE, I1, I32, I64, PTR};
 
 use super::{
-    emit_jsvalue_slot_store_pointer_tested_known, emit_typed_feedback_register_site,
-    expr_produces_non_pointer_bits_by_construction, lower_expr, lower_expr_native,
-    raw_f64_layout_fact, try_lower_pod_field_set, typed_feedback_emission_enabled, unbox_to_i64,
-    FnCtx, TypedFeedbackContract, TypedFeedbackKind,
+    emit_typed_feedback_register_site, expr_produces_non_pointer_bits_by_construction, lower_expr,
+    lower_expr_native, raw_f64_layout_fact, try_lower_pod_field_set,
+    typed_feedback_emission_enabled, unbox_to_i64, FnCtx, TypedFeedbackContract, TypedFeedbackKind,
 };
 
 /// Metadata-only class candidate for the runtime-guarded plain-field store.
@@ -558,7 +557,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, assignment_strict: bool) -
 
 fn lower_paired(ctx: &mut FnCtx<'_>, expr: &Expr, assignment_strict: bool) -> Result<String> {
     // I32 at rest (PR C): a store of a key some class keeps in an I32 lane.
-    if let Some(value) = super::rest_fields::try_lower_set(ctx, expr, assignment_strict)? {
+    if let Some(value) = crate::try_lower!(
+        ctx,
+        super::rest_fields::try_lower_set(ctx, expr, assignment_strict)
+    )? {
         return Ok(value);
     }
     if let Expr::PropertySet { object, value, .. } = expr {
@@ -609,9 +611,10 @@ fn lower_store(ctx: &mut FnCtx<'_>, expr: &Expr, assignment_strict: bool) -> Res
                         && matches!((object.as_ref(), read_object.as_ref()),
                             (Expr::LocalGet(a), Expr::LocalGet(b)) if a == b)
                     {
-                        if let Some(v) =
-                            try_lower_proven_setter(ctx, object, property, value, *byte_offset)?
-                        {
+                        if let Some(v) = crate::try_lower!(
+                            ctx,
+                            try_lower_proven_setter(ctx, object, property, value, *byte_offset)
+                        )? {
                             return Ok(v);
                         }
                     }
@@ -675,9 +678,10 @@ fn lower_store(ctx: &mut FnCtx<'_>, expr: &Expr, assignment_strict: bool) -> Res
                 );
             }
             // Step 4b: a planned-bare store inside a region's F-body.
-            if let Some(v) =
-                crate::stmt::region_loop::try_lower_bare_put(ctx, expr, object, property, value)?
-            {
+            if let Some(v) = crate::try_lower!(
+                ctx,
+                crate::stmt::region_loop::try_lower_bare_put(ctx, expr, object, property, value)
+            )? {
                 return Ok(v);
             }
             if let Expr::LocalGet(id) = object.as_ref() {
@@ -688,7 +692,9 @@ fn lower_store(ctx: &mut FnCtx<'_>, expr: &Expr, assignment_strict: bool) -> Res
                         .iter()
                         .any(|field| field.name == *property)
                 }) {
-                    if let Some(value) = try_lower_pod_field_set(ctx, *id, property, value)? {
+                    if let Some(value) =
+                        crate::try_lower!(ctx, try_lower_pod_field_set(ctx, *id, property, value))?
+                    {
                         return Ok(value);
                     }
                 }
@@ -1227,10 +1233,18 @@ fn emit_proven_class_field_store(
             crate::target_layout::class_instance_form(class_name),
         )
         .to_string();
-        // wpfacts F2: a field that never holds a pointer-bearing kind needs
-        // no barrier (the contract build checks every stored kind).
-        let field_set_barrier_needed = !expr_produces_non_pointer_bits_by_construction(ctx, value)
-            && wpf.is_none_or(|w| w.proof.may_hold_pointer());
+        // BARRIER1, from the field's kind fact (wpfacts F2, a fact about the
+        // slot: every write of every unit, `FieldProof::slot_pointer_free`):
+        // (a) a slot no write ever gives a heap pointer drops nothing the
+        //     collector traces and gains nothing it must remember: no
+        //     barrier at all, the store is one instruction;
+        // (b) otherwise the field's kind picks the value test in front of the
+        //     barrier (`FieldProof::stored_value`: none for an object-only
+        //     field, the primitive tag for object|boolean|null|undefined).
+        let value_non_pointer = expr_produces_non_pointer_bits_by_construction(ctx, value);
+        let slot_pointer_free = wpf.is_some_and(|w| w.proof.slot_pointer_free());
+        let field_set_barrier_needed = !value_non_pointer && !slot_pointer_free;
+        let field_set_stored = wpf.map_or(super::StoredValue::Any, |w| w.proof.stored_value());
         // Case 2 (§3.7): the proven classes disagree on the slot, so the
         // receiver's class id selects it.
         let case2 = wpf.filter(|w| !w.proof.agrees());
@@ -1358,7 +1372,7 @@ fn emit_proven_class_field_store(
             // be proved away statically is decided by ONE
             // live test of the stored bits — see
             // `emit_jsvalue_slot_store_pointer_tested`.
-            emit_jsvalue_slot_store_pointer_tested_known(
+            super::emit_jsvalue_slot_store_value_tested(
                 ctx,
                 &field_ptr,
                 &val_double,
@@ -1367,7 +1381,11 @@ fn emit_proven_class_field_store(
                 &field_addr,
                 field_set_barrier_needed,
                 "class_field_set",
-                super::helpers::expr_is_pool_atom_literal(value),
+                if super::helpers::expr_is_pool_atom_literal(value) {
+                    super::StoredValue::HeapPointer
+                } else {
+                    field_set_stored
+                },
             );
         }
         let (semantic, rep) = if requires_raw_f64 {

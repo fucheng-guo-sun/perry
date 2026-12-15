@@ -91,6 +91,8 @@ mod display_names_data;
 mod full_data_cases;
 #[cfg(feature = "intl-full-data")]
 mod list_data;
+#[cfg(all(test, feature = "intl-display-names", not(feature = "intl-full-data")))]
+mod number_format_currency_tests;
 #[cfg(feature = "intl-full-data")]
 mod number_pattern;
 #[cfg(feature = "intl-full-data")]
@@ -262,21 +264,7 @@ fn value_to_wtf8(value: f64) -> Vec<u8> {
 }
 
 fn object_ptr_from_value(value: f64) -> Option<*mut ObjectHeader> {
-    let js = JSValue::from_bits(value.to_bits());
-    if !js.is_pointer() {
-        return None;
-    }
-    let ptr = js.as_pointer::<u8>();
-    if ptr.is_null() || !object::is_valid_obj_ptr(ptr as *const u8) {
-        return None;
-    }
-    unsafe {
-        let gc = ptr.sub(gc::GC_HEADER_SIZE) as *const gc::GcHeader;
-        if crate::gc_type_is_not_object!((*gc).obj_type) {
-            return None;
-        }
-    }
-    Some(ptr as *mut ObjectHeader)
+    unsafe { crate::object::native_call_method::object_ptr_from_value(value) }
 }
 
 fn array_ptr_from_value(value: f64) -> Option<*const crate::ArrayHeader> {
@@ -550,17 +538,21 @@ fn get_number_option_coerced(options: f64, key: &str, min: f64, max: f64) -> Opt
     Some(n.floor())
 }
 
-/// Default fraction-digit count for a currency code (CLDR `currencyDigits`). Most
-/// currencies use 2; this covers the common zero/three-digit exceptions enough
-/// for the parity matrix. Unknown codes fall back to 2.
+/// Default fraction-digit count for a currency code: ICU 78's standard-usage
+/// digits, which V8 reports (`TWD` 2, `JPY` and `HUF` 0, `KWD` 3). Unknown
+/// codes take 2.
 fn currency_fraction_digits(code: &str) -> u32 {
     #[cfg(feature = "intl-full-data")]
     if let Some(digits) = currency_data::fraction_digits(code) {
         return digits;
     }
     match code {
-        "JPY" | "KRW" | "CLP" | "ISK" | "HUF" | "TWD" | "VND" => 0,
-        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
+        "AFN" | "ALL" | "BIF" | "CLP" | "COP" | "DJF" | "GNF" | "HUF" | "IDR" | "IQD" | "IRR"
+        | "ISK" | "JPY" | "KMF" | "KPW" | "KRW" | "LAK" | "LBP" | "MGA" | "MMK" | "PKR" | "PYG"
+        | "RWF" | "SLL" | "SOS" | "SYP" | "UGX" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" | "YER" => {
+            0
+        }
+        "BHD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
         _ => 2,
     }
 }

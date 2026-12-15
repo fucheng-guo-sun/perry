@@ -78,6 +78,8 @@ mod closure_collect;
 mod constructor_contracts;
 mod deferred_namespace;
 #[cfg(test)]
+mod fetch_userland_tests;
+#[cfg(test)]
 mod number_local_root_tests;
 mod shared_class_method_bodies;
 pub use constructor_contracts::{ConstructorContracts, ResolvedConstructorContracts};
@@ -199,6 +201,8 @@ mod string_pool;
 pub(crate) fn string_pool_image_pointer(entry: &crate::strings::StringEntry) -> String {
     string_pool::image_pointer(entry)
 }
+#[cfg(test)]
+pub(crate) use string_pool::class_keys_cell_in;
 pub(crate) use string_pool::{emit_image_record, image_record_symbol, image_record_symbol_of};
 pub(crate) mod numeric_remainder;
 #[cfg(test)]
@@ -1433,6 +1437,7 @@ fn lower_module(
         module_deferred_readiness: opts.module_deferred_readiness.clone(),
         program_has_tla: opts.program_has_tla,
         program_may_register_loader_hooks: opts.program_may_register_loader_hooks,
+        performance_now_is_clock: opts.performance_now_is_clock,
         module_graph_has_tla: opts.module_graph_has_tla,
         is_dynamic_import_target: opts.is_dynamic_import_target,
         namespace_adopts_cjs_exports: opts.namespace_adopts_cjs_exports,

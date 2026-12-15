@@ -160,7 +160,7 @@ pub(super) fn track_unhandled_rejection(promise: *mut Promise) {
 /// #6660; same opt-in pattern as `PERRY_BIGINT_MIX_DIAG`). Only consulted on
 /// the already-cold unhandled-rejection paths.
 fn rejection_diag_enabled() -> bool {
-    std::env::var_os("PERRY_REJECTION_DIAG").is_some()
+    cfg!(perry_diagnostics) && std::env::var_os("PERRY_REJECTION_DIAG").is_some()
 }
 
 #[cold]
@@ -172,7 +172,7 @@ fn rejection_diag(stage: &str, promise: *mut Promise) {
         reason.to_bits(),
         describe_rejection_reason(reason),
     );
-    eprintln!("{}", std::backtrace::Backtrace::force_capture());
+    eprintln!("{}", crate::diagnostic_backtrace());
 }
 
 /// Tag-class + preview description of a rejection reason for the
@@ -421,7 +421,7 @@ fn emit_rejection_handled(promise: *mut Promise) {
 /// without an inner trap it would longjmp into the microtask trap and be
 /// silently swallowed. Node treats it as an ordinary uncaught exception:
 /// `uncaughtException` listeners see it, otherwise the process dies. Mirrors
-/// `timer::with_timer_uncaught_trap`, which does the same for timer callbacks
+/// `exception::with_uncaught_trap`, which does the same for timer callbacks
 /// fired from the same drain.
 fn with_listener_uncaught_trap<F: FnOnce()>(f: F) {
     // The body runs under the trap shim (`exception::trap`). The

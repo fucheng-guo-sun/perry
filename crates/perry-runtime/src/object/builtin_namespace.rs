@@ -66,7 +66,7 @@ const fn console_index() -> usize {
     panic!("console is a builtin namespace");
 }
 const _: () = assert!(GLOBAL_FAMILY as u64 <= super::meta_flags::OBJECT_META_SEALED_FAMILY_MASK);
-const _: () = assert!(FIRST + COUNT == crate::codegen_abi::INTRINSIC_FAMILIES);
+const _: () = assert!(FIRST + COUNT == crate::codegen_abi::INTRINSIC_DATA_VIEW_PROTO);
 
 /// The holder of namespace `i`'s members, named by its agent slot.
 #[inline(always)]
@@ -272,7 +272,11 @@ pub(crate) unsafe fn note_write(
         // A namespace that is also a lazy family has no holder until its
         // birth: the global binds its unborn constructor.
         let live = holder_is_live(holder(i));
-        let unborn_ctor = if live { 0 } else { unborn_namespace_constructor(name) };
+        let unborn_ctor = if live {
+            0
+        } else {
+            unborn_namespace_constructor(name)
+        };
         if !live && unborn_ctor == 0 {
             continue;
         }

@@ -88,6 +88,40 @@ fn class_keys_cell_value(cell: &str) -> String {
     )
 }
 
+/// The seed list cell that class keys global `global` holds in module IR
+/// `ir`, in the one form `ir`'s target emits: the global's static
+/// initializer, or (`target_uses_runtime_boxed_images`) a zero global and one
+/// module-init store of the same constant. `None` when the global holds no
+/// cell in that form.
+#[cfg(test)]
+pub(crate) fn class_keys_cell_in<'a>(ir: &'a str, global: &str) -> Option<&'a str> {
+    let triple = ir
+        .lines()
+        .find_map(|l| l.strip_prefix("target triple = \"")?.strip_suffix('"'))
+        .expect("module IR names its target triple");
+    let definition = ir
+        .lines()
+        .find(|l| l.starts_with(&format!("@{global} = ")))?;
+    let value = if target_uses_runtime_boxed_images(triple) {
+        if !definition.ends_with(" 0") {
+            return None;
+        }
+        let ptr = format!(", ptr @{global}");
+        let mut stores = ir
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with("store i64 add (i64 ptrtoint (") && l.ends_with(&ptr));
+        let store = stores.next()?;
+        assert!(stores.next().is_none(), "one store of @{global}'s cell");
+        store
+    } else {
+        definition
+    };
+    value[value.find("@perry_seed_list_")? + 1..]
+        .split([',', ' '])
+        .next()
+}
+
 mod image_handles;
 use image_handles::{
     add_mutable_string_handle, emit_prepare_agent_strings, emit_runtime_boxed_image_handle,
@@ -546,6 +580,9 @@ pub(super) fn emit_string_pool(
             .filter_map(|name| class_ids.get(name).copied())
             .collect(),
     );
+    // R-CLASS-RECORD-STATIC: the classes whose declaration is their static
+    // record, with the `.length` it carries.
+    let records: HashMap<u32, u32> = declarations.iter().map(|d| (d.cid, d.length)).collect();
     for decl in declarations {
         for global in decl.globals {
             chunker.module().add_raw_global(global);
@@ -596,7 +633,11 @@ pub(super) fn emit_string_pool(
             // that record before main: no build, no mint, no root (the cell
             // is an immortal image object), no header image (a literal).
             if runtime_boxed_images {
-                blk.store(I64, &class_keys_cell_value(cell), &format!("@{global_name}"));
+                blk.store(
+                    I64,
+                    &class_keys_cell_value(cell),
+                    &format!("@{global_name}"),
+                );
             }
             continue;
         }
@@ -903,13 +944,7 @@ pub(super) fn emit_string_pool(
             // Spec `.length`: count leading formal params before the first one
             // with a default or rest (and excluding the synthesized `arguments`
             // slot). Distinct from the total param_count used for call dispatch.
-            let mut spec_length = 0u32;
-            for p in &method.params {
-                if p.arguments_object.is_some() || p.is_rest || p.default.is_some() {
-                    break;
-                }
-                spec_length += 1;
-            }
+            let spec_length = super::class_declarations::method_spec_length(&method.params);
             method_triples.push((
                 cid,
                 method.name.clone(),
@@ -1157,27 +1192,33 @@ pub(super) fn emit_string_pool(
                 entry.byte_len,
             ));
         }
-        blk.call_void(
-            "js_register_class_string_member_order",
-            &[
-                (I64, &cid.to_string()),
-                (I64, &bytes_i64),
-                (I64, &len_str),
-                (I64, "0"),
-                (I64, &definition_order.to_string()),
-            ],
-        );
-        // Record the default-aware spec `.length` so `C.prototype.m.length`
-        // reflects params-before-first-default, not the raw param count.
-        blk.call_void(
-            "js_register_class_method_bind_length",
-            &[
-                (I64, &cid.to_string()),
-                (I64, &bytes_i64),
-                (I64, &len_str),
-                (I64, &spec_length.to_string()),
-            ],
-        );
+        // The record lists this method (same name lookup): its definition
+        // order is the string member order, and its slot the spec length
+        // when that fits.
+        let recorded = records.contains_key(&cid);
+        if !recorded {
+            blk.call_void(
+                "js_register_class_string_member_order",
+                &[
+                    (I64, &cid.to_string()),
+                    (I64, &bytes_i64),
+                    (I64, &len_str),
+                    (I64, "0"),
+                    (I64, &definition_order.to_string()),
+                ],
+            );
+        }
+        if !recorded || super::class_declarations::record_method_length(spec_length).is_none() {
+            blk.call_void(
+                "js_register_class_method_bind_length",
+                &[
+                    (I64, &cid.to_string()),
+                    (I64, &bytes_i64),
+                    (I64, &len_str),
+                    (I64, &spec_length.to_string()),
+                ],
+            );
+        }
     }
     // #1788: register static methods into CLASS_STATIC_METHODS so inherited
     // static methods (subclass extends a class-expression value) resolve at
@@ -1361,6 +1402,10 @@ pub(super) fn emit_string_pool(
         all_class_ids.sort_unstable();
         all_class_ids.dedup();
         for cid in all_class_ids {
+            // A record registers its class id (R-CLASS-RECORD-STATIC).
+            if records.contains_key(&cid) {
+                continue;
+            }
             // Image run: a literal-shape class is registered with its
             // declaration, in the prepare phase (before the baseline).
             chunker.literals = image_run && literal_classes.contains(&cid);
@@ -1419,26 +1464,16 @@ pub(super) fn emit_string_pool(
         .filter(|(class_name, class)| *class_name == &class.name && class.id != 0)
         .filter_map(|(class_name, class)| {
             let cid = class_ids.get(class_name).copied()?;
-            let length = class
-                .constructor
-                .as_ref()
-                .map(|ctor| {
-                    ctor.params
-                        .iter()
-                        .take_while(|p| {
-                            !p.is_rest
-                                && p.default.is_none()
-                                && !perry_hir::cap_fields::is_cap_field_name(&p.name)
-                        })
-                        .count() as u32
-                })
-                .unwrap_or(0);
-            Some((cid, length))
+            Some((cid, super::class_declarations::class_spec_length(class)))
         })
         .collect();
     class_lengths.sort_unstable_by_key(|(cid, _)| *cid);
     class_lengths.dedup_by_key(|(cid, _)| *cid);
     for (cid, length) in class_lengths {
+        // The record carries this length.
+        if records.get(&cid) == Some(&length) {
+            continue;
+        }
         chunker.literals = image_run && literal_classes.contains(&cid);
         chunker.roll_if_full();
         chunker.current_block().call_void(

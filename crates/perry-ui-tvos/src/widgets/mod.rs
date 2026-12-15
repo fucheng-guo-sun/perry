@@ -49,28 +49,39 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 
 thread_local! {
-    /// Map from widget handle (1-based) to UIView
-    static WIDGETS: RefCell<Vec<Retained<UIView>>> = RefCell::new(Vec::new());
+    /// Widget handle to UIView; a handle dies with the owner it was created under.
+    static WIDGETS: RefCell<perry_ui::slots::Slots<Retained<UIView>>> = const { RefCell::new(perry_ui::slots::Slots::new()) };
     /// Stored height constraints per widget handle, so set_height can update instead of duplicate.
     static HEIGHT_CONSTRAINTS: RefCell<std::collections::HashMap<i64, Retained<AnyObject>>> = RefCell::new(std::collections::HashMap::new());
 }
 
 /// Store a UIView and return its handle (1-based i64).
 pub fn register_widget(view: Retained<UIView>) -> i64 {
-    WIDGETS.with(|w| {
-        let mut widgets = w.borrow_mut();
-        widgets.push(view);
-        widgets.len() as i64
-    })
+    let handle = WIDGETS.with(|w| w.borrow_mut().insert(view));
+    perry_ui::reactive::owner::on_cleanup(move || release_widget(handle));
+    handle
 }
 
 /// Retrieve the UIView for a given handle.
 pub fn get_widget(handle: i64) -> Option<Retained<UIView>> {
-    WIDGETS.with(|w| {
-        let widgets = w.borrow();
-        let idx = (handle - 1) as usize;
-        widgets.get(idx).cloned()
-    })
+    WIDGETS.with(|w| w.borrow().get(handle).cloned())
+}
+
+/// Retire `handle` and drop its view at the end of the current event: the
+/// release may run inside an action of the view itself.
+fn release_widget(handle: i64) {
+    let Some(view) = WIDGETS.with(|w| w.borrow_mut().remove(handle)) else {
+        return;
+    };
+    HEIGHT_CONSTRAINTS.with(|hc| {
+        if let Some(old) = hc.borrow_mut().remove(&handle) {
+            unsafe {
+                let _: () = objc2::msg_send![&*old, setActive: false];
+            }
+        }
+    });
+    DOUBLE_CLICK_CALLBACKS.with(|c| c.borrow_mut().remove(&handle));
+    let _ = Retained::autorelease_ptr(view);
 }
 
 /// Set the name VoiceOver announces. A Toggle is a container, so the name goes on its
@@ -140,6 +151,21 @@ pub fn add_child_at(parent_handle: i64, child_handle: i64, index: i64) {
             parent.addSubview(&child);
         }
     }
+}
+
+/// Put a child at a final index of its parent, moving it when it is already
+/// an arranged subview; a move keeps the child's layout metadata.
+pub fn insert_child(parent_handle: i64, child_handle: i64, index: usize) {
+    if let (Some(parent), Some(child)) = (get_widget(parent_handle), get_widget(child_handle)) {
+        if let Some(cls) = AnyClass::get(c"UIStackView") {
+            if parent.isKindOfClass(cls) {
+                unsafe {
+                    let _: () = objc2::msg_send![&*parent, removeArrangedSubview: &*child];
+                }
+            }
+        }
+    }
+    add_child_at(parent_handle, child_handle, index as i64);
 }
 
 /// Add a child view to a parent view.

@@ -147,6 +147,7 @@ pub(crate) mod stack_guard;
 mod stack_guard_leaf_tests;
 pub(crate) mod tdz_module_check;
 pub(crate) use bitset_test::is_u32_bitset_test;
+pub(crate) mod accessor_literal;
 mod buffer_access;
 mod buffer_views;
 mod channel;
@@ -163,7 +164,6 @@ pub(crate) mod nanbox_inline;
 mod native_memory;
 mod native_record;
 pub(crate) mod numeric_order;
-pub(crate) mod accessor_literal;
 mod object_literal;
 mod pod_layout_constants;
 mod pod_record;
@@ -260,6 +260,7 @@ pub(crate) use write_barrier::{
     emit_array_numeric_write_note_on_block, emit_gated_root_nanbox_store,
     emit_jsvalue_slot_store_on_block, emit_jsvalue_slot_store_pointer_tested,
     emit_jsvalue_slot_store_pointer_tested_known, emit_jsvalue_slot_store_scalar_aware_on_block,
+    emit_jsvalue_slot_store_value_tested, StoredValue,
     emit_jsvalue_slot_store_with_value_bits_on_block, emit_layout_note_slot_on_block,
     emit_may_carry_heap_pointer_check, emit_root_nanbox_store_for_expr,
     emit_root_nanbox_store_on_block, emit_scalar_aware_store_gated_on_pointerness,
@@ -286,6 +287,8 @@ mod array_push_receiver_tests;
 mod barrier_stem_census_tests;
 #[cfg(test)]
 mod bounded_array_hole_tests;
+#[cfg(test)]
+mod barrier1_tests;
 #[cfg(test)]
 mod class_evaluation_owner_tests;
 #[cfg(test)]
@@ -489,6 +492,8 @@ pub(crate) struct FnCtx<'a> {
     pub program_has_tla: bool,
     /// See `CompileOptions::program_may_register_loader_hooks`.
     pub program_may_register_loader_hooks: bool,
+    /// See `CompileOptions::performance_now_is_clock`.
+    pub performance_now_is_clock: bool,
     pub program_has_thread_agents: bool,
     /// Function being built (blocks, params, registers).
     pub func: &'a mut LlFunction,
@@ -1447,7 +1452,8 @@ pub(crate) struct FnCtx<'a> {
     /// (the prime is a call, cut to the generic copy), so its guards share
     /// the generic copy's: one word per (keys, masks) means the same thing
     /// at every site, and each guard still tests the object's shape id.
-    pub nopoll_region_sites: std::collections::HashMap<(Vec<String>, u32, u32, u32), (String, String)>,
+    pub nopoll_region_sites:
+        std::collections::HashMap<(Vec<String>, u32, u32, u32), (String, String)>,
     /// Loops lowered so far inside a call-free clone TIER (element-shape,
     /// stable-packed, packed-f64, callback-deopt indexed): their poll was
     /// elided by the tier, not by a nopoll fast copy. A loop whose generic
@@ -3347,6 +3353,31 @@ impl<'a> FnCtx<'a> {
         id
     }
 
+    /// Where emission stands: blocks, current block, instructions in it
+    /// ([`crate::try_lower`]).
+    #[cfg(debug_assertions)]
+    pub(crate) fn emission_mark(&mut self) -> (usize, usize, usize) {
+        let insts = self
+            .func
+            .block_mut(self.current_block)
+            .map_or(0, |block| block.instruction_count());
+        (self.func.num_blocks(), self.current_block, insts)
+    }
+
+    /// A try-lowerer answered `Ok(None)`: it must not have emitted anything
+    /// since `mark` ([`crate::try_lower`]).
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_nothing_emitted(&mut self, mark: (usize, usize, usize), lowerer: &str) {
+        let now = self.emission_mark();
+        debug_assert!(
+            now == mark,
+            "`{lowerer}` returned Ok(None) after emitting code in `{}` \
+             (blocks, current block, instructions: {mark:?} -> {now:?}); \
+             the generic lowering evaluates the expression again",
+            self.func.name,
+        );
+    }
+
     pub fn block(&mut self) -> &mut LlBlock {
         crate::fallback_diag::set_symbol(&self.func.name);
         self.func
@@ -3483,13 +3514,13 @@ pub(crate) use masked_window::masked_window_fact_for_index;
 #[cfg(test)]
 mod computed_store_rooting_tests;
 mod index_set;
-pub(crate) mod proto_key_guard;
 mod index_set_guarded;
 mod index_set_packed_loop;
 mod index_set_rep;
 mod index_set_typed_array;
 mod instance_misc1;
 mod member_update;
+pub(crate) mod proto_key_guard;
 mod typed_array_rmw;
 mod typed_array_update;
 pub(crate) use instance_misc1::builtin_parent_reserved_class_id;
@@ -4062,20 +4093,44 @@ fn lower_async_i32_control_const_compare(
     Ok(Some(lowered))
 }
 
+/// `left <op> right` for `+ - * /` on two proven Numbers as a native f64.
+///
+/// The shape of every operator lowerer here: a pure gate (it borrows `ctx`
+/// shared, so it cannot emit), then the left operand's own try (`None` from
+/// it emits nothing), then a finish that cannot answer `None`. Once the left
+/// operand is emitted the operator is finished here: a `None` would make the
+/// generic lowering evaluate the left operand again (#16715).
 fn lower_numeric_binary_value(
     ctx: &mut FnCtx<'_>,
     op: BinaryOp,
     left: &Expr,
     right: &Expr,
 ) -> Result<Option<LoweredValue>> {
+    if !numeric_binary_has_native_form(ctx, op, left, right) {
+        return Ok(None);
+    }
+    let Some(left) = crate::try_lower!(ctx, lower_numeric_operand_value(ctx, left))? else {
+        return Ok(None);
+    };
+    finish_numeric_binary(ctx, op, left, right).map(Some)
+}
+
+/// The static half of [`lower_numeric_binary_value`]: whether `left <op>
+/// right` takes the native f64 form at all.
+fn numeric_binary_has_native_form(
+    ctx: &FnCtx<'_>,
+    op: BinaryOp,
+    left: &Expr,
+    right: &Expr,
+) -> bool {
     if !matches!(
         op,
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
     ) {
-        return Ok(None);
+        return false;
     }
     if !is_numeric_expr(ctx, left) || !is_numeric_expr(ctx, right) {
-        return Ok(None);
+        return false;
     }
 
     // #7773: `is_numeric_expr` answering `true` is not always a PROOF — for a
@@ -4095,28 +4150,30 @@ fn lower_numeric_binary_value(
     if crate::type_analysis::numeric_proof_is_declared_only(ctx, left)
         || crate::type_analysis::numeric_proof_is_declared_only(ctx, right)
     {
-        return Ok(None);
+        return false;
     }
 
     // `binary::lower` owns both remainder specializations: the static integer
     // proof and the runtime-checked i32 path with an `frem` fallback. Keep all
     // numeric `%` expressions on that one path so native-value lowering cannot
     // bypass the guard and retain an unconditional libm call.
-    if matches!(op, BinaryOp::Mod) {
-        return Ok(None);
-    }
+    !matches!(op, BinaryOp::Mod)
+}
 
-    let Some(left) = lower_numeric_operand_value(ctx, left)? else {
-        return Ok(None);
-    };
-    let Some(right) = lower_numeric_operand_value(ctx, right)? else {
-        return Ok(None);
-    };
-    let Some(left_value) = native_number_to_f64(ctx, &left) else {
-        return Ok(None);
-    };
-    let Some(right_value) = native_number_to_f64(ctx, &right) else {
-        return Ok(None);
+/// The rest of [`lower_numeric_binary_value`] once `left` is emitted: it
+/// always produces the value. Both operands are proven Numbers (not
+/// declared-only, [`numeric_binary_has_native_form`]), so a JS value of
+/// either is its f64.
+fn finish_numeric_binary(
+    ctx: &mut FnCtx<'_>,
+    op: BinaryOp,
+    left: LoweredValue,
+    right: &Expr,
+) -> Result<LoweredValue> {
+    let left_value = proven_number_f64(ctx, left);
+    let right_value = match crate::try_lower!(ctx, lower_numeric_operand_value(ctx, right))? {
+        Some(right) => proven_number_f64(ctx, right),
+        None => lower_expr(ctx, right)?,
     };
 
     let value = match op {
@@ -4140,7 +4197,7 @@ fn lower_numeric_binary_value(
         false,
         vec![format!("op={op:?}")],
     );
-    Ok(Some(lowered))
+    Ok(lowered)
 }
 
 fn lower_numeric_operand_value(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<LoweredValue>> {
@@ -4167,10 +4224,41 @@ fn lower_numeric_operand_value(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Optio
             return Ok(Some(lowered));
         }
     }
-    if let Some(lowered) = lower_packed_u32_loop_index_get(ctx, expr)? {
+    if let Some(lowered) = crate::try_lower!(ctx, lower_packed_u32_loop_index_get(ctx, expr))? {
         return Ok(Some(lowered));
     }
     lower_expr_value(ctx, expr)
+}
+
+/// The f64 of an operand proven a Number whose native value is already
+/// emitted: the native conversion, else its JS value (a Number's JS value is
+/// its f64).
+fn proven_number_f64(ctx: &mut FnCtx<'_>, lowered: LoweredValue) -> String {
+    match native_number_to_f64(ctx, &lowered) {
+        Some(value) => value,
+        None => materialize_js_value(ctx, lowered, MaterializationReason::RuntimeApi),
+    }
+}
+
+/// `rep` is a native scalar [`native_number_to_f64`] converts.
+fn native_number_rep(rep: &NativeRep) -> bool {
+    matches!(
+        rep,
+        NativeRep::F64
+            | NativeRep::F32
+            | NativeRep::I8
+            | NativeRep::I16
+            | NativeRep::I32
+            | NativeRep::U8
+            | NativeRep::U16
+            | NativeRep::U32
+            | NativeRep::BufferLen
+            | NativeRep::I64
+            | NativeRep::ISize
+            | NativeRep::U64
+            | NativeRep::USize
+            | NativeRep::HandleId
+    )
 }
 
 fn native_number_to_f64(ctx: &mut FnCtx<'_>, lowered: &LoweredValue) -> Option<String> {
@@ -4251,6 +4339,10 @@ fn small_bigint_literal_i128(raw: &str) -> Option<i128> {
 }
 
 fn lower_bitwise_operand_i32(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<String>> {
+    crate::try_lower!(ctx, lower_bitwise_operand_i32_inner(ctx, expr))
+}
+
+fn lower_bitwise_operand_i32_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<String>> {
     if let Expr::Integer(value) = expr {
         return Ok(Some((*value as i32).to_string()));
     }
@@ -4282,7 +4374,7 @@ fn lower_bitwise_operand_i32(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<
         ));
     }
 
-    let lowered = match lower_numeric_operand_value(ctx, expr)? {
+    let lowered = match crate::try_lower!(ctx, lower_numeric_operand_value(ctx, expr))? {
         Some(lowered) => lowered,
         // Mutable numeric accumulators do not have a stable plain-f64 slot
         // proof for `lower_expr_value`, even when the whole-region write proof
@@ -4346,7 +4438,24 @@ fn lower_bitwise_binary_value(
     left: &Expr,
     right: &Expr,
 ) -> Result<Option<LoweredValue>> {
-    if !matches!(
+    if !bitwise_binary_has_native_form(ctx, op, left, right) {
+        return Ok(None);
+    }
+    let Some(left_i32) = lower_bitwise_operand_i32(ctx, left)? else {
+        return Ok(None);
+    };
+    finish_bitwise_binary(ctx, op, left_i32, right).map(Some)
+}
+
+/// The static half of [`lower_bitwise_binary_value`]: a bitwise operator on
+/// operands neither of which is a BigInt.
+fn bitwise_binary_has_native_form(
+    ctx: &FnCtx<'_>,
+    op: BinaryOp,
+    left: &Expr,
+    right: &Expr,
+) -> bool {
+    matches!(
         op,
         BinaryOp::BitAnd
             | BinaryOp::BitOr
@@ -4354,18 +4463,37 @@ fn lower_bitwise_binary_value(
             | BinaryOp::Shl
             | BinaryOp::Shr
             | BinaryOp::UShr
-    ) {
-        return Ok(None);
-    }
-    if is_bigint_expr(ctx, left) || is_bigint_expr(ctx, right) {
-        return Ok(None);
-    }
+    ) && !is_bigint_expr(ctx, left)
+        && !is_bigint_expr(ctx, right)
+}
 
-    let Some(left_i32) = lower_bitwise_operand_i32(ctx, left)? else {
-        return Ok(None);
-    };
+/// The rest of [`lower_bitwise_binary_value`] once the left operand is
+/// emitted as `left_i32`, and its effects with it: it always produces the
+/// value (a `None` here would make the generic lowering evaluate `left` a
+/// second time: `b | (s[p++] << k)` read two bytes and advanced `p` by 2).
+fn finish_bitwise_binary(
+    ctx: &mut FnCtx<'_>,
+    op: BinaryOp,
+    left_i32: String,
+    right: &Expr,
+) -> Result<LoweredValue> {
     let Some(right_i32) = lower_bitwise_operand_i32(ctx, right)? else {
-        return Ok(None);
+        let right_value = lower_expr(ctx, right)?;
+        let value = binary::lower_bitwise_i32_left(ctx, op, &left_i32, &right_value);
+        let lowered = LoweredValue::f64(value);
+        ctx.record_lowered_value(
+            "Binary",
+            None,
+            "ordinary_expr_value.bitwise_i32_left_value_right",
+            &lowered,
+            None,
+            None,
+            None,
+            false,
+            false,
+            vec![format!("op={op:?}")],
+        );
+        return Ok(lowered);
     };
 
     let value = match op {
@@ -4409,7 +4537,62 @@ fn lower_bitwise_binary_value(
         false,
         vec![format!("op={op:?}")],
     );
-    Ok(Some(lowered))
+    Ok(lowered)
+}
+
+/// `left <op> right` once both operands are evaluated: `left` as its native
+/// value, `right` as a JS value. Nothing is evaluated again; the comparison
+/// is the generic one on the two JS values (two plain Numbers compare
+/// inline, everything else through the runtime helper).
+fn compare_emitted_operands(
+    ctx: &mut FnCtx<'_>,
+    op: CompareOp,
+    left: LoweredValue,
+    right: String,
+) -> LoweredValue {
+    let l = materialize_js_value(ctx, left, MaterializationReason::RuntimeApi);
+    let boxed = compare::lower_js_values(ctx, op, &l, &right);
+    let lowered = LoweredValue::js_value(boxed);
+    ctx.record_lowered_value(
+        "Compare",
+        None,
+        "ordinary_expr_value.compare_emitted_operands",
+        &lowered,
+        None,
+        None,
+        None,
+        false,
+        false,
+        vec![format!("op={op:?}")],
+    );
+    lowered
+}
+
+/// `left <op> right` when `left` is emitted and `right` has no native
+/// value: `right`'s generic value, then [`compare_emitted_operands`]. A left
+/// held as a JS value (it may be a reference) is rooted across `right`,
+/// which can collect; a native scalar needs no root.
+fn compare_emitted_left(
+    ctx: &mut FnCtx<'_>,
+    op: CompareOp,
+    left: LoweredValue,
+    right: &Expr,
+) -> Result<LoweredValue> {
+    if native_number_rep(&left.rep) || matches!(left.rep, NativeRep::I1) {
+        let r = lower_expr(ctx, right)?;
+        return Ok(compare_emitted_operands(ctx, op, left, r));
+    }
+    let l = materialize_js_value(ctx, left, MaterializationReason::RuntimeApi);
+    crate::rooting::with_scoped_values(ctx, &[(l.as_str(), None)], |ctx, reads| {
+        let r = lower_expr(ctx, right)?;
+        let l = lower_expr(ctx, &reads[0])?;
+        Ok(compare_emitted_operands(
+            ctx,
+            op,
+            LoweredValue::js_value(l),
+            r,
+        ))
+    })
 }
 
 fn lower_compare_value(
@@ -4418,10 +4601,16 @@ fn lower_compare_value(
     left: &Expr,
     right: &Expr,
 ) -> Result<Option<LoweredValue>> {
-    if let Some(lowered) = lower_async_i32_control_const_compare(ctx, op, left, right)? {
+    if let Some(lowered) = crate::try_lower!(
+        ctx,
+        lower_async_i32_control_const_compare(ctx, op, left, right)
+    )? {
         return Ok(Some(lowered));
     }
-    if let Some(bit) = typed_element::try_lower_relational(ctx, op, left, right)? {
+    if let Some(bit) = crate::try_lower!(
+        ctx,
+        typed_element::try_lower_relational(ctx, op, left, right)
+    )? {
         let lowered = LoweredValue::i1(bit);
         ctx.record_lowered_value(
             "Compare",
@@ -4439,7 +4628,8 @@ fn lower_compare_value(
     }
     // An integer product, sum or difference the intervals bound is compared
     // as integers (`int_product`).
-    if let Some(bit) = int_product::try_lower_compare(ctx, op, left, right)? {
+    if let Some(bit) = crate::try_lower!(ctx, int_product::try_lower_compare(ctx, op, left, right))?
+    {
         let lowered = LoweredValue::i1(bit);
         ctx.record_lowered_value(
             "Compare",
@@ -4519,31 +4709,7 @@ fn lower_compare_value(
         let Some(left) = lower_expr_value(ctx, left)? else {
             return Ok(None);
         };
-        let Some(right) = lower_expr_value(ctx, right)? else {
-            return Ok(None);
-        };
-        if matches!(left.rep, NativeRep::I1) && matches!(right.rep, NativeRep::I1) {
-            let value = if matches!(op, CompareOp::Ne) {
-                ctx.block().icmp_ne(I1, &left.value, &right.value)
-            } else {
-                ctx.block().icmp_eq(I1, &left.value, &right.value)
-            };
-            let lowered = LoweredValue::i1(value);
-            ctx.record_lowered_value(
-                "Compare",
-                None,
-                "ordinary_expr_value.boolean_compare_i1",
-                &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![format!("op={op:?}")],
-            );
-            return Ok(Some(lowered));
-        }
-        return Ok(None);
+        return finish_boolean_compare(ctx, op, left, right).map(Some);
     }
 
     if !is_numeric_expr(ctx, left) || !is_numeric_expr(ctx, right) {
@@ -4552,11 +4718,63 @@ fn lower_compare_value(
     let Some(left) = lower_expr_value(ctx, left)? else {
         return Ok(None);
     };
-    let Some(right) = lower_expr_value(ctx, right)? else {
-        return Ok(None);
+    finish_numeric_compare(ctx, op, left, right).map(Some)
+}
+
+/// `left == right` / `!=` on two Booleans once `left` is emitted: it always
+/// produces the value (see [`finish_numeric_compare`]).
+fn finish_boolean_compare(
+    ctx: &mut FnCtx<'_>,
+    op: CompareOp,
+    left: LoweredValue,
+    right: &Expr,
+) -> Result<LoweredValue> {
+    let right = match lower_expr_value(ctx, right)? {
+        Some(right) => right,
+        None => return compare_emitted_left(ctx, op, left, right),
+    };
+    if matches!(left.rep, NativeRep::I1) && matches!(right.rep, NativeRep::I1) {
+        let value = if matches!(op, CompareOp::Ne) {
+            ctx.block().icmp_ne(I1, &left.value, &right.value)
+        } else {
+            ctx.block().icmp_eq(I1, &left.value, &right.value)
+        };
+        let lowered = LoweredValue::i1(value);
+        ctx.record_lowered_value(
+            "Compare",
+            None,
+            "ordinary_expr_value.boolean_compare_i1",
+            &lowered,
+            None,
+            None,
+            None,
+            false,
+            false,
+            vec![format!("op={op:?}")],
+        );
+        return Ok(lowered);
+    }
+    let r = materialize_js_value(ctx, right, MaterializationReason::RuntimeApi);
+    Ok(compare_emitted_operands(ctx, op, left, r))
+}
+
+/// `left <op> right` on two Numbers once `left` is emitted: from here the
+/// comparison is finished, whatever `right` lowers to. A `None` would make
+/// the generic lowering evaluate the left operand again (`s[p++] < k`
+/// advanced `p` by 2, #16715).
+fn finish_numeric_compare(
+    ctx: &mut FnCtx<'_>,
+    op: CompareOp,
+    left: LoweredValue,
+    right: &Expr,
+) -> Result<LoweredValue> {
+    let right = match lower_expr_value(ctx, right)? {
+        Some(right) => right,
+        None => return compare_emitted_left(ctx, op, left, right),
     };
     if !matches!(left.rep, NativeRep::F64) || !matches!(right.rep, NativeRep::F64) {
-        return Ok(None);
+        let r = materialize_js_value(ctx, right, MaterializationReason::RuntimeApi);
+        return Ok(compare_emitted_operands(ctx, op, left, r));
     }
     let predicate = match op {
         CompareOp::Eq | CompareOp::LooseEq => "oeq",
@@ -4579,13 +4797,20 @@ fn lower_compare_value(
         false,
         vec![format!("op={op:?}")],
     );
-    Ok(Some(lowered))
+    Ok(lowered)
 }
 
 /// Lower the representation-first subset of ordinary expressions to a native
 /// value. The compatibility `lower_expr` path below materializes this value
 /// when an existing caller still expects the generic JSValue/`double` ABI.
+///
+/// `Ok(None)` means "no native form" and emits nothing: every caller lowers
+/// the expression again ([`crate::try_lower`] checks it in debug builds).
 pub(crate) fn lower_expr_value(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<LoweredValue>> {
+    crate::try_lower!(ctx, lower_expr_value_inner(ctx, expr))
+}
+
+fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<LoweredValue>> {
     let _fallback = crate::fallback_diag::enter_expr(ctx, expr);
     let _consumed = crate::facts_consumed::enter(expr, &ctx.func.name);
     match expr {

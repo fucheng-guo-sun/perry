@@ -444,7 +444,7 @@ per_test_global! {
     /// #7672, fifth instance. Two test guards own this flag under two DIFFERENT
     /// locks — `CopyingNurseryTestGuard` sets it to 1 under the copying-nursery
     /// isolation lock, `GeneratedWriteBarrierTestGuard` swaps it under
-    /// `GENERATED_BARRIER_TEST_LOCK` — and `generated_write_barriers_active()`
+    /// `GENERATED_BARRIER_TEST_LOCK` — and `generated_write_barriers_emitted()`
     /// is read by tests holding neither. A `GeneratedWriteBarrierTestGuard::
     /// inactive()` on one libtest thread therefore silences the runtime barrier
     /// under another thread's test, whose store then dirties no page.
@@ -1575,9 +1575,7 @@ pub(crate) fn barrier_remembering_parent(parent_addr: usize) -> Option<Rememberi
         crate::arena::HeapGeneration::Old => Some(RememberingParent::Old),
         // Before the malloc arm: an image cell's header passes the structural
         // malloc test (known type, no ARENA flag) but is no malloc cell.
-        crate::arena::HeapGeneration::Unknown
-            if super::image_cells::is_image_cell(parent_addr) =>
-        {
+        crate::arena::HeapGeneration::Unknown if super::image_cells::is_image_cell(parent_addr) => {
             Some(RememberingParent::Image)
         }
         crate::arena::HeapGeneration::Unknown if malloc_gc_parent_addr(parent_addr) => {

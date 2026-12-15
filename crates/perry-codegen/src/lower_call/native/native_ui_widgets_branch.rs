@@ -130,13 +130,15 @@
             return Ok(double_literal(f64::from_bits(0x7FFC_0000_0000_0001)));
         }
         let msg_d = lower_expr(ctx, &args[0])?;
-        ctx.pending_declares.push((
-            "perry_arkts_show_toast".to_string(),
-            crate::types::VOID,
-            vec![DOUBLE],
-        ));
+        let toast = if crate::target_layout::wasm32_lowering(ctx.target_triple) {
+            "perry_web_show_toast"
+        } else {
+            "perry_arkts_show_toast"
+        };
+        ctx.pending_declares
+            .push((toast.to_string(), crate::types::VOID, vec![DOUBLE]));
         let blk = ctx.block();
-        blk.call_void("perry_arkts_show_toast", &[(DOUBLE, &msg_d)]);
+        blk.call_void(toast, &[(DOUBLE, &msg_d)]);
         return Ok(double_literal(f64::from_bits(0x7FFC_0000_0000_0001)));
     }
 
@@ -221,14 +223,49 @@
         let host_d = arg_values[1].clone();
         let host_i64 = unbox_to_i64(ctx.block(), &host_d);
         let render_d = arg_values[2].clone();
+        let register = if crate::target_layout::wasm32_lowering(ctx.target_triple) {
+            "perry_web_foreach_register"
+        } else {
+            "js_foreach_register"
+        };
         ctx.pending_declares.push((
-            "js_foreach_register".to_string(),
+            register.to_string(),
             crate::types::VOID,
             vec![DOUBLE, I64, DOUBLE],
         ));
         ctx.block().call_void(
-            "js_foreach_register",
+            register,
             &[(DOUBLE, &synth_id_d), (I64, &host_i64), (DOUBLE, &render_d)],
+        );
+        let result = double_literal(f64::from_bits(0x7FFC_0000_0000_0001));
+        arg_group.release(ctx);
+        return Ok(result);
+    }
+
+    // `__foreach_keyed_register(synth_id, host, key, render)` is the keyed
+    // counterpart, emitted by state_desugar for `ForEach(items, key, render)`.
+    if module == "perry/ui" && method == "__foreach_keyed_register" && object.is_none() {
+        if args.len() != 4 {
+            return Ok(double_literal(f64::from_bits(0x7FFC_0000_0000_0001)));
+        }
+        if ctx.target_triple.starts_with("wasm32") {
+            bail!("keyed ForEach is not supported on --target web-runtime yet");
+        }
+        let (arg_values, arg_group) = super::lower_call_args_rooted(ctx, &args[..4])?;
+        let host_i64 = unbox_to_i64(ctx.block(), &arg_values[1]);
+        ctx.pending_declares.push((
+            "js_foreach_keyed_register".to_string(),
+            crate::types::VOID,
+            vec![DOUBLE, I64, DOUBLE, DOUBLE],
+        ));
+        ctx.block().call_void(
+            "js_foreach_keyed_register",
+            &[
+                (DOUBLE, &arg_values[0]),
+                (I64, &host_i64),
+                (DOUBLE, &arg_values[2]),
+                (DOUBLE, &arg_values[3]),
+            ],
         );
         let result = double_literal(f64::from_bits(0x7FFC_0000_0000_0001));
         arg_group.release(ctx);
@@ -251,13 +288,18 @@
         let name_d = arg_values[1].clone();
         let body_d = arg_values[2].clone();
         let body_i64 = unbox_to_i64(ctx.block(), &body_d);
+        let register = if crate::target_layout::wasm32_lowering(ctx.target_triple) {
+            "perry_web_navstack_register_route"
+        } else {
+            "js_navstack_register_route"
+        };
         ctx.pending_declares.push((
-            "js_navstack_register_route".to_string(),
+            register.to_string(),
             crate::types::VOID,
             vec![DOUBLE, DOUBLE, I64],
         ));
         ctx.block().call_void(
-            "js_navstack_register_route",
+            register,
             &[(DOUBLE, &synth_id_d), (DOUBLE, &name_d), (I64, &body_i64)],
         );
         // Return the body handle (already NaN-boxed) so the rewrite can

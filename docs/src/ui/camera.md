@@ -15,6 +15,14 @@ sampling capabilities.
 > capture on those platforms (AVFoundation on macOS, GStreamer/V4L2 on
 > Linux, Media Foundation on Windows, `getUserMedia` on Web) is tracked as
 > a follow-up.
+>
+> **`--target web-runtime`** captures with `getUserMedia`, preferring the
+> rear camera. `cameraStart` makes the browser ask for permission, and the
+> page must be served over HTTPS or from localhost. `cameraSampleColor`
+> returns `-1` until a frame arrives, or if access is refused.
+> `cameraRegisterFrameCallback` passes each new video frame as
+> `width * height * 3` RGB bytes. A handler slower than the video skips frames,
+> and a paused or hidden page delivers none.
 
 ## Quick Example
 

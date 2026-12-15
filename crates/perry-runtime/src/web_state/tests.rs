@@ -47,7 +47,7 @@ use crate::closure::{js_closure_alloc, ClosureHeader, JsFunctionInfo, JsThis};
 use crate::codegen_abi::{JsBody0, JsBody1};
 use std::cell::{Cell, RefCell};
 
-pub(super) fn set_value(handle: i64, ptr: i64) {
+pub(crate) fn set_value(handle: i64, ptr: i64) {
     let text = string::string_as_str(ptr as *const _);
     EVENTS.with_borrow_mut(|events| events.push(format!("{handle}= {text}")));
 }
@@ -63,7 +63,7 @@ pub(super) fn set_text(handle: i64, ptr: i64) {
     EVENTS.with_borrow_mut(|events| events.push(format!("{handle}: {text}")));
 }
 
-pub(super) fn set_hidden(handle: i64, hidden: i64) {
+pub(crate) fn set_hidden(handle: i64, hidden: i64) {
     EVENTS.with_borrow_mut(|events| events.push(format!("{handle}: hidden={hidden}")));
     if let Some(action) = ON_HIDDEN.take() {
         action();
@@ -175,7 +175,7 @@ fn notification_reloads_moving_listeners_and_stops_on_reentrant_release() {
 }
 
 #[test]
-fn button_dispatch_updates_bound_text_and_revokes_listener_handles() {
+fn button_dispatch_updates_bound_text_and_dispose_revokes_listeners() {
     let _nursery = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
     let _evacuation = gc::knob_overrides::ForcedEvacuationTestGuard::on();
@@ -193,27 +193,23 @@ fn button_dispatch_updates_bound_text_and_revokes_listener_handles() {
     let duplicate = perry_web_callback_retain(button);
     assert_ne!(id, duplicate);
     assert_eq!(roots(button), 1);
-    assert_eq!(perry_web_callback_release(duplicate), 1);
-    assert_eq!(roots(button), 1);
     assert_eq!(perry_web_callback_retain(42.0), 0);
     assert_eq!(perry_web_callback_invoke(state as i32), 0);
     gc::gc_collect_minor();
     assert_eq!(roots(button), 0);
     assert_eq!(perry_web_callback_invoke(id), 1);
     assert_eq!(EVENTS.take(), ["23: Count: 1.5 points"]);
-    assert_eq!(perry_web_callback_release(id), 1);
-    assert_eq!(perry_web_callback_release(id), 0);
 
     let other = callback(&CLICK);
     let next = perry_web_callback_retain(other);
-    assert_eq!(perry_web_callback_invoke(id), 0);
     assert_eq!(roots(other), 1);
     perry_web_dispose();
+    assert_eq!(perry_web_callback_invoke(id), 0);
     assert_eq!(roots(other), 0);
     let reattached = perry_web_callback_retain(other);
     assert!(reattached > 0);
     assert_eq!(perry_web_callback_invoke(next), 0);
-    assert_eq!(perry_web_callback_release(reattached), 1);
+    perry_web_dispose();
     assert_eq!(roots(other), 0);
     perry_ui_state_set(state, 17.0);
     assert!(EVENTS.take().is_empty());
@@ -225,7 +221,7 @@ extern "C" fn write_control(_: *const ClosureHeader, _: JsThis, arg: f64) -> f64
 }
 
 #[test]
-fn typed_events_survive_collection_and_reentrant_release() {
+fn typed_events_survive_collection() {
     static WRITE: JsFunctionInfo =
         JsFunctionInfo::of(write_control as JsBody1<ClosureHeader>).with_declared(1);
     let _nursery = gc::CopyingNurseryTestGuard::new(0);
@@ -259,8 +255,6 @@ fn typed_events_survive_collection_and_reentrant_release() {
         assert_eq!(perry_web_control_invoke(toggle, input), 1);
         assert_eq!(perry_ui_state_get(state).to_bits(), expected);
     }
-    assert_eq!(perry_web_callback_release(toggle), 1);
-    assert_eq!(perry_web_control_invoke(toggle, 1.0), 0);
     assert_eq!(perry_web_control_invoke(slider, -1.25), 1);
     assert_eq!(perry_ui_state_get(state), -1.25);
     perry_ui_state_on_change(state, callback(&OBSERVE));
@@ -317,8 +311,35 @@ fn text_events_are_guest_owned_and_drive_bound_fields() {
     assert_eq!(EVENTS.take(), ["7= ", "7= 5"]);
     assert_eq!(type_into(field, &[0xff]), 0);
     assert_eq!(perry_web_control_invoke(field, 1.0), 0);
-    assert_eq!(perry_web_callback_release(field), 1);
-    assert_eq!(type_into(field, b"late"), 0);
     assert_eq!(perry_ui_state_get(bound), 5.0);
     perry_web_dispose();
+    assert_eq!(type_into(field, b"late"), 0);
+}
+
+#[test]
+fn completed_file_and_choice_controls_release_their_callbacks() {
+    let _nursery = gc::CopyingNurseryTestGuard::new(0);
+    let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
+    gc::register_runtime_handle_root_scanner_for_tests();
+
+    let picked = callback(&CLICK);
+    let file = retain(picked, Control::File { data: false });
+    assert_eq!(perry_web_text_invoke(file), 1);
+    assert_eq!(roots(picked), 0);
+    assert_eq!(perry_web_text_invoke(file), 0);
+
+    let chosen = callback(&CLICK);
+    let buttons = [0, 1].map(|index| retain(chosen, Control::Choice { dialog: 7, index }));
+    let other = retain(
+        chosen,
+        Control::Choice {
+            dialog: 8,
+            index: 0,
+        },
+    );
+    assert_eq!(perry_web_callback_invoke(buttons[0]), 1);
+    assert_eq!(perry_web_callback_invoke(buttons[0]), 0);
+    assert_eq!(perry_web_callback_invoke(buttons[1]), 0);
+    assert_eq!(perry_web_callback_invoke(other), 1);
+    assert_eq!(roots(chosen), 0);
 }

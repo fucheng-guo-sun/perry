@@ -21,6 +21,8 @@ mod wasi;
 pub(super) struct LinkInputs {
     pub(super) args: CompileArgs,
     #[cfg(feature = "target-wasi")]
+    pub(super) web_runtime: bool,
+    #[cfg(feature = "target-wasi")]
     pub(super) web_loop: bool,
     pub(super) native_class_receipt: Option<serde_json::Value>,
     pub(super) build_cache_probe: BuildCacheProbe,
@@ -67,6 +69,8 @@ pub(super) struct LinkInputs {
 pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
     let LinkInputs {
         args,
+        #[cfg(feature = "target-wasi")]
+        web_runtime,
         #[cfg(feature = "target-wasi")]
         web_loop,
         native_class_receipt,
@@ -171,6 +175,7 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
             &compiled_features,
             &ctx,
             flavour,
+            web_runtime,
             web_loop,
             format,
             obj_cleanup_paths,
@@ -227,15 +232,25 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
     // the link holds so far (the program's modules, the seed unit, installs).
     // SEEDLINK S1: its slot array is sized by the runtime archives' atom
     // records (a Geisterhand runtime is built later: no slot array).
+    // SEEDEXT1: and laid out in their entry layout, so only the archives the
+    // link takes count: the stdlib only when it is linked (the predicate of
+    // `symbol_stubs::generate`).
     let atom_archives: Vec<PathBuf> = if ctx.needs_geisterhand {
         Vec::new()
     } else {
+        let links_stdlib = ctx.needs_stdlib || is_windows_target(target.as_deref());
         find_runtime_library(target.as_deref())
             .ok()
             .into_iter()
-            .chain(stdlib_lib_resolved.clone())
+            .chain(stdlib_lib_resolved.clone().filter(|_| links_stdlib))
             .collect()
     };
+    // SEEDEXT1: a linked staticlib keeps the image out of its archive: the
+    // runtime's weak image symbol already resolves, so an archive member
+    // defining it is never pulled. `staticlib::link` writes it beside the
+    // archive for the host to link as an object (`--no-link` delivers it with
+    // the other objects).
+    let mut staticlib_atom_image = None;
     if let Some(atom_image) = static_seeds::write_atom_image(
         &args,
         &obj_paths,
@@ -245,8 +260,12 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
         &atom_archives,
     )? {
         obj_cleanup_paths.push(atom_image.clone());
-        obj_paths.push(atom_image);
-        obj_fingerprints.push(None);
+        if args.output_type == "staticlib" && !args.no_link {
+            staticlib_atom_image = Some(atom_image);
+        } else {
+            obj_paths.push(atom_image);
+            obj_fingerprints.push(None);
+        }
     }
 
     // Generate stubs for missing symbols from unresolved imports (npm packages etc.)
@@ -508,6 +527,7 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
             format,
             obj_cleanup_paths,
             obj_paths,
+            staticlib_atom_image,
             &object_cache,
             &optimized_libs,
             &stdlib_lib_resolved,
@@ -622,7 +642,9 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
 
     // CTEVAL: the runner's link wraps every `dispatch` entry with the
     // runtime's gate; the program's own link below does not.
-    let cteval_wrap = cteval.as_ref().map(|c| snap_image::ExtraLinkArgs::append(&c.wrap_args()));
+    let cteval_wrap = cteval
+        .as_ref()
+        .map(|c| snap_image::ExtraLinkArgs::append(&c.wrap_args()));
     // ... and links the runner's runtime archives, whose call funnels check
     // what runtime code calls (`Session::runner_libs`).
     let (first_runtime_lib, first_stdlib_lib) = match &cteval {
@@ -653,7 +675,10 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
     snap_image::verify(&exe_path, &mut image_prep)?;
     if let Some(c) = &cteval {
         if c.explicit() {
-            eprintln!("[cteval] runner link {} ms", first_link.elapsed().as_millis());
+            eprintln!(
+                "[cteval] runner link {} ms",
+                first_link.elapsed().as_millis()
+            );
         }
         // The program's link: no gate wrappers, and the image unit (when a
         // module is imaged) replaces the imaged modules' globals and attach
@@ -688,7 +713,10 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
             )?;
         }
         if c.explicit() {
-            eprintln!("[cteval] program link {} ms", program_link.elapsed().as_millis());
+            eprintln!(
+                "[cteval] program link {} ms",
+                program_link.elapsed().as_millis()
+            );
         }
     }
 

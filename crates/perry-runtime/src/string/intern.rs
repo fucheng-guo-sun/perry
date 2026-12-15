@@ -45,7 +45,7 @@ crate::perry_thread_local! {
 
 #[path = "atom_entry.rs"]
 mod atom_entry;
-use atom_entry::AtomEntry;
+use atom_entry::{AtomEntry, ATOM_ENTRY_LAYOUT};
 
 /// Residual canonical index for runtime-created static keys and unloadable
 /// output. Executable literals are linker-coalesced image objects and do not
@@ -81,7 +81,7 @@ struct ProbeView {
 }
 
 /// Where an [`AtomTable`]'s slots live. `Image`: the program's driver-laid
-/// slot array (`perry_atom_slots`, writable data, `PerryAtomImageV2::slots`),
+/// slot array (`perry_atom_slots`, writable data, `PerryAtomImageV3::slots`),
 /// claimed by the first agent at birth (`intern_birth.rs`); `Heap`: a
 /// Rust-heap buffer. Both are the same weak table: inserts write a slot in
 /// place, the full's metadata rewrite and prune visit every slot of either,
@@ -242,7 +242,9 @@ impl AtomTable {
     ) -> Option<*const StringHeader> {
         let atom = self.probe_from(from, bytes, hash).ok()?;
         #[cfg(test)]
-        if self.slots.is_image() && image_storage_sabotaged(ImageStorageSabotage::HiddenLookupSkipsShade) {
+        if self.slots.is_image()
+            && image_storage_sabotaged(ImageStorageSabotage::HiddenLookupSkipsShade)
+        {
             return Some(atom);
         }
         if !is_image_string(atom) {
@@ -343,7 +345,8 @@ impl AtomTable {
             AtomSlots::Heap(vec![AtomEntry::default(); cap]),
         );
         #[cfg(test)]
-        if old.is_image() && image_storage_sabotaged(ImageStorageSabotage::GrowthDropsImageEntries) {
+        if old.is_image() && image_storage_sabotaged(ImageStorageSabotage::GrowthDropsImageEntries)
+        {
             self.len = 0;
             self.sync_probe();
             return;
@@ -378,8 +381,11 @@ impl AtomTable {
                 self.replace_from(&old);
             }
             AtomSlots::Image(slots) => {
-                let live: Vec<AtomEntry> =
-                    slots.iter().filter(|e| e.string_ptr != 0).copied().collect();
+                let live: Vec<AtomEntry> = slots
+                    .iter()
+                    .filter(|e| e.string_ptr != 0)
+                    .copied()
+                    .collect();
                 slots.fill(AtomEntry::default());
                 self.replace_from(&live);
             }
@@ -1757,15 +1763,25 @@ fn intern_prefix_grows_and_nothing_lives_above_the_width() {
         let above_width = || {
             INTERN_TABLE.with(|c| unsafe {
                 let live = c.live_len();
-                (*c.get()).iter().skip(live).filter(|e| e.string_ptr != 0).count()
+                (*c.get())
+                    .iter()
+                    .skip(live)
+                    .filter(|e| e.string_ptr != 0)
+                    .count()
             })
         };
         intern_all();
-        assert!(INTERN_TABLE.with(|c| c.bits()) > Table::START_BITS, "3000 names grow the table");
+        assert!(
+            INTERN_TABLE.with(|c| c.bits()) > Table::START_BITS,
+            "3000 names grow the table"
+        );
         assert_eq!(above_width(), 0);
         discard_weak_interns();
         INTERN_TABLE.with(|c| unsafe {
-            assert!((*c.get()).iter().all(|e| e.string_ptr == 0), "discard empties every slot");
+            assert!(
+                (*c.get()).iter().all(|e| e.string_ptr == 0),
+                "discard empties every slot"
+            );
         });
         intern_all();
         assert_eq!(above_width(), 0);

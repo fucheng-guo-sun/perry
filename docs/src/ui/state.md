@@ -80,6 +80,53 @@ Render a list from numeric state (the index count):
 {{#include ../../examples/ui/state/snippets.ts:foreach-mutate}}
 ```
 
+### Keyed ForEach
+
+When the rows come from an array, pass the array state and a key function.
+Rows are matched by key, so a change to the array touches only the rows that
+changed:
+
+```typescript
+{{#include ../../examples/ui/state/snippets.ts:foreach-keyed}}
+```
+
+- `key(item, index)` returns a string or a number that is unique in the list.
+  Numbers compare by value (`-0` equals `0`, `NaN` equals `NaN`) and strings by
+  content. A key that appears twice makes its later occurrence a new row, so
+  keep keys unique. Any other key type compares by identity.
+- `render(item, index)` runs once per new key. `item` and `index` are
+  `State` values: when a key stays but its item (`!==`, with `NaN` equal to
+  `NaN`) or position changes,
+  the row's states are set and the bindings inside the row update; `render`
+  does not run again.
+  Annotate both parameters as `State<...>`: an unannotated parameter is read
+  as a plain value, so `.value` on it is `undefined`.
+- A kept row keeps its native view, so focus, scroll position and input text
+  survive inserts, removals and reorders around it. Rows that leave the list
+  are removed and their bindings disposed; only the rows that must change
+  position move.
+- A value that is not an array renders no rows.
+- A throw from `key` or `render` reaches the `set` that started the update. A
+  throwing `key` leaves the rows as they were; a throwing `render` removes the
+  rows, and the next change renders the list afresh.
+- Use the count form for a plain repeat of `n` rows. The keyed form is not
+  available on the web target yet.
+
+### Binding lifetime
+
+Bindings created inside a `ForEach` row (text and input bindings, `onChange`
+callbacks, nested `ForEach`es) live as long as that row. A re-render removes
+the discarded rows' bindings, so later `set` calls only reach the live rows
+and the discarded rows' callbacks no longer pin what they captured. Bindings
+created outside any `ForEach` row last for the life of the app.
+
+On macOS, iOS, tvOS, visionOS and Android the widgets a row creates share
+that lifetime too, and so do the widgets a macOS `LazyVStack` row creates,
+which live until the row scrolls out or the list reloads. Once a widget is
+released its handle reaches nothing: calls that pass it do nothing, and later
+widgets get new handles. Do not keep a row's widget past its row. The other
+platforms keep every widget for the life of the app.
+
 ## Conditional Rendering
 
 Use state to conditionally show widgets:

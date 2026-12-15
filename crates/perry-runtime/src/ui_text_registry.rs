@@ -287,6 +287,7 @@ pub extern "C" fn js_state_set(id_handle: f64, value: f64) {
     crate::arkts_callbacks::perry_arkts_set_text(id_handle, value);
     navstack_dispatch_state_change(&id, value);
     foreach_dispatch_state_change(&id, value);
+    foreach_keyed_dispatch_state_change(&id, value);
 }
 
 // =============================================================================
@@ -467,6 +468,20 @@ per_test_global! {
         Mutex::new(None);
 }
 
+#[derive(Clone)]
+struct KeyedForEachBinding {
+    container_handle: i64,
+    /// NaN-boxed `(item, index) => string | number` closure.
+    key_closure: f64,
+    /// NaN-boxed `(item: State<T>, index: State<number>) => Widget` closure.
+    render_closure: f64,
+}
+
+per_test_global! {
+    static FOREACH_KEYED_REGISTRY: Mutex<Option<std::collections::HashMap<String, Vec<KeyedForEachBinding>>>> =
+        Mutex::new(None);
+}
+
 /// GC root scanner for cross-platform UI state values and `ForEach` render
 /// callbacks held in Rust registries outside the managed heap.
 pub fn scan_ui_text_registry_roots(mark: &mut dyn FnMut(f64)) {
@@ -490,6 +505,15 @@ pub fn scan_ui_text_registry_roots_mut(visitor: &mut crate::gc::RuntimeRootVisit
                 for binding in bindings.iter_mut() {
                     visitor.visit_nanbox_f64_slot(&mut binding.render_closure);
                 }
+            }
+        }
+    }
+    {
+        let mut guard = crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY);
+        if let Some(bindings_by_state) = guard.as_mut() {
+            for binding in bindings_by_state.values_mut().flatten() {
+                visitor.visit_nanbox_f64_slot(&mut binding.key_closure);
+                visitor.visit_nanbox_f64_slot(&mut binding.render_closure);
             }
         }
     }
@@ -518,6 +542,71 @@ pub extern "C" fn js_register_foreach_render_handler(_f: ForEachRenderHandler) {
     // value through the `@State` decorator's automatic re-render path.
 }
 
+/// Keyed render-handler signature: reconcile the host's rows with `items`
+/// (the state's array value), calling `render` once per new key.
+pub type ForEachKeyedHandler =
+    extern "C" fn(container_handle: i64, key_closure: f64, render_closure: f64, items: f64);
+
+#[cfg(not(feature = "ohos-napi"))]
+static FOREACH_KEYED_HANDLER: AtomicPtr<()> = AtomicPtr::new(null_mut());
+
+#[cfg(not(feature = "ohos-napi"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn js_register_foreach_keyed_handler(f: ForEachKeyedHandler) {
+    FOREACH_KEYED_HANDLER.store(f as *mut (), Ordering::Release);
+    // A `ForEach` in the `App` body registers before `App` installs this
+    // handler; paint those hosts now. A repaint of a painted host is a no-op.
+    let synth_ids: Vec<String> = crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY)
+        .as_ref()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    for synth_id in synth_ids {
+        let items = with_state_values(|m| m.get(&synth_id).copied()).unwrap_or(f64::NAN);
+        foreach_keyed_dispatch_state_change(&synth_id, items);
+    }
+}
+
+#[cfg(feature = "ohos-napi")]
+#[unsafe(no_mangle)]
+pub extern "C" fn js_register_foreach_keyed_handler(_f: ForEachKeyedHandler) {}
+
+/// `__foreach_keyed_register("synth_id", container_handle, key, render)`:
+/// records one keyed `ForEach` binding and paints its initial rows from the
+/// state's current items.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_foreach_keyed_register(
+    synth_id_handle: f64,
+    container_handle: i64,
+    key_closure: f64,
+    render_closure: f64,
+) {
+    let synth_id = decode_jsvalue_string(synth_id_handle);
+    register_thread_exit_release();
+    {
+        let mut guard = crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY);
+        guard
+            .get_or_insert_with(std::collections::HashMap::new)
+            .entry(synth_id.clone())
+            .or_default()
+            .push(KeyedForEachBinding {
+                container_handle,
+                key_closure,
+                render_closure,
+            });
+    }
+    let items = with_state_values(|m| m.get(&synth_id).copied()).unwrap_or(f64::NAN);
+    #[cfg(not(feature = "ohos-napi"))]
+    {
+        let raw = FOREACH_KEYED_HANDLER.load(Ordering::Acquire);
+        if !raw.is_null() {
+            let func: ForEachKeyedHandler = unsafe { std::mem::transmute(raw) };
+            func(container_handle, key_closure, render_closure, items);
+        }
+    }
+    #[cfg(feature = "ohos-napi")]
+    let _ = items;
+}
+
 /// `__foreach_register("synth_id", container_handle, render_closure)` —
 /// records one ForEach binding. Called once at App-build time when the
 /// state_desugar pass rewrites `ForEach(stateBinding, render)` to its
@@ -544,16 +633,77 @@ pub extern "C" fn js_foreach_register(
     // Initial paint — match current state value (set by __state_init
     // earlier in the same module init order, so always populated by the
     // time ForEach registration fires).
-    let current_value = with_state_values(|m| m.get(&synth_id).copied());
-    if let Some(value_f64) = current_value {
-        #[cfg(not(feature = "ohos-napi"))]
-        {
-            let raw = FOREACH_RENDER_HANDLER.load(Ordering::Acquire);
-            if !raw.is_null() {
-                let func: ForEachRenderHandler = unsafe { std::mem::transmute(raw) };
-                func(container_handle, render_closure, value_f64);
-            }
+    // The handler runs even with no value yet (NaN paints no rows), because
+    // its first paint is what ties the host to the row that created it.
+    let value_f64 = with_state_values(|m| m.get(&synth_id).copied()).unwrap_or(f64::NAN);
+    #[cfg(not(feature = "ohos-napi"))]
+    {
+        let raw = FOREACH_RENDER_HANDLER.load(Ordering::Acquire);
+        if !raw.is_null() {
+            let func: ForEachRenderHandler = unsafe { std::mem::transmute(raw) };
+            func(container_handle, render_closure, value_f64);
         }
+    }
+    #[cfg(feature = "ohos-napi")]
+    let _ = value_f64;
+}
+
+crate::perry_thread_local! {
+    /// The UI owner scopes entered by frames still running, newest last.
+    /// A landing pad pops the entries of the frames a throw abandoned, so a
+    /// row render that throws cannot leave its owner current.
+    static UI_OWNERS: std::cell::RefCell<crate::exception::marks::CatchStack<u64>> =
+        const { std::cell::RefCell::new(crate::exception::marks::CatchStack::new()) };
+}
+
+/// Make `owner` (0 = none) the current UI owner for the calling frame. The
+/// entry belongs to the caller, so its landing pads keep it and its callers'
+/// pads pop it.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn js_ui_owner_push(owner: u64) {
+    let mark = crate::exception::caller_frame_mark();
+    UI_OWNERS.with(|s| s.borrow_mut().push(mark, owner));
+}
+
+/// Leave the scope opened by the matching [`js_ui_owner_push`].
+#[unsafe(no_mangle)]
+pub extern "C" fn js_ui_owner_pop() {
+    UI_OWNERS.with(|s| s.borrow_mut().pop());
+}
+
+/// The current UI owner's bits; 0 when none.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_ui_owner_current() -> u64 {
+    UI_OWNERS.with(|s| s.borrow().last().copied().unwrap_or(0))
+}
+
+/// Landing pad at stack pointer `sp`: drop the scopes of abandoned frames.
+pub(crate) fn ui_owners_unwind_to(sp: usize) {
+    UI_OWNERS.with(|s| {
+        s.borrow_mut().unwind_to(sp);
+    });
+}
+
+/// Removes every `ForEach` registration painting into `container_handle`;
+/// the render handler calls it when the row that created the host is
+/// disposed. Removed bindings stop being rooted and stop re-rendering.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_foreach_unregister_container(container_handle: i64) {
+    let mut guard = crate::gc::lock_gc_root_registry(&FOREACH_REGISTRY);
+    if let Some(bindings_by_state) = guard.as_mut() {
+        for bindings in bindings_by_state.values_mut() {
+            bindings.retain(|b| b.container_handle != container_handle);
+        }
+        bindings_by_state.retain(|_, bindings| !bindings.is_empty());
+    }
+    if let Some(bindings_by_state) =
+        crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY).as_mut()
+    {
+        for bindings in bindings_by_state.values_mut() {
+            bindings.retain(|b| b.container_handle != container_handle);
+        }
+        bindings_by_state.retain(|_, bindings| !bindings.is_empty());
     }
 }
 
@@ -575,9 +725,57 @@ fn foreach_dispatch_state_change(synth_id: &str, new_value: f64) {
     }
     let func: ForEachRenderHandler = unsafe { std::mem::transmute(raw) };
     for b in &bindings {
-        func(b.container_handle, b.render_closure, new_value);
+        // An earlier handler call may have disposed this host's row and
+        // unregistered it; painting it again would resurrect a dead host.
+        let live = {
+            let guard = crate::gc::lock_gc_root_registry(&FOREACH_REGISTRY);
+            guard
+                .as_ref()
+                .and_then(|m| m.get(synth_id))
+                .and_then(|v| v.iter().find(|c| c.container_handle == b.container_handle))
+                .map(|c| c.render_closure)
+        };
+        if let Some(render_closure) = live {
+            func(b.container_handle, render_closure, new_value);
+        }
     }
 }
+
+/// The keyed counterpart: hands each binding the state's new items array.
+#[cfg(not(feature = "ohos-napi"))]
+fn foreach_keyed_dispatch_state_change(synth_id: &str, new_value: f64) {
+    let hosts: Vec<i64> = {
+        let guard = crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY);
+        match guard.as_ref().and_then(|m| m.get(synth_id)) {
+            Some(v) => v.iter().map(|b| b.container_handle).collect(),
+            None => return,
+        }
+    };
+    let raw = FOREACH_KEYED_HANDLER.load(Ordering::Acquire);
+    if raw.is_null() {
+        return;
+    }
+    let func: ForEachKeyedHandler = unsafe { std::mem::transmute(raw) };
+    for host in hosts {
+        // An earlier handler call may have disposed this host's row.
+        let live = {
+            let guard = crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY);
+            guard
+                .as_ref()
+                .and_then(|m| m.get(synth_id))
+                .and_then(|v| v.iter().find(|c| c.container_handle == host))
+                .map(|c| (c.key_closure, c.render_closure))
+        };
+        // Re-read: an earlier host's render may have let a GC move the array.
+        let items = with_state_values(|m| m.get(synth_id).copied()).unwrap_or(new_value);
+        if let Some((key, render)) = live {
+            func(host, key, render, items);
+        }
+    }
+}
+
+#[cfg(feature = "ohos-napi")]
+fn foreach_keyed_dispatch_state_change(_synth_id: &str, _new_value: f64) {}
 
 #[cfg(feature = "ohos-napi")]
 fn foreach_dispatch_state_change(_synth_id: &str, _new_value: f64) {}
@@ -652,6 +850,18 @@ pub(crate) fn release_ui_text_registry_in_freed_ranges(
         }
         bindings_by_state.retain(|_, bindings| !bindings.is_empty());
     }
+    if let Some(bindings_by_state) = FOREACH_KEYED_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        for bindings in bindings_by_state.values_mut() {
+            bindings.retain(|b| {
+                !freed.holds_value(b.key_closure) && !freed.holds_value(b.render_closure)
+            });
+        }
+        bindings_by_state.retain(|_, bindings| !bindings.is_empty());
+    }
 }
 
 /// Test probe (#11471): how many `ForEach` bindings are registered for
@@ -670,6 +880,7 @@ pub fn foreach_binding_count_for_test(synth_id: &str) -> usize {
 pub(crate) fn test_clear_ui_text_registry_roots() {
     *crate::gc::lock_gc_root_registry(&STATE_VALUES) = None;
     *crate::gc::lock_gc_root_registry(&FOREACH_REGISTRY) = None;
+    *crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY) = None;
 }
 
 #[cfg(test)]
@@ -709,4 +920,31 @@ pub(crate) fn test_ui_text_registry_roots_snapshot() -> (u64, u64) {
         .map(|binding| binding.render_closure.to_bits())
         .unwrap_or(0);
     (state, render)
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_keyed_foreach_roots(key_closure: f64, render_closure: f64) {
+    let mut registry = crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY);
+    let map = registry.get_or_insert_with(std::collections::HashMap::new);
+    map.clear();
+    map.insert(
+        "state".to_string(),
+        vec![KeyedForEachBinding {
+            container_handle: 1,
+            key_closure,
+            render_closure,
+        }],
+    );
+}
+
+/// Bits of the seeded keyed binding's (key, render) closures; 0 when absent.
+#[cfg(test)]
+pub(crate) fn test_keyed_foreach_roots_snapshot() -> (u64, u64) {
+    crate::gc::lock_gc_root_registry(&FOREACH_KEYED_REGISTRY)
+        .as_ref()
+        .and_then(|m| m.get("state"))
+        .and_then(|v| v.first())
+        .map_or((0, 0), |b| {
+            (b.key_closure.to_bits(), b.render_closure.to_bits())
+        })
 }

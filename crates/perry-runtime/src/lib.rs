@@ -409,10 +409,20 @@ pub mod wasi;
 pub(crate) mod wasm_discard;
 mod wasm_instance_state;
 #[cfg(all(target_os = "wasi", target_env = "p1"))]
+mod web_audio;
+#[cfg(all(target_os = "wasi", target_env = "p1"))]
 mod web_button;
+#[cfg(all(target_os = "wasi", target_env = "p1"))]
+mod web_ffi;
+#[cfg(target_os = "wasi")]
+pub mod web_host;
 #[cfg(any(test, all(target_os = "wasi", target_env = "p1")))]
 pub mod web_state;
 pub mod web_storage;
+#[cfg(target_os = "wasi")]
+mod web_system;
+#[cfg(any(test, all(target_os = "wasi", target_env = "p1")))]
+mod web_ui;
 /// WebAssembly host shims (issue #76). The wasmi-backed engine lives in the
 /// separate `perry-wasm-host` crate, which perry links only for a program
 /// that uses WebAssembly; it registers its entry points with the runtime
@@ -1557,6 +1567,20 @@ mod interp_proto_guard;
 
 mod family_never;
 pub(crate) mod proto_key_guard;
+
+/// The Rust stack for a diagnostic report. wasm32 has no unwinder, and naming
+/// `Backtrace` there still links the symbol demangler into every module; the
+/// wasm arm is the text std prints for a backtrace it cannot capture.
+#[cfg(not(target_family = "wasm"))]
+#[inline(always)]
+pub(crate) fn diagnostic_backtrace() -> std::backtrace::Backtrace {
+    std::backtrace::Backtrace::force_capture()
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn diagnostic_backtrace() -> &'static str {
+    "unsupported backtrace"
+}
 pub mod snap_census;
 
 #[cfg_attr(

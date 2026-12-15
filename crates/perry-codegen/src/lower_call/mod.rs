@@ -60,6 +60,8 @@ mod console_rooting_tests;
 #[cfg(test)]
 mod console_site_facts_tests;
 #[cfg(test)]
+mod dataview_intrinsic_tests;
+#[cfg(test)]
 mod ctor_prologue_store_tests;
 mod ctor_prologue_stores;
 /// #8648: what a standalone `<Class>_constructor` symbol RETURNS — see the
@@ -145,6 +147,7 @@ mod typed_shape_bake_tests;
 pub(crate) mod typed_shape_init;
 mod ui_styling;
 mod ui_tables;
+mod web_ffi;
 mod web_storage;
 
 use buffer_intrinsic::{try_emit_buffer_equals_intrinsic, try_emit_buffer_read_intrinsic};
@@ -685,6 +688,15 @@ pub(crate) fn lower_call(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> R
     if let Some(value) = crate::expr::accessor_literal::try_lower(ctx, callee, args)? {
         return Ok(value);
     }
+    // `performance.now()` in a program that reads `performance` no other way
+    // and links no perf_hooks family is the clock
+    // (`CompileOptions::performance_now_is_clock`).
+    if ctx.performance_now_is_clock && perry_hir::folded_call::global_performance_now(callee, args)
+    {
+        return Ok(ctx
+            .block()
+            .call(crate::types::DOUBLE, "js_performance_now", &[]));
+    }
     if let Expr::PropertyGet {
         object,
         property,
@@ -974,3 +986,7 @@ fn lower_call_routes(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Resul
         args.len()
     )
 }
+
+#[cfg(test)]
+#[path = "performance_now_tests.rs"]
+mod performance_now_tests;

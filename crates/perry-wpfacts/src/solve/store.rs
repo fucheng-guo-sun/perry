@@ -310,6 +310,7 @@ impl Model {
             ks.iter()
                 .all(|&a| !self.atom_is_mark(a) && self.atoms[a as usize] != crate::STAR_KEY)
         });
+        let kn = &self.nodes[n as usize];
         match named {
             Some(ks) => {
                 for a in ks {
@@ -706,7 +707,10 @@ impl Model {
         // [[Set]]; an unchecked site keeps the Node treatment.
         if !self.computed_proto_writes
             && self.is_proto_key(key)
-            && self.stores.get(site as usize).is_some_and(|s| s.proto_checked)
+            && self
+                .stores
+                .get(site as usize)
+                .is_some_and(|s| s.proto_checked)
             && !self.own_define_site(site)
         {
             return;
@@ -1128,8 +1132,13 @@ impl Model {
         // check: at a checked site no computed key does (`proto_checked`).
         if (key.is_any()
             && (self.computed_proto_writes
-                || !self.stores.get(site as usize).is_some_and(|s| s.proto_checked))
-            && !num_only && !json_key && self.key_names_known_str(key, "__proto__")
+                || !self
+                    .stores
+                    .get(site as usize)
+                    .is_some_and(|s| s.proto_checked))
+            && !num_only
+            && !json_key
+            && self.key_names_known_str(key, "__proto__")
             || matches!(key, Key::Named(a) if self.is_proto_key(Key::Named(a))))
             && !self.own_define_site(site)
         {

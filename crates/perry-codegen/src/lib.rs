@@ -16,6 +16,30 @@ macro_rules! android_api_level {
     };
 }
 
+/// A try-lowerer called at a fall-back point: `try_lower!(ctx, f(ctx, ..))`.
+///
+/// A try-lowerer answers `Ok(None)` for "no native form, use the generic
+/// lowering", and its caller then lowers the same expression again. So a
+/// `None` comes back before anything is emitted: an operand emitted and then
+/// abandoned runs its side effects twice (`s[p++] << k` advanced `p` by 2,
+/// #16715). A compiler built with debug assertions checks that a `None` left
+/// the function as it found it (blocks, current block, instructions in it)
+/// and panics with the call otherwise. A release build compiles the plain
+/// call.
+#[macro_export]
+macro_rules! try_lower {
+    ($ctx:expr, $call:expr) => {{
+        #[cfg(debug_assertions)]
+        let __emission_mark = $ctx.emission_mark();
+        let __result = $call;
+        #[cfg(debug_assertions)]
+        if let Ok(None) = &__result {
+            $ctx.assert_nothing_emitted(__emission_mark, stringify!($call));
+        }
+        __result
+    }};
+}
+
 mod array_storage;
 pub mod block;
 pub(crate) mod boxed_vars;
@@ -72,6 +96,8 @@ pub(crate) mod proto_constants;
 pub(crate) mod quiet;
 pub use layout_desc::array_families::assign_birth_layouts;
 pub use layout_families::ProgramLayouts;
+#[cfg(all(test, feature = "llvm-inprocess"))]
+mod effect_discipline_tests;
 pub mod linker;
 pub(crate) mod loop_purity;
 pub(crate) mod lower_array_method;
@@ -98,8 +124,6 @@ pub mod native_emit;
 /// for it to assert against.
 #[cfg(all(test, feature = "llvm-inprocess"))]
 mod native_root_coverage;
-#[cfg(all(test, feature = "llvm-inprocess"))]
-mod effect_discipline_tests;
 pub(crate) mod native_value;
 /// The runtime layout facts generated code bakes in (`perry-abi`).
 pub(crate) use perry_abi as runtime_abi;
@@ -147,6 +171,7 @@ mod value_records;
 pub mod wasi_toolchain;
 #[cfg(feature = "target-wasi")]
 mod wasm32;
+pub mod web_ffi;
 pub mod workers;
 
 /// ONCHANGE3: the driver names a proven method body only when codegen would call it directly.

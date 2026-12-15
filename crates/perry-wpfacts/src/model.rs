@@ -758,6 +758,11 @@ pub struct FuncInfo {
     /// (DECISIONS 49). Its body is not walked: `run_ctor_chain` runs the
     /// parent with the `new` call itself.
     pub forwards_super: bool,
+    /// Rule ONCE (`gen/once.rs`): the body runs at most once, from its
+    /// statement `n` on (`Some(0)`: the whole body), at any time: a module
+    /// wrapper's callback, a guarded region (`if (g) return; g = 1; ..`), a
+    /// once body. Unlike `Model::once_fns` it says nothing about order.
+    pub at_most_once: Option<u32>,
     /// An environment-publishing constructor's hidden trailing parameters:
     /// the class environment slot each one is filled from. Instance-capture
     /// constructors keep their forwarded arguments instead. A construction
@@ -3375,17 +3380,18 @@ pub struct Model {
     /// throw goes to unknown code (sunk; no catch reads it).
     pub esc_raise: NodeId,
     /// R-HOSTREPORT: what the runtime reports as uncaught (perry-runtime
-    /// timer.rs `with_timer_uncaught_trap`, exception.rs `print_uncaught`,
+    /// exception.rs `with_uncaught_trap`, exception.rs `print_uncaught`,
     /// promise/rejection.rs `report_unhandled`). Its readers are the
     /// runtime's; it reaches `esc_raise` only when the program may register
     /// a process listener, which is handed the value.
     pub host_report: NodeId,
-    /// W-HOST: what the realm's `process.emit` hands process listeners
-    /// beside reports (the `worker` event's Worker, worker_surface.rs
-    /// `emit_process_worker_event`). No reader of its own: it reaches
-    /// The `worker`, `warning` and `message` listeners of a registration
-    /// (R-PROCLISTEN, `builtins::process_listener_registered`) and, once
-    /// unknown code holds the realm, `esc_raise`.
+    /// W-HOST: the process object's `[[ProcessEvent]]`, what the realm emits
+    /// on it beside reports: the `worker` event's Worker (worker_surface.rs
+    /// `emit_process_worker_event`) and the object a program hands
+    /// `process.emitWarning` (declared at its body, env_misc.rs). No reader
+    /// of its own: it reaches the `worker` and `warning` listeners of a
+    /// registration (R-PROCLISTEN, `builtins::process_listener_registered`)
+    /// and, once unknown code holds the realm, `esc_raise`.
     pub process_event: NodeId,
     /// R-PROCLISTEN: the promises the runtime may name to a rejection
     /// listener (promise/rejection.rs `report_unhandled` and
@@ -3584,6 +3590,13 @@ pub struct Model {
     /// An accessor was installed on `Object.prototype` while solving: every
     /// lookup in the program may run it. Kills every fact (derive).
     pub objproto_accessor: bool,
+    /// R-FREEZE-OBJPROTO: a freeze, seal or preventExtensions may reach
+    /// `Object.prototype` (the first such mark and its reason). It writes no
+    /// value and adds or removes no key (SetIntegrityLevel, ECMA-262 7.3.15),
+    /// so it is no HARD mark (`hard`): its one effect is that later writes
+    /// fail, of which only a failed [[Set]] that would have created a key
+    /// matters to a fact (`objproto_frozen_sets_fail`).
+    pub objproto_frozen: Option<(Hard, u32)>,
     /// Per unit: what this unit's code does to the shared objects
     /// ([`SharedWrite`]), not counting what it replays of other units'.
     pub shared_out: std::collections::BTreeSet<SharedWrite>,
@@ -3788,7 +3801,7 @@ pub struct Model {
     pub idx_call_atom_done: crate::pts::FxHashSet<(NodeId, Tok, CallId, Atom)>,
     /// The interned string-constant sets (`StrSet`) and their index.
     pub str_sets: Vec<Box<[Atom]>>,
-    pub str_set_index: crate::pts::FxHashMap<Box<[Atom]>, StrSet>,
+    pub str_set_index: crate::solve::strs::StrSetIndex,
     /// One source node per string literal atom (`Gen::str_literal`).
     pub str_literals: crate::pts::FxHashMap<Atom, NodeId>,
     /// For-in bodies that define a property under their key.
@@ -4827,7 +4840,11 @@ impl Model {
         if new && !matches!(act, ChainAct::Lookup { .. }) {
             match key {
                 Key::Any(_) => self.visits_any.push((t, origin, key, act)),
-                Key::Named(a) => self.visits_named.entry(a).or_default().push((t, origin, act)),
+                Key::Named(a) => self
+                    .visits_named
+                    .entry(a)
+                    .or_default()
+                    .push((t, origin, act)),
             }
         }
         new

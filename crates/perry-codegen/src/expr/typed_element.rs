@@ -176,6 +176,20 @@ fn selected_kind(ctx: &FnCtx<'_>, object: &Expr, element_offset: u32) -> Option<
     }
 }
 
+/// A STORE through a binding whose declared type names a typed array.
+/// `selected_kind` leaves that binding to `ta_element_read`, which owns its
+/// reads but has no store arm, so the store fell to the generic polymorphic
+/// `[[Set]]`. The site's fact (R-TA-SITE) selects this lowering for it.
+fn binding_store_kind(ctx: &FnCtx<'_>, object: &Expr, element_offset: u32) -> Option<(u8, bool)> {
+    if !matches!(object, Expr::LocalGet(_))
+        || ctx.wpfacts_off
+        || super::ta_element_read::receiver_kind(ctx, object).is_none()
+    {
+        return None;
+    }
+    site_kind(ctx, element_offset).map(|kind| (kind, true))
+}
+
 /// The kind a binding read `id[..]` at `element_offset` lowers with here
 /// (`selected_kind`), when its inline arm exists (no BigInt kind).
 pub(crate) fn binding_kind(ctx: &FnCtx<'_>, id: u32, element_offset: u32) -> Option<u8> {
@@ -226,9 +240,7 @@ pub(crate) fn emit_hoisted_owner(
     let some_end = ctx.block().label.clone();
     ctx.block().br(&join_l);
     ctx.current_block = join;
-    let data = ctx
-        .block()
-        .phi(I64, &[(&base, &some_end), ("0", &from)]);
+    let data = ctx.block().phi(I64, &[(&base, &some_end), ("0", &from)]);
     HoistedOwner {
         kind,
         len,
@@ -339,7 +351,9 @@ pub(crate) fn try_lower_store(
     element_offset: u32,
     strict: bool,
 ) -> Result<Option<String>> {
-    let Some((kind, proven)) = selected_kind(ctx, object, element_offset) else {
+    let Some((kind, proven)) = selected_kind(ctx, object, element_offset)
+        .or_else(|| binding_store_kind(ctx, object, element_offset))
+    else {
         return Ok(None);
     };
     if !key_is_element_candidate(ctx, index) {
@@ -689,7 +703,12 @@ fn emit_admitted_address(
 /// An integer-kind element at `ptr`, sign- or zero-extended to `wide`
 /// (`I32` or `I64`). A Uint32 element read as `I32` keeps its bits: ToInt32
 /// of it is exactly those bits, and `>>> 0` reads them back unsigned.
-fn emit_int_lane(blk: &mut crate::block::LlBlock, ptr: &str, kind: u8, wide: crate::types::LlvmType) -> String {
+fn emit_int_lane(
+    blk: &mut crate::block::LlBlock,
+    ptr: &str,
+    kind: u8,
+    wide: crate::types::LlvmType,
+) -> String {
     let ty = match width_shift(kind) {
         0 => I8,
         1 => I16,

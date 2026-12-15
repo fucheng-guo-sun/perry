@@ -1,8 +1,7 @@
 // Imported callbacks carry registry IDs. Queue them until the guest has
 // unwound, including when a timer or another callback suspends in JSPI.
-const events = [];
-const detached = [];
-let timer, busy = false, disposed = false, ready = false;
+const events = [], terminators = [];
+let timer, busy = false, disposed = false, ready = false, hidden = false;
 let finish, fail;
 let invoke, invokeControl, invokeText, turn;
 const encoder = new TextEncoder();
@@ -15,28 +14,44 @@ const env = createWebDomImports({
         if (!id) throw new Error(`Cannot retain ${kind} callback`);
         const callback = value => {
             if (disposed) return;
-            events.push({ id, value });
+            events.push({ id, value, callback });
             schedule(0);
         };
         callback.id = id;
         callback.pending = () => events.some(event => event.id === id);
+        // For an answer the DOM needs before it returns. False while the guest
+        // is running or suspended, which a second call would reenter.
+        callback.now = value => {
+            if (disposed || busy || !ready) return false;
+            const guest = getGuest(), bytes = encoder.encode(value);
+            const at = guest.perry_web_input_reserve(bytes.length) >>> 0;
+            if (!at) return false;
+            new Uint8Array(guest.memory.buffer, at, bytes.length).set(bytes);
+            busy = true;
+            try {
+                guest.perry_web_text_invoke(id);
+                return true;
+            } catch (error) {
+                console.error(error);
+                return false;
+            } finally {
+                busy = false;
+                schedule(0);
+            }
+        };
         return callback;
     },
+    reserveInput(length) { return getGuest().perry_web_input_reserve(length); },
+    onTerminate(id) { terminators.push(id); },
     onRun() { getGuest().js_set_event_loop_host_driven(1); },
 });
 
-const observer = new MutationObserver(records => {
-    const removed = records.flatMap(record => Array.from(record.removedNodes));
-    if (!removed.length) return;
-    for (const [handle, element] of uiHandles) {
-        if (element._perryCallback && !element.isConnected && removed.some(node => node.contains(element))) {
-            detached.push(element._perryCallback.id);
-            element._perryCallback = undefined;
-            uiHandles.delete(handle);
-        }
-    }
-    if (detached.length) schedule(0);
-});
+// Audio and media events arrive as text on one listener, possibly before `start`.
+if (typeof page === "object" && page) page.emit = (id, value) => {
+    if (disposed) return;
+    events.push({ id, value, callback: { pending: () => false } });
+    schedule(0);
+};
 
 function schedule(delay) {
     if (!ready || busy || disposed) return;
@@ -46,15 +61,22 @@ function schedule(delay) {
 
 function stop(event) {
     if (event?.persisted) return;
+    hidden ||= Boolean(event);
     disposed = true;
     clearTimeout(timer);
-    observer.disconnect();
     removeEventListener("pagehide", stop);
+    // A suspended guest is not re-entered: `pump` calls again once it returns.
     if (busy || !ready) return;
     ready = false;
+    if (hidden) {
+        // `onTerminate` runs now: nothing queued would outlive the page.
+        try {
+            for (const id of terminators.splice(0)) getGuest().perry_web_callback_invoke(id);
+        } catch (error) { console.error(error); }
+    }
     for (const element of uiHandles.values()) element._perryCallback = undefined;
     uiHandles.clear();
-    events.length = detached.length = 0;
+    events.length = 0;
     try {
         getGuest().perry_web_dispose();
         finish();
@@ -71,17 +93,25 @@ async function pump() {
     const deadline = performance.now() + 8;
     try {
         do {
-            while (detached.length) guest.perry_web_callback_release(detached.pop());
             if (events.length) {
-                const { id, value } = events.shift();
+                const { id, value, callback } = events.shift();
                 if (value === undefined) await invoke(id);
                 else if (typeof value !== "string") await invokeControl(id, value);
                 else {
                     const bytes = encoder.encode(value);
                     const at = guest.perry_web_input_reserve(bytes.length) >>> 0;
-                    if (!at) throw new Error("Cannot reserve UI text input");
-                    new Uint8Array(guest.memory.buffer, at, bytes.length).set(bytes);
-                    await invokeText(id);
+                    // An edit too large for guest memory is undone; the app keeps running.
+                    if (at) {
+                        new Uint8Array(guest.memory.buffer, at, bytes.length).set(bytes);
+                        // Before the invoke: a guest write during it is newer.
+                        callback.accepted = value;
+                        await invokeText(id);
+                    } else {
+                        console.error(`Dropped a ${bytes.length}-byte UI text input`);
+                        if (!callback.pending()) for (const element of uiHandles.values()) {
+                            if (element._perryCallback === callback) element.value = callback.accepted ?? "";
+                        }
+                    }
                 }
             }
             if (!disposed && guest.js_event_loop_host_driven()) delay = await turn();
@@ -93,12 +123,14 @@ async function pump() {
     } finally {
         busy = false;
         if (disposed || !guest.js_event_loop_host_driven()) stop();
-        else if (events.length || detached.length) resume.port2.postMessage(null);
+        else if (events.length || page?.queued()) resume.port2.postMessage(null);
         else if (delay >= 0) schedule(delay);
     }
 }
 
 function start() {
+    // A response arriving between turns needs a turn of its own.
+    if (page) page.onEvent = () => schedule(0);
     const guest = getGuest();
     if (!guest.js_event_loop_host_driven()) return;
     invoke = WebAssembly.promising(guest.perry_web_callback_invoke);
@@ -110,7 +142,6 @@ function start() {
         fail = reject;
         ready = true;
         if (disposed) return stop();
-        observer.observe(document.body, { childList: true, subtree: true });
         schedule(0);
     });
 }

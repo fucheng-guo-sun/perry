@@ -21,8 +21,10 @@
 //! Every collection therefore treats each remembered cell as a root object: a
 //! minor marks or copies its young and malloc children, a full marks all of
 //! them, a moving collection rewrites its slots, and the verifiers check every
-//! image cell. A full trace also visits the cells whose shape record is not
-//! static image data ([`root_cells`]). The set is bounded by the image's
+//! image cell. A full trace also visits the realm cells whose shape record is
+//! not static image data; a program cell is visited iff it is remembered, so
+//! every event that makes one need a visit remembers it ([`root_cells`]).
+//! The set is bounded by the image's
 //! cell count. Stores made before #7187's lazy arming are recovered by the
 //! arming reconstruct, which walks the image.
 //!
@@ -124,15 +126,39 @@ pub(crate) unsafe fn install_image_forwarding(header: *mut GcHeader, new_user_ad
 /// Is `child_addr` a cell some collector owns, so that an image slot holding
 /// it must be a root: an arena cell of any generation, or a tracked malloc
 /// cell? Image cells, image strings and other immortal cells are not.
+///
+/// The image extents are tested first: an image→image store (a module value
+/// naming another) is common and needs neither the page map nor the malloc
+/// registry, whose probe may build the registry and hashes every time.
 #[inline]
 pub(super) fn image_child_is_collectable(child_addr: usize) -> bool {
-    !matches!(
+    if is_image_cell(child_addr) {
+        return false;
+    }
+    if !matches!(
         crate::arena::classify_heap_generation(child_addr),
         crate::arena::HeapGeneration::Unknown
-    ) || (child_addr > GC_HEADER_SIZE
+    ) {
+        return true;
+    }
+    #[cfg(test)]
+    MALLOC_PROBES.with(|probes| probes.set(probes.get() + 1));
+    child_addr > GC_HEADER_SIZE
         && super::malloc::gc_malloc_header_is_tracked(
             (child_addr - GC_HEADER_SIZE) as *const GcHeader,
-        ))
+        )
+}
+
+#[cfg(test)]
+thread_local! {
+    static MALLOC_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: malloc-registry probes made by [`image_child_is_collectable`]
+/// on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_malloc_probes_for_tests() -> usize {
+    MALLOC_PROBES.with(|probes| probes.replace(0))
 }
 
 /// Does a bulk slot rewrite of `parent_addr` (fill, reverse, a layout
@@ -198,8 +224,10 @@ unsafe fn cell_holds_collectable_child(header: *mut GcHeader) -> bool {
 
 /// The arming reconstruct's image half (#7187): before the first collection
 /// arms it, the barrier records nothing, so every cell that already holds a
-/// collectable child is remembered by one walk of the image. Returns the
-/// number of cells it added.
+/// collectable child is remembered by one walk of the image. A program cell
+/// whose shape needs a full trace visit ([`program_cell_shape_needs_visit`])
+/// is remembered too: the image may hold it so, and a stamp made before this
+/// walk is in the same state. Returns the number of cells it added.
 #[cold]
 #[inline(never)]
 pub(super) fn reconstruct_image_remembered_set() -> usize {
@@ -209,7 +237,10 @@ pub(super) fn reconstruct_image_remembered_set() -> usize {
     }
     let mut added = 0usize;
     for_each_image_cell(|header| unsafe {
-        if cell_holds_collectable_child(header)
+        let user = header as usize + GC_HEADER_SIZE;
+        if (cell_holds_collectable_child(header)
+            || (crate::value::addr_class::program_image::contains(user)
+                && program_cell_shape_needs_visit(header)))
             && IMAGE_REMEMBERED.with(|set| set.borrow_mut().insert(header as usize))
         {
             added += 1;
@@ -275,17 +306,61 @@ pub(crate) fn image_cell_remembered(header: *const GcHeader) -> bool {
 /// shape's keys (and the record) at the first full collection, even with no
 /// heap child of its own. A static record with image keys (WRT step 2) is
 /// never pruned and its keys never die, so a cell on it needs no visit.
+///
+/// That walk covers the realm only. A program cell is visited iff it is
+/// remembered: every event that makes one need a visit remembers it where it
+/// happens: a collectable child stored (the barrier's image arm, including
+/// the span, relocation and growth-stub paths), a shape stamp onto a record
+/// that needs a carrier ([`note_program_cell_restamped`]), overflow storage
+/// (linked through the object's meta record, a barriered child), and the
+/// image's own state at arming ([`reconstruct_image_remembered_set`]). A
+/// program Array of numbers is never visited. `IMAGE_REMEMBERED` only grows:
+/// nothing outside tests (`forget_for_tests`) removes a cell, which is what
+/// makes "visited iff remembered" sound once a cell is remembered.
 fn root_cells(minor_only: bool) -> Vec<*mut GcHeader> {
-    if minor_only {
-        return image_remembered_headers();
-    }
     let mut cells = image_remembered_headers();
-    for_each_image_cell(|header| {
+    if minor_only || !agent_uses_image() {
+        return cells;
+    }
+    crate::value::addr_class::realm::for_each_cell(&mut |header| {
         if !image_cell_remembered(header) && unsafe { cell_shape_needs_visit(header) } {
             cells.push(header);
         }
     });
     cells
+}
+
+/// Does a full trace have to visit the program cell `header` for its shape's
+/// sake? Only an object carries a shape record the layout visitor notes
+/// (`gc_type_is_object`); every other heap word of any cell is a slot the
+/// barrier remembers when it is stored. A closure's ShapeId is never traced
+/// through the closure (its visit is captures and `props`): a keyed Function
+/// shape is an external carrier the shape table roots (`closure::shape`'s
+/// mint), and its own values and keys live in its bag, installed with the
+/// barrier.
+unsafe fn program_cell_shape_needs_visit(header: *mut GcHeader) -> bool {
+    crate::gc_type_is_object!((*header).obj_type) && cell_shape_needs_visit(header)
+}
+
+/// A shape stamp on the live object at `addr` (the stamp funnels' old-carrier
+/// branch): a program cell now on a record that needs a carrier is
+/// remembered, so every full trace visits it ([`root_cells`]). One range test
+/// for any other receiver. The old-carrier note roots the keys from the next
+/// cycle on; the current open cycle relies on the SATB pre-store and the
+/// carrier-candidate shade.
+#[inline]
+pub(crate) fn note_program_cell_restamped(addr: usize) {
+    if crate::value::addr_class::program_image::contains(addr) {
+        remember_restamped_program_cell(addr);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn remember_restamped_program_cell(addr: usize) {
+    if unsafe { program_cell_shape_needs_visit((addr - GC_HEADER_SIZE) as *mut GcHeader) } {
+        remember_image_cell(addr);
+    }
 }
 
 /// Does a full trace have to visit this cell for its shape's sake? Not when
@@ -399,8 +474,8 @@ pub(super) unsafe fn preflight_image_roots(checker: &mut CopyingNurseryPreflight
 
 /// After a collection that moved objects without the copying minor's own
 /// rewrite (evacuating cycles, old-generation defragmentation, idle
-/// compaction): rewrite every image cell's forwarded slots. Every cell, as a
-/// full trace visits them: the visit also rewrites the shape record's keys
+/// compaction): rewrite the forwarded slots of the cells a full trace visits
+/// ([`root_cells`]): the visit also rewrites the shape record's keys
 /// word an image object may be the only carrier of.
 #[cold]
 #[inline(never)]

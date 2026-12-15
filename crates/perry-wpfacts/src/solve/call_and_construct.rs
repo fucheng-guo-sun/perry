@@ -507,7 +507,9 @@ impl Model {
         if t == TOP {
             self.add_tok(ret, TOP);
         } else {
-            self.add_top_bounded(ret, bound, |_| "result of an opaque builtin function value".into());
+            self.add_top_bounded(ret, bound, |_| {
+                "result of an opaque builtin function value".into()
+            });
         }
         self.add_prim(ret, prim::ALL);
     }
@@ -1930,6 +1932,17 @@ impl Model {
             per_evaluation: false,
             static_methods: Vec::new(),
         });
+        // R-FREEZE-OBJPROTO: a freeze met before this layout is made takes
+        // out the keys a [[Set]] may fail to create (`objproto_set_fails`).
+        if self.objproto_frozen.is_some() {
+            let d: Vec<Atom> = self.tmpls[id as usize]
+                .definite
+                .iter()
+                .copied()
+                .filter(|&a| !self.objproto_set_fails(id, a))
+                .collect();
+            self.tmpls[id as usize].definite = d;
+        }
         self.fn_inst.insert(f, id);
         // DECISIONS 210: a layout made for a function that already left.
         let ft = self.funcs[f as usize].token;

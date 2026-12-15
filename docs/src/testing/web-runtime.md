@@ -20,32 +20,82 @@ Each case compiles into its own temporary directory. Node runs the generated
 stdout and stderr and the exit status against the usual Node oracle or
 explicit expectations. Legacy `--mode web` still uses the HTML host.
 
+The runner grants each program the repository and `/tmp` through
+`PERRY_WEB_PREOPEN` (see [the filesystem rules](../platforms/wasm.md#filesystem-on---target-web-runtime)),
+so fixtures and temporary files are real. The host's confinement rules have their
+own tests, which also run as a `perry` unit test:
+
+```sh
+node --test crates/perry/src/commands/compile/run_pipeline/wasi-fs.test.mjs
+```
+
 The runner reads `tests/parity/snapshots/<platform>-web-runtime/<subject>.json`.
 A missing snapshot means no known failures, not a skipped check. Exit 0 means
 the selection matches its snapshots, 1 means divergence, and 2 means a harness
 error. Keep reports outside the snapshot tree. Do not use `--update` or
 `accept` to make an exploratory run green.
 
-## Browser smoke
+## Browser suite
 
-With an existing `playwright-core` installation visible to Node and its matching
-browser binaries available, run:
+`tests/web-runtime/*.test.mjs` compiles small programs and documentation examples
+with `--target web-runtime`, serves each bundle from `127.0.0.1` and drives it in
+Chromium and WebKit with `playwright-core`. A program's output is read from
+devtools (`page.printed()`), not from the page. It runs under `node --test`, with the
+environment above and `wasmtime` on `PATH` (or `WASMTIME`).
 
 ```sh
-node scripts/web_runtime_browser_smoke.cjs          # Chromium
-node scripts/web_runtime_browser_smoke.cjs webkit   # optional
+npm ci --ignore-scripts
+npx playwright-core install chromium webkit
+npm run test:web-runtime
+node --test --test-name-pattern=webkit tests/web-runtime/styles.test.mjs  # one slice
 ```
 
-The smoke compiles a timer program and opens the generated page in a fresh
-headless browser context. Requests for the HTML, JavaScript and Wasm are
-fulfilled from disk; other requests are blocked. The check requires visible
-`start` and `timer` lines and guest exit status 7. A successful smoke exits 0.
+`harness.mjs` holds the compile, serve and browser lifecycle; fixture programs
+are in `programs/`. A test fails on any uncaught page error, and the page may
+fetch nothing but its own bundle.
 
-For CI, provision the compiler, WASIP1 archive, linker and pinned Node environment
-before the parity job. Start with the two cases above; use `--shard N/M` and
-distinct report paths when expanding coverage. Preserve each runner's exit
-status and archive its report even on failure. Only the separate browser job
-needs Playwright and Chromium.
+| File | What it covers |
+| --- | --- |
+| `bundle.test.mjs` | emitted files, recompile, Node and Wasmtime hosts, event loop handoff, timers and exit status |
+| `dom-seam.test.mjs` | the DOM imports with a hand-written guest; needs no compiler |
+| `page.test.mjs` | what the page provides: `fetch`, time zone and locale, devtools output, `localStorage`, `perry/system` |
+| `counter.test.mjs`, `layout.test.mjs`, `styles.test.mjs` | guest callbacks, stacks and spacers, computed styles of documented examples |
+| `controls.test.mjs`, `textfield.test.mjs`, `visibility.test.mjs` | event order, bursts, detach, bindings and disposal |
+| `ffi.test.mjs` | `declare function` imports from the page's `__ffiImports` and the values that cross |
+| `unicode.test.mjs` | which engines the link installs, and that those programs behave |
+| `runtime-collections.test.mjs` | methods and iterators of `Map`s and `Set`s the runtime builds |
+
+In CI the `web-runtime-browser` job runs the suite against the compiler and
+archive that `wasi-execution-p1` builds. It reports on pull requests but is not
+part of `pr-gate`.
+
+For program parity in CI, provision the compiler, WASIP1 archive, linker and
+pinned Node environment before the job. Start with the two cases above; use
+`--shard N/M` and distinct report paths when expanding coverage. Preserve each
+runner's exit status and archive its report even on failure.
+
+## Closed DOM programs
+
+`web_dom_is_closed` in `crates/perry/src/commands/compile/optimized_libs.rs`
+proves that a one-module `perry/ui` program can only render values and run its
+own callbacks. Such a program links neither the Unicode RegExp tables nor the
+JSON engine, so a wrong proof is not loud: `JSON.*` returns `undefined`. The
+proof admits an explicit set of names and expression kinds and stays open for
+everything else. Admit a new one only with a unit test and a browser control
+showing that it reaches no parser or pattern compiler.
+
+The admitted names are `WEB_DOM_CONSTRUCTORS` and `WEB_DOM_FUNCTIONS`: the
+widgets, state bindings and setters the DOM adapter provides. The admitted
+expressions are literals, locals, arrays, `+`, `-`, template interpolation,
+object literals, synchronous closures and State reads and writes. Loops,
+conditionals, comparisons, property and index reads and any other call, among
+them `console.log`, keep the program open. So does a `State` that no binding,
+`stateOnChange` or reactive `Text` consumes: the compiler rewrites it to a
+string-keyed registry the proof does not cover.
+
+```sh
+node --test tests/web-runtime/unicode.test.mjs   # installers and behavior, both browsers
+```
 
 ## Performance harness
 

@@ -9,12 +9,38 @@ use crate::closure::ClosureHeader;
 
 use super::*;
 
+/// `Array.isArray` semantics, so subclass and Proxy arrays reach the
+/// subclass-aware accessors; anything else is null, never a masked word.
 pub(crate) fn array_ptr_from_value(value: f64) -> *const crate::array::ArrayHeader {
-    let raw = (value.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize;
-    if raw < 0x1000 {
-        std::ptr::null()
-    } else {
-        raw as *const crate::array::ArrayHeader
+    if crate::array::js_array_is_array(value).to_bits() != crate::value::TAG_TRUE {
+        return std::ptr::null();
+    }
+    crate::value::JSValue::from_bits(value.to_bits()).as_pointer::<crate::array::ArrayHeader>()
+}
+
+/// Node's `validateBufferArray`: `buffers` is an array of `ArrayBufferView`s,
+/// checked before the fd.
+pub(crate) fn validate_buffer_array(buffers_value: f64) {
+    let (all_views, buffers_value) = {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let buffers = scope.root_nanbox_f64(buffers_value);
+        let arr = array_ptr_from_value(buffers_value);
+        let mut all_views = !arr.is_null();
+        if all_views {
+            for i in 0..crate::array::js_array_length(arr) {
+                // An index getter runs program code, which can move the array.
+                let arr = array_ptr_from_value(buffers.get_nanbox_f64());
+                let item = crate::array::js_array_get_f64(arr, i);
+                if crate::object::view_brand::view_brand(item).is_none() {
+                    all_views = false;
+                    break;
+                }
+            }
+        }
+        (all_views, buffers.get_nanbox_f64())
+    };
+    if !all_views {
+        crate::validators::throw_invalid_arg_type("buffers", "an ArrayBufferView[]", buffers_value);
     }
 }
 
@@ -143,6 +169,32 @@ pub(crate) unsafe fn fs_open_sync_result(
     path_value: f64,
     flags_value: f64,
 ) -> Result<i32, (std::io::Error, String)> {
+    fs_open_sync_mode_result(
+        path_value,
+        flags_value,
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+    )
+}
+
+/// Pass `mode` to `open(2)`: the umask applies, and only an open that
+/// creates the file uses it.
+fn apply_open_mode(opts: &mut fs::OpenOptions, mode: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode & 0o7777);
+    }
+    #[cfg(not(unix))]
+    let _ = (opts, mode);
+}
+
+/// `fs.open*(path, flags, mode)`: `mode` is node's file mode (default
+/// `0o666`), validated after the path as node's `parseFileMode` does.
+pub(crate) unsafe fn fs_open_sync_mode_result(
+    path_value: f64,
+    flags_value: f64,
+    mode_value: f64,
+) -> Result<i32, (std::io::Error, String)> {
     crate::fs::validate::validate_path("path", path_value);
     let path_str = match decode_path_value(path_value) {
         Some(s) => s,
@@ -153,6 +205,7 @@ pub(crate) unsafe fn fs_open_sync_result(
             ));
         }
     };
+    let mode = super::parse_file_mode(mode_value, "mode");
     if opens_read_only(flags_value) {
         if let Some(bytes) = crate::embedded::lookup(&path_str) {
             let entry = FdEntry::Embedded(std::io::Cursor::new(bytes));
@@ -162,7 +215,8 @@ pub(crate) unsafe fn fs_open_sync_result(
             return Err((enoent_os_error(), path_str));
         }
     }
-    let (opts, append_mode) = open_options_from_flags(flags_value);
+    let (mut opts, append_mode) = open_options_from_flags(flags_value);
+    apply_open_mode(&mut opts, mode);
     match opts.open(crate::agent_state::os_path_str(&path_str)) {
         Ok(file) => Ok(register_opened_file(file, &path_str, append_mode)),
         Err(err) => Err((err, path_str)),
@@ -205,8 +259,15 @@ fn register_opened_file(file: impl Into<FdEntry>, path_str: &str, append_mode: b
 /// `fs.WriteStream` open. Path validation (the throwing kind) already ran on
 /// the constructing turn, so this takes the decoded Rust path and never
 /// throws; the caller turns an `Err` into the stream's `'error'` event.
-pub(crate) fn fs_open_path_str_result(path_str: &str, flags: &str) -> Result<i32, std::io::Error> {
-    let (opts, append_mode) = open_options_from_flag_str(flags);
+/// `mode` is node's `{ mode }`, the `open(2)` mode argument: it applies only
+/// when the open creates the file.
+pub(crate) fn fs_open_path_str_mode_result(
+    path_str: &str,
+    flags: &str,
+    mode: Option<u32>,
+) -> Result<i32, std::io::Error> {
+    let (mut opts, append_mode) = open_options_from_flag_str(flags);
+    apply_open_mode(&mut opts, mode);
     let file = opts.open(crate::agent_state::os_path_str(path_str))?;
     Ok(register_opened_file(file, path_str, append_mode))
 }
@@ -214,11 +275,11 @@ pub(crate) fn fs_open_path_str_result(path_str: &str, flags: &str) -> Result<i32
 // The path; the flags are a number or a flag string read as it is (no
 // coercion); the fd is a number.
 crate::realm_decl! { "node:fs.openSync", effects = { path(arg(0)); stores(fresh); returns(prim(num)) } }
-/// `fs.openSync(path, flags)` — small fd registry for deterministic tests.
+/// `fs.openSync(path, flags, mode)` — small fd registry for deterministic tests.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_fs_open_sync(path_value: f64, flags_value: f64) -> f64 {
+pub extern "C" fn js_fs_open_sync(path_value: f64, flags_value: f64, mode_value: f64) -> f64 {
     unsafe {
-        match fs_open_sync_result(path_value, flags_value) {
+        match fs_open_sync_mode_result(path_value, flags_value, mode_value) {
             Ok(fd) => fd as f64,
             Err((err, path)) => crate::exception::throw_core(fs_error(&err, "open", &path)),
         }
@@ -697,6 +758,7 @@ crate::realm_decl! { "node:fs.readvSync", effects = { coerce(arg(0), ShallowInsp
 /// `fs.readvSync(fd, buffers[, position])` — deterministic Buffer[] subset.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_fs_readv_sync(fd_value: f64, buffers_value: f64, position_value: f64) -> f64 {
+    validate_buffer_array(buffers_value);
     // #2013: always reject a non-number fd; only run the EBADF registry
     // probe when the iovec array is non-empty. Node's empty-array path
     // surfaces `EINVAL` from the syscall instead of the JS-level EBADF —
@@ -796,6 +858,7 @@ crate::realm_decl! { "node:fs.writevSync", effects = { coerce(arg(0), ShallowIns
 /// `fs.writevSync(fd, buffers[, position])` — deterministic Buffer[] subset.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_fs_writev_sync(fd_value: f64, buffers_value: f64, position_value: f64) -> f64 {
+    validate_buffer_array(buffers_value);
     // Match Node: skip fd validation when the buffers array is empty (Node's
     // own writev returns 0 without touching the fd), validate only when
     // there's something to write.

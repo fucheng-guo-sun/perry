@@ -3,12 +3,6 @@
 //!
 //! Extracted from `mod.rs` so the parent module stays under the file-size
 //! gate. Pure code movement — no logic changes.
-//!
-//! NOTE: this module keeps its own copies of `raw_ptr_from_value` /
-//! `gc_type_for_ptr` / `object_ptr_from_value`. The stream/consumers module
-//! has near-identical helpers with slightly different signatures (`*const`
-//! vs `*mut ObjectHeader`); they intentionally live in separate module scopes
-//! so the names don't collide at module root.
 
 use super::fs_promises::{promise_rejected, promise_undefined};
 use crate::closure::{
@@ -59,16 +53,7 @@ unsafe fn gc_type_for_ptr(raw: usize) -> Option<u8> {
 }
 
 pub(crate) fn object_ptr_from_value(value: f64) -> Option<*mut ObjectHeader> {
-    let raw = raw_ptr_from_value(value);
-    if raw < 0x10000 || crate::buffer::is_registered_buffer(raw) {
-        return None;
-    }
-    unsafe {
-        if !matches!(gc_type_for_ptr(raw), Some(crate::gc_object_type_pat!())) {
-            return None;
-        }
-    }
-    Some(raw as *mut ObjectHeader)
+    unsafe { crate::object::native_call_method::object_ptr_from_value(value) }
 }
 
 fn array_ptr_from_value(value: f64) -> Option<*const crate::array::ArrayHeader> {
@@ -606,6 +591,22 @@ pub(crate) extern "C" fn thunk_streamP_pipeline(
     }
 
     let Some(rest) = array_ptr_from_value(options_or_rest) else {
+        // An `fs.WriteStream` opens its file after this call returns, so its
+        // open error (`flags: "wx"` on an existing file) arrives later as an
+        // `error` event: only the classic pipeline waits for it.
+        if crate::fs_hook_slots::is_fs_stream_instance_value(destination, "WriteStream")
+            && !is_pipeline_options(options_or_rest)
+        {
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let source = scope.root_nanbox_f64(source);
+            let destination = scope.root_nanbox_f64(destination);
+            let rest = crate::array::js_array_alloc(0);
+            return stream_list_pipeline(
+                source.get_nanbox_f64(),
+                destination.get_nanbox_f64(),
+                rest,
+            );
+        }
         return direct_stream_promises_pipeline(source, destination, options_or_rest);
     };
     // Node's `pipeline(...streams, options)`: a trailing plain object that is

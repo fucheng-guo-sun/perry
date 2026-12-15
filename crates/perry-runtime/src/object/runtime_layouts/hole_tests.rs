@@ -123,7 +123,8 @@ static mut CLASS_HOLEY: PerryLayoutDesc = PerryLayoutDesc {
     parent_class_id: 0,
     methods: std::ptr::null(),
     gc_header_word: crate::object::layout_desc::layout_gc_header_word(HOLEY::SLOT_COUNT as u32),
-    _tail_pad: [0; 32],
+    chain_image: std::ptr::null(),
+    _tail_pad: [0; crate::object::layout_desc::LAYOUT_DESC_TAIL_PAD],
 };
 
 // A constructor's `Object.defineProperty(this, "holes_b", { value })`: the
@@ -168,7 +169,7 @@ static mut LITERAL_FAMILY: PerryLayoutDesc = PerryLayoutDesc {
     kind: 0,
     integrity: 0,
     slot_count: LITERAL_OPTIONAL::SLOT_COUNT as u32,
-    layout_id: 0x8000008c,
+    layout_id: crate::object::runtime_layouts::test_layout_word(13),
     rep: 0,
     proto: crate::object::layout_desc::LAYOUT_PROTO_OBJECT,
     keys: LITERAL_OPTIONAL::KEYS.as_ptr(),
@@ -181,7 +182,8 @@ static mut LITERAL_FAMILY: PerryLayoutDesc = PerryLayoutDesc {
     gc_header_word: crate::object::layout_desc::layout_gc_header_word(
         LITERAL_OPTIONAL::SLOT_COUNT as u32,
     ),
-    _tail_pad: [0; 32],
+    chain_image: std::ptr::null(),
+    _tail_pad: [0; crate::object::layout_desc::LAYOUT_DESC_TAIL_PAD],
 };
 
 const TRUE: u64 = crate::value::TAG_TRUE;
@@ -912,7 +914,7 @@ mod first_birth {
         kind: 0,
         integrity: 0,
         slot_count: 2,
-        layout_id: 0x8000008d,
+        layout_id: crate::object::runtime_layouts::test_layout_word(14),
         rep: 0,
         proto: crate::object::layout_desc::LAYOUT_PROTO_OBJECT,
         keys: KEYS.as_ptr(),
@@ -923,7 +925,8 @@ mod first_birth {
         parent_class_id: 0,
         methods: std::ptr::null(),
         gc_header_word: crate::object::layout_desc::layout_gc_header_word(2),
-        _tail_pad: [0; 32],
+        chain_image: std::ptr::null(),
+        _tail_pad: [0; crate::object::layout_desc::LAYOUT_DESC_TAIL_PAD],
     };
 
     #[test]

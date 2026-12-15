@@ -12,6 +12,17 @@
 pub const NO_NODE: u32 = u32::MAX;
 /// The permanent empty node, the trie root (`canonical_keys::ROOT_NODE`).
 pub const ROOT_NODE: u32 = 0;
+
+/// R-STATIC-BAND S1: the home-slot hash of a trie edge `(parent node,
+/// appended-slot hash)` in the open-addressed edge index (masked by the
+/// power-of-two capacity, linear probe). The driver places the band's edges
+/// with it; the runtime probes with it.
+#[inline]
+pub const fn edge_slot_hash(parent: u32, edge_hash: u64) -> u64 {
+    let x = edge_hash ^ (parent as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let x = (x ^ (x >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^ (x >> 29)
+}
 /// The default [[Prototype]] identity (`shapes::PROTO_ID_DEFAULT`): answered
 /// from the realm, never a word a record carries.
 pub const PROTO_ID_DEFAULT: u64 = 0;
@@ -137,8 +148,7 @@ pub const fn colour_position(
     store_layout: bool,
 ) -> (bool, bool) {
     // The colour names the key stored at the colour slot inline.
-    if bit >= COLOUR_BITS || slot >= COLOUR_SLOTS || storage != slot || storage >= inline || !data
-    {
+    if bit >= COLOUR_BITS || slot >= COLOUR_SLOTS || storage != slot || storage >= inline || !data {
         return (false, false);
     }
     // An I32 lane's word is no JS value: a 2c arm never reads it.
@@ -155,22 +165,55 @@ mod tests {
     #[test]
     fn colour_position_truth_table() {
         // A data key at its slot, inline, Any lane.
-        assert_eq!(colour_position(3, 2, 2, 4, 0, false, true, true, true), (true, true));
+        assert_eq!(
+            colour_position(3, 2, 2, 4, 0, false, true, true, true),
+            (true, true)
+        );
         // Not stored by shape: read only.
-        assert_eq!(colour_position(3, 2, 2, 4, 0, false, true, true, false), (true, false));
-        assert_eq!(colour_position(3, 2, 2, 4, 0, false, true, false, true), (true, false));
+        assert_eq!(
+            colour_position(3, 2, 2, 4, 0, false, true, true, false),
+            (true, false)
+        );
+        assert_eq!(
+            colour_position(3, 2, 2, 4, 0, false, true, false, true),
+            (true, false)
+        );
         // F64 lane: read and store.
-        assert_eq!(colour_position(3, 2, 2, 4, 0b01, false, true, true, true), (true, true));
+        assert_eq!(
+            colour_position(3, 2, 2, 4, 0b01, false, true, true, true),
+            (true, true)
+        );
         // ConstFn lane: read, no store.
-        assert_eq!(colour_position(3, 2, 2, 4, LANE_SPECIAL, true, true, true, true), (true, false));
+        assert_eq!(
+            colour_position(3, 2, 2, 4, LANE_SPECIAL, true, true, true, true),
+            (true, false)
+        );
         // I32 lane: nothing.
-        assert_eq!(colour_position(3, 2, 2, 4, LANE_SPECIAL, false, true, true, true), (false, false));
+        assert_eq!(
+            colour_position(3, 2, 2, 4, LANE_SPECIAL, false, true, true, true),
+            (false, false)
+        );
         // Wrong slot, spilled, accessor/private, bit or slot out of range.
-        assert_eq!(colour_position(3, 2, 1, 4, 0, false, true, true, true), (false, false));
-        assert_eq!(colour_position(3, 4, 4, 4, 0, false, true, true, true), (false, false));
-        assert_eq!(colour_position(3, 2, 2, 4, 0, false, false, true, true), (false, false));
-        assert_eq!(colour_position(127, 2, 2, 4, 0, false, true, true, true), (false, false));
-        assert_eq!(colour_position(3, 256, 256, 300, 0, false, true, true, true), (false, false));
+        assert_eq!(
+            colour_position(3, 2, 1, 4, 0, false, true, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            colour_position(3, 4, 4, 4, 0, false, true, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            colour_position(3, 2, 2, 4, 0, false, false, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            colour_position(127, 2, 2, 4, 0, false, true, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            colour_position(3, 256, 256, 300, 0, false, true, true, true),
+            (false, false)
+        );
     }
 
     #[test]

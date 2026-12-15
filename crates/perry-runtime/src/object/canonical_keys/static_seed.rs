@@ -83,7 +83,7 @@ pub(crate) unsafe fn from_static_layout(
             }
             let node = &t.nodes[parent as usize];
             if node.published {
-                let existing = CanonicalKeys::new(node.addr as *mut ArrayHeader, count, parent);
+                let existing = weak_hit(node.addr, count, parent);
                 t.note_reached(parent);
                 return existing;
             }
@@ -191,7 +191,7 @@ pub(crate) unsafe fn link_image_list(
             }
             let node = &t.nodes[parent as usize];
             if node.published {
-                let existing = CanonicalKeys::new(node.addr as *mut ArrayHeader, count, parent);
+                let existing = weak_hit(node.addr, count, parent);
                 t.note_reached(parent);
                 return existing;
             }
@@ -202,8 +202,7 @@ pub(crate) unsafe fn link_image_list(
     ))
 }
 
-static SEED_IMAGE_VERIFY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SEED_IMAGE_VERIFY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PLAIN_LISTS_VERIFIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The program's seed image asked birth to check it (`PERRY_SEED_IMAGE_VERIFY`
@@ -253,7 +252,10 @@ pub(crate) unsafe fn birth_seed_nodes(rows: &[crate::codegen_abi::PerryTrieNodeI
 }
 
 impl CanonicalTable {
-    fn birth_image_nodes(&mut self, rows: &[crate::codegen_abi::PerryTrieNodeImageV2]) -> bool {
+    pub(super) fn birth_image_nodes(
+        &mut self,
+        rows: &[crate::codegen_abi::PerryTrieNodeImageV2],
+    ) -> bool {
         if self.nodes.len() != 1 || self.free != NO_NODE || !self.edges.is_empty() {
             return false;
         }
@@ -285,7 +287,7 @@ impl CanonicalTable {
             let next = if skip_edge {
                 NO_NODE
             } else {
-                let head = self.edges.entry((parent, row.edge_hash)).or_insert(NO_NODE);
+                let head = self.edges.head_mut((parent, row.edge_hash));
                 std::mem::replace(head, id)
             };
             self.nodes.push(Node {
@@ -343,7 +345,7 @@ pub(crate) unsafe fn seed_image_node_keys(
             broken_seed_image("a seed's node is not as long as its list");
         }
         if found.published {
-            let existing = CanonicalKeys::new(found.addr as *mut ArrayHeader, count, id);
+            let existing = weak_hit(found.addr, count, id);
             t.note_reached(id);
             return existing;
         }
