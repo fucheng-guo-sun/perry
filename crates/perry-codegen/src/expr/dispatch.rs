@@ -26,6 +26,7 @@ pub(crate) fn lower_expr(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     // expression boundary refreshes them.
     let _fallback = crate::fallback_diag::enter_expr(ctx, expr);
     let _consumed = crate::facts_consumed::enter(expr, &ctx.func.name);
+    crate::verify_facts::dead_site(ctx, expr);
     crate::verify_facts::zero_sign::witness(ctx, expr);
     // What the expression does to the receiver run in flight.
     let run = crate::expr::layout_read::run_transparency(expr);
@@ -64,6 +65,13 @@ fn lower_expr_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     // one. Handlers that care receive it as an argument, because they consult
     // it after lowering their operands — by which point the field is gone.
     let value_discarded = std::mem::take(&mut ctx.discard_this_expr);
+    // R-STDOUT-WRITE-UNBORN: `process.stdout.on(e, f);` registers without
+    // reading the stream, whose value is the only thing that read births.
+    if value_discarded {
+        if let Expr::ProcessStdoutOn { event, handler } = expr {
+            return super::misc_methods::lower_process_stdout_on(ctx, event, handler, true);
+        }
+    }
     // #9856: under `--debug-symbols`, record this expression's source line
     // for the DWARF line table (`crate::debug_info`). No-op otherwise.
     crate::debug_info::mark_expr_location(ctx, expr);

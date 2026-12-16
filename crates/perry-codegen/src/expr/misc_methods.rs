@@ -923,21 +923,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // for the 'resize' event (#347 Phase 3). Other events fall
         // through to the runtime's no-op (silently ignored).
         Expr::ProcessStdoutOn { event, handler } => {
-            let rooted_operands: [&perry_hir::Expr; 2] = [event, handler];
-            let (rooted_values, rooted_group) =
-                crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
-            let event_box = rooted_values[0].clone();
-            let handler_box = rooted_values[1].clone();
-            let blk = ctx.block();
-            let event_handle = unbox_str_handle(blk, &event_box);
-            let handler_handle = unbox_to_i64(blk, &handler_box);
-            let rooted_result = blk.call(
-                DOUBLE,
-                "js_process_stdout_on",
-                &[(I64, &event_handle), (I64, &handler_handle)],
-            );
-            rooted_group.release(ctx);
-            Ok(rooted_result)
+            lower_process_stdout_on(ctx, event, handler, false)
         }
 
         // -------- tty.isatty(fd) (#347 Phase 3) --------
@@ -1207,10 +1193,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         }
 
         // -------- Math.hypot(...values) --------
-        // Routes through `js_math_hypot(a, b)` which uses Rust's
-        // `f64::hypot` (numerically stable for very large / very small
-        // operands vs. the naive sqrt(a² + b²)). For 3+ args we chain:
-        // hypot(a, b, c) ≡ hypot(hypot(a, b), c).
+        // V8's algorithms (perry-math): two arguments in registers to
+        // `js_math_hypot`; three or more on the stack to `js_math_hypot_n`
+        // (V8's three- and N-argument sums are not pairwise hypot).
         Expr::MathHypot(values) => {
             if values.is_empty() {
                 return Ok(double_literal(0.0));
@@ -1222,12 +1207,21 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             }
             let exprs: Vec<&Expr> = values.iter().collect();
             super::dispatch::with_math_operands(ctx, &exprs, |ctx, vals| {
-                let mut acc = vals[0].clone();
-                for rhs in &vals[1..] {
-                    let blk = ctx.block();
-                    acc = blk.call(DOUBLE, "js_math_hypot", &[(DOUBLE, &acc), (DOUBLE, rhs)]);
+                if vals.len() == 2 {
+                    return Ok(ctx.block().call(
+                        DOUBLE,
+                        "js_math_hypot",
+                        &[(DOUBLE, &vals[0]), (DOUBLE, &vals[1])],
+                    ));
                 }
-                Ok(acc)
+                let buffer = ctx.func.alloca_entry_array(DOUBLE, vals.len());
+                let blk = ctx.block();
+                for (i, v) in vals.iter().enumerate() {
+                    let slot = blk.gep(DOUBLE, &buffer, &[(I64, &i.to_string())]);
+                    blk.store(DOUBLE, v, &slot);
+                }
+                let n = vals.len().to_string();
+                Ok(blk.call(DOUBLE, "js_math_hypot_n", &[(PTR, &buffer), (I32, &n)]))
             })
         }
 
@@ -1467,4 +1461,39 @@ mod define_get_accessor_tests {
             );
         }
     }
+}
+
+/// `process.stdout.on(event, handler)`: registers a `resize` callback (#347
+/// Phase 3). Its value is `process.stdout`, read only when the program uses
+/// it: a `discarded` call (`js_process_stdout_on_discard`) births no stream
+/// (R-STDOUT-WRITE-UNBORN).
+pub(crate) fn lower_process_stdout_on(
+    ctx: &mut FnCtx<'_>,
+    event: &Expr,
+    handler: &Expr,
+    discarded: bool,
+) -> Result<String> {
+    if !discarded {
+        crate::lower_call::unborn_site::require_stdio_reach(ctx, "process.stdout")?;
+    }
+    let rooted_operands: [&perry_hir::Expr; 2] = [event, handler];
+    let (rooted_values, rooted_group) =
+        crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
+    let event_box = rooted_values[0].clone();
+    let handler_box = rooted_values[1].clone();
+    let blk = ctx.block();
+    let event_handle = unbox_str_handle(blk, &event_box);
+    let handler_handle = unbox_to_i64(blk, &handler_box);
+    let entry = if discarded {
+        "js_process_stdout_on_discard"
+    } else {
+        "js_process_stdout_on"
+    };
+    let rooted_result = blk.call(
+        DOUBLE,
+        entry,
+        &[(I64, &event_handle), (I64, &handler_handle)],
+    );
+    rooted_group.release(ctx);
+    Ok(rooted_result)
 }

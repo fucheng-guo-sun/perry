@@ -528,6 +528,24 @@ impl RootedAcc {
         all
     }
 
+    /// The current value, re-read from the root. Valid only up to the next
+    /// call that can collect.
+    pub(crate) fn read(&self, ctx: &mut FnCtx<'_>) -> String {
+        match &self.slot {
+            Some(slot) => read_slot(ctx, slot),
+            None => self.value.clone(),
+        }
+    }
+
+    /// Make `next`, a value the caller emitted, the accumulator.
+    pub(crate) fn store(&mut self, ctx: &mut FnCtx<'_>, next: String) {
+        match (&self.slot, self.repr) {
+            (Some(slot), Repr::Ptr) => temp_root::temp_root_set_i64(ctx, &slot.idx, &next),
+            (Some(slot), Repr::Boxed) => temp_root::temp_root_set_double(ctx, &slot.idx, &next),
+            (None, _) => self.value = next,
+        }
+    }
+
     /// Emit `callee(<accumulator>, ...rest)` and return its result register.
     ///
     /// The accumulator is argument **0**, positionally and deliberately. It is
@@ -555,16 +573,11 @@ impl RootedAcc {
     ///
     /// For helpers that may **relocate** what they are handed and return the
     /// current address: `js_array_push_f64` reallocs the element storage,
-    /// `js_object_assign_one` returns the post-collection target. Keeping the
-    /// pre-call register instead is how `Object.assign(t, a, b)` threaded a
-    /// stale `t` into `b`'s link before #7200.
+    /// `js_object_assign_one` returns the post-collection target. Keeping the pre-call
+    /// register instead would pass a stale target to the next call.
     pub(crate) fn advance(&mut self, ctx: &mut FnCtx<'_>, callee: &str, rest: &[Arg<'_>]) {
         let next = self.call(ctx, self.repr.llvm_ty(), callee, rest);
-        match (&self.slot, self.repr) {
-            (Some(slot), Repr::Ptr) => temp_root::temp_root_set_i64(ctx, &slot.idx, &next),
-            (Some(slot), Repr::Boxed) => temp_root::temp_root_set_double(ctx, &slot.idx, &next),
-            (None, _) => self.value = next,
-        }
+        self.store(ctx, next);
     }
 }
 

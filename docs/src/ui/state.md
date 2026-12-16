@@ -109,8 +109,7 @@ changed:
 - A throw from `key` or `render` reaches the `set` that started the update. A
   throwing `key` leaves the rows as they were; a throwing `render` removes the
   rows, and the next change renders the list afresh.
-- Use the count form for a plain repeat of `n` rows. The keyed form is not
-  available on the web target yet.
+- Use the count form for a plain repeat of `n` rows.
 
 ### Binding lifetime
 
@@ -162,6 +161,11 @@ Text can depend on multiple state values:
 This program is built and run by CI (`scripts/run_doc_tests.sh`), so the
 snippet above always matches the compiled artifact under
 [`docs/examples/ui/state/todo_app.ts`](../../examples/ui/state/todo_app.ts).
+
+## Under `perry dev`
+
+`perry dev` keeps number and boolean state values across its rebuild restart;
+see [`perry dev`](../cli/commands.md#dev) for the matching rules and limits.
 
 ## Next Steps
 

@@ -7,7 +7,7 @@
 //! finds), `absence` (what it cannot find) and `callee` (what a call runs).
 
 mod absence;
-mod callee;
+pub(crate) mod callee;
 mod closed_methods;
 pub(crate) mod dispatch;
 mod element;
@@ -29,6 +29,7 @@ use absence::{
 pub(crate) use callee::namespace_callee;
 use callee::{body_name, callee_set, intrinsic_callee, ns_call_binding, ns_export};
 use closed_methods::closed_methods;
+pub use closed_methods::ClassTarget;
 pub(crate) use element::element_facts;
 pub(crate) use element::receiver_set;
 pub use element::{ElementFacts, ElementKey, ElementOp, ReceiverValue};

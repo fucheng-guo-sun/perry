@@ -416,13 +416,19 @@ mod web_button;
 mod web_ffi;
 #[cfg(target_os = "wasi")]
 pub mod web_host;
+// The host compiles `web_state` and `web_ui` for their unit tests only; their
+// callers exist on WASI alone.
 #[cfg(any(test, all(target_os = "wasi", target_env = "p1")))]
+#[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
 pub mod web_state;
 pub mod web_storage;
 #[cfg(target_os = "wasi")]
 mod web_system;
 #[cfg(any(test, all(target_os = "wasi", target_env = "p1")))]
+#[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
 mod web_ui;
+#[cfg(all(target_os = "wasi", target_env = "p1"))]
+pub use web_ui::keyed as web_dom;
 /// WebAssembly host shims (issue #76). The wasmi-backed engine lives in the
 /// separate `perry-wasm-host` crate, which perry links only for a program
 /// that uses WebAssembly; it registers its entry points with the runtime
@@ -733,11 +739,10 @@ pub(crate) mod stdlib_pump {
 
     // Runtime-internal reactor pumps (child_process, node-pty) register here
     // when their first live handle appears, mirroring `STDLIB_PUMP_FN`. The
-    // static calls that used to sit in `js_run_stdlib_pump` pinned those
-    // subsystems (and, via the child-process emitter → cluster chain, the
-    // whole module-namespace web) into every binary; an armed slot links a
-    // reactor exactly when the program can create its handles. Slots are
-    // append-only and idempotent per function.
+    // static calls from `js_run_stdlib_pump` would pin those subsystems (and, via the
+    // child-process emitter → cluster chain, the whole module-namespace web) into every
+    // binary; an armed slot links a reactor exactly when the program can create its handles.
+    // Each reactor owns a fixed slot: arming it again stores the same function.
     const RUNTIME_PUMP_SLOTS: usize = 4;
     static RUNTIME_PUMP_FNS: [AtomicPtr<()>; RUNTIME_PUMP_SLOTS] = [
         AtomicPtr::new(null_mut()),

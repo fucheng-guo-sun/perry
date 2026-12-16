@@ -67,8 +67,7 @@ pub(crate) extern "C" fn regexp_constructor_call_thunk(
 
 // #4569: Map/Set/WeakMap/WeakSet/WeakRef are constructors — calling them
 // without `new` is a TypeError (ECMA-262: an undefined newTarget throws). The
-// bare-call form previously fell through to `global_this_builtin_noop_thunk`
-// and silently returned `undefined`. (`new Map()` uses the separate
+// bare-call form must throw, not return `undefined`. (`new Map()` uses the separate
 // construct-expression path and is unaffected.)
 pub(crate) extern "C" fn map_constructor_call_thunk(
     _closure: *const crate::closure::ClosureHeader,
@@ -225,19 +224,16 @@ pub(crate) extern "C" fn aggregate_error_constructor_call_thunk(
 ///
 /// #10497: answered by comparing against THIS realm's memoized intrinsic
 /// address (`array::prototype_addr`'s `Function` row) — one TLS load, a header
-/// probe for forwarding, and a compare. It used to re-resolve
-/// `globalThis.Function` BY NAME and read its `prototype` dynamic property on
-/// every call ("safer than holding a raw pointer across GC cycles"), and the
-/// universal method dispatcher's own-override check reaches this through
-/// `js_object_has_own` on every dispatched call: 5.4% of Perry's excess
-/// instructions over Node across 14 packages (#11464). The raw-pointer
+/// probe for forwarding, and a compare; no by-name lookup of `globalThis.Function`.
+/// The universal method dispatcher's own-override check reaches this through
+/// `js_object_has_own` on every dispatched call (#11464). The raw-pointer
 /// concern is what the memo's registered root scanner and forwarding-chain
 /// healing already answer for `Array.prototype` / `Object.prototype` (#6981),
 /// per thread so each `perry/thread` agent compares against its own realm
 /// (#7988).
 ///
 /// #10602: `js_new_function_construct` and `is_constructor_value` also ask on
-/// every `new F()`; they now pay the compare instead of the lookup.
+/// every `new F()`.
 pub(crate) fn is_function_prototype_object_value(value: f64) -> bool {
     let jv = JSValue::from_bits(value.to_bits());
     if !jv.is_pointer() {
@@ -406,6 +402,27 @@ pub(crate) extern "C" fn global_this_performance_getter_thunk(
         return f64::from_bits(crate::closure::js_closure_get_capture_bits(closure, 1));
     }
     crate::perf_hook_slots::performance_namespace()
+}
+
+/// Is `pair` (an accessor slot's pair word) the realm's declared
+/// `performance` pair whose getter still answers the performance object:
+/// `get performance`'s closure, no `set performance` having stored a value
+/// in its shared state (capture 0)? Reads two words; runs no code.
+///
+/// # Safety
+/// `pair` is the slot value of an accessor key.
+pub(crate) unsafe fn performance_getter_is_declared(pair: u64) -> bool {
+    let Some(acc) = crate::object::accessor_pair::pair_of_value(pair) else {
+        return false;
+    };
+    if acc.raw_get != 0 || acc.static_get != 0 || !crate::closure::is_closure_bits(acc.get) {
+        return false;
+    }
+    let closure = (acc.get & crate::value::POINTER_MASK) as *const crate::closure::ClosureHeader;
+    let thunk: extern "C" fn(*const crate::closure::ClosureHeader, crate::closure::JsThis) -> f64 =
+        global_this_performance_getter_thunk;
+    (*closure).code() == thunk as *const u8
+        && crate::closure::js_closure_get_capture_bits(closure, 0) != crate::value::TAG_TRUE
 }
 
 /// `set performance`: node's setter stores the value in the pair's shared

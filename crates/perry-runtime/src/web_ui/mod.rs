@@ -14,6 +14,10 @@ mod canvas;
 pub(crate) mod chrome;
 mod dom;
 pub(crate) mod events;
+mod forms;
+#[cfg(all(target_os = "wasi", target_env = "p1"))]
+pub mod keyed;
+pub mod owners;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -37,6 +41,7 @@ enum Kind {
     Text,
     Column,
     Image,
+    DateField,
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +100,8 @@ trait Host {
     fn animate(node: i64, name: &str, from: &str, to: &str, seconds: f64);
     fn scroll_into_view(node: i64);
     fn toast(message: &[u8]);
+    /// Screen readers speak `message`; nothing shows on the page.
+    fn announce(message: &[u8]);
 }
 
 /// Lends the bytes of a guest string to `write`, unless the pointer is null.
@@ -312,12 +319,15 @@ fn row_count(state: f64) -> u32 {
     }
 }
 
-/// Replaces the container's children with `render(0..count)`.
+/// Replaces the container's children with `render(0..count)`, each pass under a new owner so
+/// the bindings its rows make end with the pass.
 extern "C" fn render_foreach(container: i64, render: f64, state: f64) {
     let scope = gc::RuntimeHandleScope::new();
     let render = scope.root_nanbox_f64(render);
     let count = row_count(state);
+    let owner = owners::begin_pass(container);
     Web::set_text(container, b"");
+    crate::ui_text_registry::js_ui_owner_push(owner);
     for index in 0..count {
         let callee = value::js_nanbox_get_pointer(render.get_nanbox_f64());
         let child = closure::js_closure_call1(
@@ -326,10 +336,17 @@ extern "C" fn render_foreach(container: i64, render: f64, state: f64) {
             f64::from(index),
         );
         let child = value::js_nanbox_get_pointer(child);
+        if !owners::is_current(container, owner) {
+            // The replacing pass owns the container now; what this row bound after the
+            // replacement was recorded under the owner it already ended.
+            owners::dispose(owner);
+            break;
+        }
         if child != 0 {
             Web::append(container, child);
         }
     }
+    crate::ui_text_registry::js_ui_owner_pop();
 }
 
 /// `js_foreach_register` for the web: native hosts install their render handler
@@ -619,6 +636,56 @@ pub extern "C" fn perry_ui_widget_set_accessibility_label(widget: i64, label: i6
     with_text(&label, |bytes| {
         Web::set_attribute(widget, "aria-label", bytes)
     });
+}
+
+fn text_attribute(widget: i64, name: &str, text: i64) {
+    let scope = gc::RuntimeHandleScope::new();
+    let text = scope.root_string_ptr(text as *const StringHeader);
+    with_text(&text, |bytes| Web::set_attribute(widget, name, bytes));
+}
+
+/// ARIA has no role for static text, so `"text"` is ignored like an unknown name.
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub extern "C" fn perry_ui_widget_set_accessibility_role(widget: i64, role: i64) {
+    let scope = gc::RuntimeHandleScope::new();
+    let role = scope.root_string_ptr(role as *const StringHeader);
+    with_text(&role, |bytes| {
+        let role: &[u8] = match bytes {
+            b"image" => b"img",
+            b"textfield" => b"textbox",
+            b"button" | b"link" | b"checkbox" | b"radio" | b"slider" | b"list" | b"group" => bytes,
+            _ => return,
+        };
+        Web::set_attribute(widget, "role", role);
+    });
+}
+
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub extern "C" fn perry_ui_widget_set_accessibility_value(widget: i64, text: i64) {
+    text_attribute(widget, "aria-valuetext", text);
+}
+
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub extern "C" fn perry_ui_widget_set_accessibility_hint(widget: i64, text: i64) {
+    text_attribute(widget, "aria-description", text);
+}
+
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub extern "C" fn perry_ui_widget_set_accessibility_hidden(widget: i64, hidden: i64) {
+    let hidden: &[u8] = if hidden != 0 { b"true" } else { b"false" };
+    Web::set_attribute(widget, "aria-hidden", hidden);
+}
+
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub extern "C" fn perry_ui_widget_set_accessibility_identifier(widget: i64, id: i64) {
+    text_attribute(widget, "data-testid", id);
+}
+
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub extern "C" fn perry_ui_accessibility_announce(text: i64) {
+    let scope = gc::RuntimeHandleScope::new();
+    let text = scope.root_string_ptr(text as *const StringHeader);
+    with_text(&text, Web::announce);
 }
 
 /// 0 regular, 1 small, 2 mini, 3 large.

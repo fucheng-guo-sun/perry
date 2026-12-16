@@ -4718,6 +4718,9 @@ version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
 dependencies = [
+ "crc32fast",
+ "hashbrown 0.17.2",
+ "indexmap",
  "memchr",
 ]
 
@@ -5012,6 +5015,7 @@ name = "perry"
 version = "0.5.1663"
 dependencies = [
  "anyhow",
+ "brotli",
  "cc",
  "clap",
  "console",
@@ -5023,6 +5027,7 @@ dependencies = [
  "fslock",
  "libc",
  "log",
+ "memchr",
  "mimalloc",
  "notify",
  "object 0.41.0",
@@ -5495,6 +5500,7 @@ dependencies = [
  "perry-api-manifest",
  "perry-diagnostics",
  "perry-dispatch",
+ "perry-math",
  "perry-parser",
  "perry-runtime-manifest",
  "perry-ui-model",
@@ -5541,6 +5547,13 @@ dependencies = [
  "icu_locale_fallback",
  "icu_provider",
  "zerovec",
+]
+
+[[package]]
+name = "perry-math"
+version = "0.5.1663"
+dependencies = [
+ "libm 0.2.16 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -5624,6 +5637,7 @@ dependencies = [
  "perry-dispatch",
  "perry-hex",
  "perry-intl-data",
+ "perry-math",
  "perry-parser",
  "perry-runtime",
  "perry-runtime-manifest",
@@ -5677,6 +5691,7 @@ dependencies = [
  "perry-http-server",
  "perry-runtime",
  "perry-stdlib",
+ "perry-ui",
 ]
 
 [[package]]

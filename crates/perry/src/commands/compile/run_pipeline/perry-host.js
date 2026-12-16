@@ -23,11 +23,14 @@ function now(id) {
     return id === 0 ? BigInt(Date.now()) * 1000000n : BigInt(Math.floor(performance.now() * 1e6));
 }
 
-// Resolves after `ms`, or with `true` as soon as `early` settles.
+// Resolves after `ms`, or with `true` as soon as `early` (an `arrival`) settles.
 function sleep(ms, early) {
     return new Promise(resolve => {
-        const timer = setTimeout(resolve, ms);
-        if (early) early.then(() => {
+        const timer = setTimeout(() => {
+            if (early) early.cancel();
+            resolve(false);
+        }, ms);
+        if (early) early.promise.then(() => {
             clearTimeout(timer);
             resolve(true);
         });
@@ -36,21 +39,21 @@ function sleep(ms, early) {
 
 // Never re-enter a guest while its startup or a previous turn is suspended.
 // Even a zero deadline yields to the browser between immediate callbacks.
-async function drainHostTurns(guest, page) {
+async function drainHostTurns(guest, answers) {
     if (!guest.js_event_loop_host_driven?.()) return;
     const turn = WebAssembly.promising(guest.perry_web_loop_turn);
     do {
         const delay = await turn();
         if (!guest.js_event_loop_host_driven()) return;
-        if (page?.queued()) continue;
-        if (delay < 0 && !page?.pending()) return;
-        await sleep(delay < 0 ? 2147483647 : Math.min(Math.ceil(delay), 2147483647), page?.pending() && page.arrival());
+        if (answers.queued()) continue;
+        if (delay < 0 && !answers.pending()) return;
+        await sleep(delay < 0 ? 2147483647 : Math.min(Math.ceil(delay), 2147483647), answers.pending() && answers.arrival());
     } while (guest.js_event_loop_host_driven());
 }
 
 // `declare function` imports. Each word is a NaN-boxed value; strings, arrays and
 // objects cross as copies, and a host object stays here behind a handle.
-function createFfiImports(names, getGuest) {
+function createFfiImports(names, spreadNames, getGuest) {
     const view = new DataView(new ArrayBuffer(8));
     const decoder = new TextDecoder("utf-8", { ignoreBOM: true }), encoder = new TextEncoder();
     const handles = [null], ids = new Map();
@@ -110,7 +113,7 @@ function createFfiImports(names, getGuest) {
     }
 
     // As a native link needs the symbol, a call needs the function: there is no stub.
-    return Object.fromEntries(names.map(name => [name, (...words) => {
+    function invoke(name, words) {
         try {
             const call = globalThis.__ffiImports?.[name];
             if (typeof call !== "function") throw new TypeError("web-runtime: __ffiImports." + name + " is not a function");
@@ -118,12 +121,19 @@ function createFfiImports(names, getGuest) {
         } catch (error) {
             raise(error);
         }
-    }]));
+    }
+
+    // A spread call passes one array of the program's holding the arguments.
+    const elements = array => Array.from({ length: getGuest().perry_web_ffi_count(array) >>> 0 },
+        (_, index) => getGuest().perry_web_ffi_element(array, index));
+    const imports = (list, words) => Object.fromEntries(list.map(name => [name, (...args) => invoke(name, words(args))]));
+    return { ffi: imports(names, args => args), ffi_spread: imports(spreadNames, ([array]) => elements(array)) };
 }
 
 async function run() {
     if (!WebAssembly.Suspending || !WebAssembly.promising) {
-        throw new Error("web-runtime requires WebAssembly JavaScript Promise Integration (JSPI).");
+        throw new Error("This page needs a newer browser: Chrome or Edge 137 or later, Firefox 153 or later, "
+            + "or Safari 27 or later. It relies on WebAssembly JavaScript Promise Integration (JSPI).");
     }
     const module = await WebAssembly.compile(await load());
     let instance;
@@ -135,7 +145,9 @@ async function run() {
     const decoders = [null, new TextDecoder(), new TextDecoder()];
     const page = browser ? createPageHost() : null;
     await page?.ready;
-    const environment = (page?.environment() ?? []).map(entry => new TextEncoder().encode(entry + "\0"));
+    // What answers the program's requests: the page, or Node where it can.
+    const answers = page ?? createNodeHost();
+    const environment = answers.environment().map(entry => new TextEncoder().encode(entry + "\0"));
     const lines = [null, "", ""];
     // devtools takes whole messages: hold an unfinished line back.
     function log(fd, text, end) {
@@ -168,7 +180,7 @@ async function run() {
     async function poll(input, events, count, written) {
         if (!count) return INVAL;
         const view = memory();
-        let wait = Infinity, token, kind;
+        let wait = Infinity, token, kind, slack = 0n;
         for (let i = 0; i < count; ++i) {
             const p = input + 48 * i;
             const tag = view.getUint8(p + 8);
@@ -183,12 +195,14 @@ async function run() {
                 wait = ms;
                 token = view.getBigUint64(p, true);
                 kind = tag;
+                slack = view.getBigUint64(p + 32, true);
             }
         }
         while (wait > 0) {
             const delay = Math.min(wait, 2147483647);
-            // A response from the page cuts an idle wait short.
-            if (await sleep(delay, page?.pending() && page.arrival())) break;
+            // A response cuts the event loop's park short; the guest parks with a
+            // nonzero clock precision. A sleep (zero precision) lasts its full time.
+            if (await sleep(delay, slack !== 0n && answers.pending() && answers.arrival())) break;
             wait -= delay;
         }
         const result = memory();
@@ -228,7 +242,8 @@ async function run() {
         fd_fdstat_get(fd, p) {
             if (fd < 0 || fd > 2) return BADF;
             bytes(p, 24).fill(0);
-            memory().setUint8(p, 2);
+            // A character device without seek rights is what `isatty` reads as a terminal.
+            if (!browser && process.getBuiltinModule("node:tty").isatty(fd)) memory().setUint8(p, 2);
             memory().setBigUint64(p + 8, fd === 0 ? READ : WRITE, true);
             return 0;
         },
@@ -248,30 +263,28 @@ async function run() {
         const stdio = wasi[name];
         wasi[name] = stdio ? (fd, ...args) => (fd < 3 ? stdio : call)(fd, ...args) : call;
     }
-    if (page) {
-        const { fd_read, fd_write } = wasi;
-        wasi.fd_write = (fd, iovs, count, written) => {
-            if (fd !== PAGE_FD) return fd_write(fd, iovs, count, written);
-            const request = new Uint8Array(chunks(iovs, count).flatMap(data => [...data]));
-            page.write(request);
-            memory().setUint32(written, request.length, true);
-            return 0;
-        };
-        wasi.fd_read = (fd, iovs, count, written) => {
-            if (fd !== PAGE_FD) return fd_read(fd, iovs, count, written);
-            let total = 0;
-            for (const into of chunks(iovs, count)) total += page.read(into);
-            memory().setUint32(written, total, true);
-            return 0;
-        };
-    }
+    const { fd_read, fd_write } = wasi;
+    wasi.fd_write = (fd, iovs, count, written) => {
+        if (fd !== PAGE_FD) return fd_write(fd, iovs, count, written);
+        const request = new Uint8Array(chunks(iovs, count).flatMap(data => [...data]));
+        if (!answers.write(request)) return BADF;
+        memory().setUint32(written, request.length, true);
+        return 0;
+    };
+    wasi.fd_read = (fd, iovs, count, written) => {
+        if (fd !== PAGE_FD) return fd_read(fd, iovs, count, written);
+        let total = 0;
+        for (const into of chunks(iovs, count)) total += answers.read(into);
+        memory().setUint32(written, total, true);
+        return 0;
+    };
     const dom = browser && typeof createPerryDomSession === "function"
         ? createPerryDomSession(() => instance.exports, page) : null;
-    const declared = [];
+    const declared = [], spread = [];
     for (const imp of WebAssembly.Module.imports(module)) {
         if (imp.module === "env" && dom && Object.hasOwn(dom.env, imp.name)) continue;
-        if (imp.module === "ffi") {
-            declared.push(imp.name);
+        if (imp.module === "ffi" || imp.module === "ffi_spread") {
+            (imp.module === "ffi" ? declared : spread).push(imp.name);
             continue;
         }
         if (imp.module !== "wasi_snapshot_preview1") {
@@ -280,8 +293,8 @@ async function run() {
         if (!Object.hasOwn(wasi, imp.name)) wasi[imp.name] = () => NOSYS;
     }
     try {
-        const ffi = createFfiImports(declared, () => instance.exports);
-        instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: wasi, env: dom?.env, ffi });
+        const ffi = createFfiImports(declared, spread, () => instance.exports);
+        instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: wasi, env: dom?.env, ...ffi });
         // Preview 1 has no working directory and libc starts at "/".
         // crt1 calls the constructors itself, so wasm-ld wraps no export in
         // them: chdir and malloc run bare, and libc finds preopens on demand.
@@ -296,13 +309,14 @@ async function run() {
         }
         await WebAssembly.promising(instance.exports._start)();
         if (dom) await dom.start();
-        else await drainHostTurns(instance.exports, page);
+        else await drainHostTurns(instance.exports, answers);
         return 0;
     } catch (error) {
         if (error instanceof Exit) return error.code;
         throw error;
     } finally {
         dom?.stop();
+        answers.dispose();
         if (browser) for (const fd of [1, 2]) log(fd, decoders[fd].decode(), true);
     }
 }

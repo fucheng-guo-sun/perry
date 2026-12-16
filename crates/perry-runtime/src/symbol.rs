@@ -46,7 +46,7 @@ pub use constructors::{
 pub(crate) use properties::{
     class_static_symbol_keys_for_class, clone_symbol_entries_for_obj_ptr,
     define_symbol_data_property, get_symbol_property_attrs, inspect_custom_symbol_ptr,
-    js_object_define_symbol_accessor, js_object_delete_symbol_property,
+    install_async_dispose, js_object_define_symbol_accessor, js_object_delete_symbol_property,
     js_object_has_own_symbol_property, reflect_symbol_getter_closure_bits,
     set_symbol_property_attrs, set_symbol_property_with_strictness,
     symbol_accessor_descriptor_bits, symbol_property_is_enumerable,
@@ -505,6 +505,13 @@ pub extern "C" fn perry_host_symbol_is_persistent_v1(bits: u64) -> i32 {
 #[cfg(all(test, feature = "native-host-objects"))]
 #[path = "symbol/host_persistent_tests.rs"]
 mod host_persistent_tests;
+
+/// Does the raw word `addr` lie on a handed-out cell of the leaked symbol
+/// space (well-known and persistent runtime symbols)? Reads no memory.
+#[inline]
+pub(crate) fn is_permanent_symbol_space(addr: usize) -> bool {
+    space::holds(addr)
+}
 
 /// Could the raw word `ptr` be a symbol cell of the realm image? Its header
 /// and a whole symbol payload lie inside the image section, aligned: bounds

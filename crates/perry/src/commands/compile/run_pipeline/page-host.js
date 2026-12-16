@@ -3,71 +3,119 @@
 // a request to one descriptor and reads the reply from it.
 const PAGE_FD = 0x70657272;
 
-function createPageHost() {
-    const encoder = new TextEncoder(), decoder = new TextDecoder();
-    const requests = new Map();
-    let events = [], waiting = [], reply = new Uint8Array(0);
-
-    const u32 = n => new Uint8Array([n, n >>> 8, n >>> 16, n >>> 24]);
-    const string = value => {
-        const data = typeof value === "string" ? encoder.encode(value) : value;
-        return [u32(data.length), data];
+// `answer` returns a request's reply, or null when this host does not serve it.
+// The program then reads the reply in pieces.
+function replyChannel(answer) {
+    let reply = new Uint8Array(0);
+    return {
+        write(request) {
+            const data = answer(request);
+            reply = data ?? new Uint8Array(0);
+            return Boolean(data);
+        },
+        read(into) {
+            const n = Math.min(into.length, reply.length);
+            into.set(reply.subarray(0, n));
+            reply = reply.subarray(n);
+            return n;
+        },
     };
-    function concat(parts) {
-        const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-        let at = 0;
-        for (const part of parts) {
-            out.set(part, at);
-            at += part.length;
-        }
-        return out;
-    }
-    // A cursor over one request.
-    function reader(data) {
-        const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-        let at = 0;
-        const next = () => view.getUint32((at += 4) - 4, true);
-        const bytes = () => {
-            const length = next();
-            return data.subarray(at, at += length);
-        };
-        return { next, bytes, text: () => decoder.decode(bytes()), byte: () => data[at++], rest: () => data.slice(at) };
-    }
+}
 
-    function zoneOffset(data) {
-        const ms = Number(new DataView(data.buffer, data.byteOffset).getBigInt64(0, true)) * 1000;
-        let date = new Date(ms), seconds;
-        if (data[8]) {
-            // `ms` is a wall clock: read its fields back as local time.
-            const wall = date;
-            date = new Date(2000, 0, 1);
-            date.setFullYear(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate());
-            date.setHours(wall.getUTCHours(), wall.getUTCMinutes(), wall.getUTCSeconds());
-            seconds = (ms - date.getTime()) / 1000;
-        } else {
-            seconds = -date.getTimezoneOffset() * 60;
-        }
-        return u32(seconds | 0);
+function zoneName() {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+
+function zoneOffset(data) {
+    const ms = Number(new DataView(data.buffer, data.byteOffset).getBigInt64(0, true)) * 1000;
+    let date = new Date(ms), seconds;
+    if (data[8]) {
+        // `ms` is a wall clock: read its fields back as local time.
+        const wall = date;
+        date = new Date(2000, 0, 1);
+        date.setFullYear(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate());
+        date.setHours(wall.getUTCHours(), wall.getUTCMinutes(), wall.getUTCSeconds());
+        seconds = (ms - date.getTime()) / 1000;
+    } else {
+        // From the calendar fields: `getTimezoneOffset` drops the seconds that
+        // historical zones have.
+        const wall = new Date(0);
+        wall.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate());
+        wall.setUTCHours(date.getHours(), date.getMinutes(), date.getSeconds());
+        seconds = (wall.getTime() - ms) / 1000;
     }
+    return new Uint8Array(new Int32Array([seconds]).buffer);
+}
+
+// Node has no page, but its time zone and `fetch` are still the host's. Every
+// other request is refused, as on a host with no channel at all. The environment
+// carries `TZ` only when the host set it.
+function createNodeHost() {
+    // Node's own fetch serves these. A relative URL or any other scheme is declined,
+    // and the program rejects it as Node does.
+    const served = ["http:", "https:", "data:", "blob:"];
+    const fetching = createFetch(url => URL.canParse(url) && served.includes(new URL(url).protocol));
+    const operations = {
+        1: zoneOffset,
+        19: () => new TextEncoder().encode(zoneName()),
+        ...fetching.operations,
+    };
+    return {
+        environment: () => process.env.TZ === undefined ? [] : ["TZ=" + process.env.TZ],
+        ...replyChannel(request => operations[request[0]]?.(request.subarray(1)) ?? null),
+        pending: fetching.pending,
+        queued: fetching.queued,
+        arrival: fetching.arrival,
+        dispose: fetching.dispose,
+    };
+}
+
+function u32(n) {
+    return new Uint8Array([n, n >>> 8, n >>> 16, n >>> 24]);
+}
+function string(value) {
+    const data = typeof value === "string" ? new TextEncoder().encode(value) : value;
+    return [u32(data.length), data];
+}
+function concat(parts) {
+    const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let at = 0;
+    for (const part of parts) {
+        out.set(part, at);
+        at += part.length;
+    }
+    return out;
+}
+// A cursor over one request.
+function reader(data) {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let at = 0;
+    const next = () => view.getUint32((at += 4) - 4, true);
+    const bytes = () => {
+        const length = next();
+        return data.subarray(at, at += length);
+    };
+    return { next, bytes, text: () => new TextDecoder().decode(bytes()), byte: () => data[at++], rest: () => data.slice(at) };
+}
+
+// The program's `fetch`, served by the page or by Node: start, abort and the
+// events received, plus what the host loop needs to wait for them.
+// `resolves` declines a URL this host cannot send.
+function createFetch(resolves, onEvent) {
+    const requests = new Map();
+    let events = [], waiting = [];
 
     function push(id, kind, parts) {
         if (!requests.has(id)) return;
         if (kind > 1) requests.delete(id);
         events.push({ id, data: concat([u32(id), new Uint8Array([kind]), ...parts]) });
         for (const wake of waiting.splice(0)) wake();
-        host.onEvent?.();
+        onEvent?.();
     }
 
-    async function start(data) {
-        const input = reader(data);
-        const id = input.next(), method = input.text(), url = input.text(), redirect = input.text();
-        const headers = [];
-        for (let n = input.next(); n > 0; --n) headers.push([input.text(), input.text()]);
-        const body = input.byte() ? input.rest() : undefined;
-        const controller = new AbortController();
-        requests.set(id, controller);
+    async function send(id, url, options) {
         try {
-            const response = await fetch(url, { method, headers, body, redirect, signal: controller.signal });
+            const response = await fetch(url, options);
             const head = new Uint8Array([response.status, response.status >> 8,
                 response.body ? 1 : 0, response.redirected ? 1 : 0, response.type === "cors" ? 1 : 0]);
             push(id, 0, [head, ...string(response.statusText), ...string(response.url),
@@ -80,9 +128,56 @@ function createPageHost() {
             }
             push(id, 2, []);
         } catch (error) {
-            push(id, 3, [encoder.encode(String(error?.message ?? error))]);
+            // Node names the system error in `cause`; a browser only says the fetch failed.
+            const cause = error?.cause;
+            push(id, 3, [new Uint8Array([cause ? 1 : 0]), ...string(cause?.code ?? ""), ...string(cause?.syscall ?? ""),
+                new TextEncoder().encode(String((cause ?? error)?.message ?? error))]);
         }
     }
+
+    return {
+        operations: {
+            6: data => {
+                const input = reader(data);
+                const id = input.next(), method = input.text(), url = input.text(), redirect = input.text();
+                const headers = [];
+                for (let n = input.next(); n > 0; --n) headers.push([input.text(), input.text()]);
+                const body = input.byte() ? input.rest() : undefined;
+                if (!resolves(url)) return null;
+                const controller = new AbortController();
+                requests.set(id, controller);
+                send(id, url, { method, headers, body, redirect, signal: controller.signal });
+                return new Uint8Array(0);
+            },
+            7: data => {
+                const id = reader(data).next();
+                requests.get(id)?.abort();
+                requests.delete(id);
+                events = events.filter(event => event.id !== id);
+            },
+            8: () => events.shift()?.data,
+        },
+        pending: () => requests.size > 0 || events.length > 0,
+        queued: () => events.length > 0,
+        // Resolves at the next event; `cancel` withdraws a wait that ended another way.
+        arrival() {
+            let wake;
+            const promise = new Promise(resolve => { wake = resolve; });
+            waiting.push(wake);
+            return { promise, cancel: () => waiting.includes(wake) && waiting.splice(waiting.indexOf(wake), 1) };
+        },
+        // The program is over: end what it started.
+        dispose() {
+            for (const controller of requests.values()) controller.abort();
+            requests.clear();
+            events = [];
+        },
+    };
+}
+
+function createPageHost() {
+    const encoder = new TextEncoder(), decoder = new TextDecoder();
+    const fetching = createFetch(() => true, () => host.onEvent?.());
 
     // Storage can be refused (privacy modes) or full; the program keeps its own copy.
     function storage(change) {
@@ -132,14 +227,7 @@ function createPageHost() {
         }),
         4: data => storage(store => store.removeItem(reader(data).text())),
         5: () => storage(store => store.clear()),
-        6: data => { start(data); },
-        7: data => {
-            const id = reader(data).next();
-            requests.get(id)?.abort();
-            requests.delete(id);
-            events = events.filter(event => event.id !== id);
-        },
-        8: () => events.shift()?.data,
+        ...fetching.operations,
         9: data => { window.open(reader(data).text(), "_blank"); },
         10: () => new Uint8Array([matchMedia("(prefers-color-scheme: dark)").matches ? 1 : 0]),
         11: () => encoder.encode(deviceIdiom()),
@@ -155,22 +243,12 @@ function createPageHost() {
     const host = {
         ready,
         onEvent: null,
-        environment: () => [
-            "TZ=" + Intl.DateTimeFormat().resolvedOptions().timeZone,
-            "LANG=" + navigator.language,
-        ],
-        write(request) {
-            reply = operations[request[0]]?.(request.subarray(1)) ?? new Uint8Array(0);
-        },
-        read(into) {
-            const n = Math.min(into.length, reply.length);
-            into.set(reply.subarray(0, n));
-            reply = reply.subarray(n);
-            return n;
-        },
-        pending: () => requests.size > 0 || events.length > 0,
-        queued: () => events.length > 0,
-        arrival: () => new Promise(resolve => waiting.push(resolve)),
+        environment: () => ["TZ=" + zoneName(), "LANG=" + navigator.language],
+        ...replyChannel(request => operations[request[0]]?.(request.subarray(1)) ?? new Uint8Array(0)),
+        pending: fetching.pending,
+        queued: fetching.queued,
+        arrival: fetching.arrival,
+        dispose: fetching.dispose,
     };
     return host;
 }

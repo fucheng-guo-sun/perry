@@ -74,17 +74,15 @@
 //!
 //! A node also holds its list's shape state ([`crate::object::shapes::ListShapes`]):
 //! the FAMILY (every descriptor minted on this list) and, on the node that owns
-//! a backing (`NodeShapes::backing_owner`), the backing's slot index. Both used to
-//! be maps keyed by the keys array's address, an image address for every image
-//! list. Only owned (dictionary) arrays keep address-keyed entries, and those
+//! a backing (`NodeShapes::backing_owner`), the backing's slot index. Only owned
+//! (dictionary) arrays keep address-keyed entries, and those
 //! are heap addresses, fixed by the allocation sequence rather than the link.
 //!
 //! ## Weak, exactly like the transition cache — and that is what bounds it
 //!
-//! #6759 phase 3 made the transition cache's `next_keys` WEAK (rewritten on
-//! move, dropped on death) after strong rooting pinned up to 16,384 keys
-//! arrays and, through them, their descriptors: 786k descriptors on a
-//! workload holding under 400 live objects. This table is weak for the same
+//! The transition cache's `next_keys` is WEAK (rewritten on move, dropped on death, #6759
+//! phase 3): strong rooting pinned up to 16,384 keys arrays and, through them, their
+//! descriptors. This table is weak for the same
 //! reason, through [`prune_dead_canonical_keys`] after full traces. I3 backings are
 //! born old and movement-pinned: minors cannot move or reclaim them.
 //!
@@ -217,7 +215,11 @@ struct Node {
 /// The shape-table half of a node's record (CKI S2), stored as the trie's
 /// second column under the same node id: the trie walk touches only the
 /// `Node` column, and only family and index operations touch this one.
+///
+/// R-STATIC-BAND S1: `repr(C)`, the band's node-shape row
+/// (`perry_abi::PerryBandNodeShapesV1`, asserted in `band`).
 #[derive(Default)]
+#[repr(C)]
 struct NodeShapes {
     /// The node whose list first published this node's backing, or `NO_NODE`
     /// when that is this node itself. Only a tip append publishes a list on
@@ -253,9 +255,19 @@ impl NodeShapes {
 /// The trie's shape column, in fixed pages that never move. An id is its
 /// ordinal (page, slot); growth adds a page and copies nothing, and only the
 /// pages holding an entry that owns heap memory are visited on drop.
+///
+/// R-STATIC-BAND S1: an adopted band's node-shape rows are the column's
+/// first `band_len` ids, in place in the band array; the pages hold the ids
+/// above them (id `band_len + k` is page slot `k`). The band array is never
+/// freed and never moves.
 struct PagedColumn<T> {
+    band: *mut T,
+    band_len: usize,
+    /// A band row may own heap memory (drop visits the band rows).
+    band_heap: bool,
     pages: Vec<Box<[std::mem::MaybeUninit<T>; NODE_PAGE]>>,
-    /// Nodes `0..len` are initialized; every page is full but the last.
+    /// Nodes `0..len` are initialized (band rows first); every page is full
+    /// but the last.
     len: usize,
     /// Pages that hold a node whose shape state owns heap memory: only these
     /// need their nodes dropped (every other node is plain data).
@@ -268,6 +280,9 @@ const NODE_PAGE: usize = 1 << NODE_PAGE_SHIFT;
 impl<T: ShapeColumnEntry> PagedColumn<T> {
     fn with_root(root: T) -> Self {
         let mut store = PagedColumn {
+            band: std::ptr::null_mut(),
+            band_len: 0,
+            band_heap: false,
             pages: Vec::new(),
             len: 0,
             heap_pages: Vec::new(),
@@ -276,9 +291,25 @@ impl<T: ShapeColumnEntry> PagedColumn<T> {
         store
     }
 
+    /// Adopt `len` band rows as ids `0..len`, replacing the column's root.
+    ///
+    /// # Safety
+    /// `rows` names `len >= 1` initialized rows this column owns from now
+    /// on (the program's band, claimed once), none owning heap memory; the
+    /// column holds only its root, which owns none.
+    unsafe fn adopt_band(&mut self, rows: *mut T, len: usize) {
+        debug_assert!(self.len == 1 && self.band_len == 0 && len >= 1);
+        debug_assert!(!self.heap_pages.iter().any(|&h| h));
+        self.pages.clear();
+        self.heap_pages.clear();
+        self.band = rows;
+        self.band_len = len;
+        self.len = len;
+    }
+
     #[inline]
     fn push(&mut self, node: T) {
-        let slot = self.len & (NODE_PAGE - 1);
+        let slot = (self.len - self.band_len) & (NODE_PAGE - 1);
         if slot == 0 {
             self.new_page();
         }
@@ -298,16 +329,24 @@ impl<T: ShapeColumnEntry> PagedColumn<T> {
     /// Node `id`'s shape state may now own heap memory.
     #[inline]
     fn note_heap(&mut self, id: usize) {
-        self.heap_pages[id >> NODE_PAGE_SHIFT] = true;
+        if id < self.band_len {
+            self.band_heap = true;
+        } else {
+            self.heap_pages[(id - self.band_len) >> NODE_PAGE_SHIFT] = true;
+        }
     }
 
     /// # Safety
     /// `id < self.len`.
     #[inline(always)]
     unsafe fn slot(&self, id: usize) -> &T {
+        if id < self.band_len {
+            return &*self.band.add(id);
+        }
+        let k = id - self.band_len;
         self.pages
-            .get_unchecked(id >> NODE_PAGE_SHIFT)
-            .get_unchecked(id & (NODE_PAGE - 1))
+            .get_unchecked(k >> NODE_PAGE_SHIFT)
+            .get_unchecked(k & (NODE_PAGE - 1))
             .assume_init_ref()
     }
 
@@ -315,21 +354,38 @@ impl<T: ShapeColumnEntry> PagedColumn<T> {
     /// `id < self.len`.
     #[inline(always)]
     unsafe fn slot_mut(&mut self, id: usize) -> &mut T {
+        if id < self.band_len {
+            return &mut *self.band.add(id);
+        }
+        let k = id - self.band_len;
         self.pages
-            .get_unchecked_mut(id >> NODE_PAGE_SHIFT)
-            .get_unchecked_mut(id & (NODE_PAGE - 1))
+            .get_unchecked_mut(k >> NODE_PAGE_SHIFT)
+            .get_unchecked_mut(k & (NODE_PAGE - 1))
             .assume_init_mut()
+    }
+
+    /// Is the column's prefix an adopted band array?
+    fn has_band(&self) -> bool {
+        self.band_len != 0
     }
 }
 
 impl<T> Drop for PagedColumn<T> {
     fn drop(&mut self) {
+        if self.band_heap {
+            for id in 0..self.band_len {
+                // SAFETY: an initialized band row, dropped once; the band
+                // array itself is never freed and never read again.
+                unsafe { std::ptr::drop_in_place(self.band.add(id)) };
+            }
+        }
         for (page, &heap) in self.heap_pages.iter().enumerate() {
             if !heap {
                 continue;
             }
             let first = page << NODE_PAGE_SHIFT;
-            for id in first..self.len.min(first + NODE_PAGE) {
+            let base = self.band_len;
+            for id in first..(self.len - base).min(first + NODE_PAGE) {
                 // SAFETY: initialized and dropped exactly once.
                 unsafe { std::ptr::drop_in_place(self.pages[page][id - first].as_mut_ptr()) };
             }
@@ -370,7 +426,7 @@ impl ShapeColumnEntry for NodeShapes {
 
 /// The canonical trie for one agent.
 pub(crate) struct CanonicalTable {
-    nodes: band::BandVec<Node>,
+    nodes: band::BandColumn<Node>,
     /// The nodes' shape-table column, indexed by the same node id.
     shapes: PagedColumn<NodeShapes>,
     free: u32,
@@ -393,7 +449,7 @@ pub(crate) struct CanonicalTable {
 impl CanonicalTable {
     fn new() -> Self {
         Self {
-            nodes: band::BandVec::from_vec(vec![Node {
+            nodes: band::BandColumn::from_vec(vec![Node {
                 addr: 0,
                 published: false,
                 parent: NO_NODE,
@@ -427,8 +483,7 @@ impl CanonicalTable {
         }
     }
 
-    /// Published lists in this table (the count the deleted address index
-    /// used to hold).
+    /// Published lists in this table.
     #[cfg(test)]
     fn published_count(&self) -> usize {
         self.nodes
@@ -542,7 +597,12 @@ impl CanonicalTable {
 
     /// Another arrival reached `id`: its lineage is not unique to one object.
     fn note_reached(&mut self, id: u32) {
-        self.nodes[id as usize].run = 0;
+        // STATICRO1 band guard: an adopted band's node rows are image pages;
+        // a node already off a unique lineage is left unwritten.
+        let node = &mut self.nodes[id as usize];
+        if node.run != 0 {
+            node.run = 0;
+        }
     }
 
     /// Settle the nodes whose arrays did not survive a collection, without
@@ -690,10 +750,15 @@ impl CanonicalTable {
                     node.parent = NO_NODE;
                     node.next = NO_NODE;
                 } else if node.addr != 0 {
-                    node.next = NO_NODE;
+                    // STATICRO1 band guard: relink writes a `next` only when
+                    // it changes, so an unchanged chain leaves the adopted
+                    // band's node pages unwritten.
+                    if node.next != NO_NODE {
+                        node.next = NO_NODE;
+                    }
                     if tail == NO_NODE {
                         *head = cur;
-                    } else {
+                    } else if self.nodes[tail as usize].next != cur {
                         self.nodes[tail as usize].next = cur;
                     }
                     tail = cur;
@@ -778,6 +843,7 @@ static CANON_IN_PLACE_APPENDS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// reports at process exit — so the panic was reachable, and was OBSERVED on
 /// the first measured run before this was written. A table that is gone holds
 /// no canonical arrays, so `None` is not a lost answer; it is the right one.
+#[inline(always)]
 fn try_with_table<R>(f: impl FnOnce(&mut CanonicalTable) -> R) -> Option<R> {
     CANONICAL_KEYS.try_with(|t| f(&mut t.borrow_mut())).ok()
 }
@@ -851,6 +917,7 @@ pub(crate) fn reserve_nodes(nodes: usize) {
 
 /// [`try_with_table`] for a caller that must produce a value. `default` is
 /// what a torn-down table means for that caller, stated at the call site.
+#[inline(always)]
 fn with_table_or<R>(default: R, f: impl FnOnce(&mut CanonicalTable) -> R) -> R {
     try_with_table(f).unwrap_or(default)
 }
@@ -1029,7 +1096,7 @@ impl Appended {
 /// collision, never share a list.
 ///
 /// Out of line, so `Appended::slot_hash`'s string path stays small enough to
-/// inline into every walk, as it did before symbols had their own arm.
+/// inline into every walk.
 ///
 /// # Safety
 /// `v` is a live keys-array slot.
@@ -1045,14 +1112,7 @@ unsafe fn non_string_slot_hash(v: JSValue) -> u64 {
     v.bits() ^ 0x9E37_79B9_7F4A_7C15
 }
 
-#[inline]
-fn edge_hash_with_entry(hash: u64, entry: u64) -> u64 {
-    if entry == 0 {
-        hash
-    } else {
-        (hash ^ entry.wrapping_mul(0x9E37_79B9_7F4A_7C15)).rotate_left(29)
-    }
-}
+use perry_abi::facts::{edge_entry, edge_hash_with_entry};
 
 /// The one exit of a list from the weak trie (WEAKBAR1). Every lookup that
 /// hands a caller a list the table holds (`probe`, `probe_born_layout`,
@@ -1090,6 +1150,15 @@ fn shade_weak_hit(addr: usize) {
         return;
     }
     crate::gc::gc_weak_read_shade(crate::value::js_nanbox_pointer(addr as i64).to_bits());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only sabotage: [`canonical_address_is_recycled`] skips its image
+    /// answer, so a host collection retires the image lists' nodes
+    /// (`gc/external_weak_tests.rs` twin).
+    pub(crate) static IMAGE_LIST_RECYCLED_SABOTAGE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -1881,6 +1950,19 @@ pub(crate) unsafe fn empty_backing(_proof: &SharedLayout) -> CanonicalKeys {
     }) {
         return weak_hit(addr, 0, ROOT_NODE);
     }
+    // R-CLASS-KEY-CELL B1: a program whose seed image names its empty list
+    // cell publishes that cell on the root, in every agent, so a keys global
+    // of no keys holds the canonical list from the link on. An image cell is
+    // never collected, so the root owns no backing for it.
+    if let Some(cell) = crate::object::static_shapes::program_empty_list() {
+        debug_assert!(crate::gc::image_cells::is_image_cell(cell as usize));
+        return with_table_or(CanonicalKeys::new(cell, 0, ROOT_NODE), |t| {
+            if !t.nodes[ROOT_NODE as usize].published {
+                t.publish(ROOT_NODE, cell as usize, true);
+            }
+            weak_hit(t.nodes[ROOT_NODE as usize].addr, 0, ROOT_NODE)
+        });
+    }
     let fresh = crate::array::js_array_alloc_canonical_keys(0, true, false);
     stamp_shared(fresh);
     with_table_or(CanonicalKeys::new(fresh, 0, ROOT_NODE), |t| {
@@ -2029,17 +2111,35 @@ pub(crate) fn prune_dead_canonical_keys(is_dead_owner: &dyn Fn(usize) -> bool) {
 
 /// An address is only a keys array while the cell at it still IS an array:
 /// the arena recycles addresses, and a recycled tenant answers "alive" to
-/// `is_dead_owner`. Twin of `shape_keys_address_is_recycled`.
+/// `is_dead_owner`. Twin of `shape_keys_address_is_recycled`. An address the
+/// host's post-trace query does not attribute (an image cell, any cell outside
+/// the host heap) is not recycled: the refusal proves nothing.
 fn canonical_address_is_recycled(addr: usize) -> bool {
+    // An image list (a seed's cell, the program's empty list) is immortal
+    // data: never recycled. Asked first, by range: under a host collection
+    // the header probe below refuses every address the host does not own,
+    // which an image cell never is.
+    #[cfg(test)]
+    let image_answer = !IMAGE_LIST_RECYCLED_SABOTAGE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let image_answer = true;
+    if image_answer && crate::gc::image_cells::is_image_cell(addr) {
+        return false;
+    }
+    use crate::value::addr_class::TrackedProbe;
     // SAFETY: a read-only tracked-header probe, which tolerates an address
     // that is no longer a tracked cell.
     unsafe {
-        match crate::value::addr_class::try_read_tracked_gc_header(addr) {
-            Some(gc) => {
+        match crate::value::addr_class::probe_tracked_gc_header(addr) {
+            TrackedProbe::Live(gc) => {
                 let ty = (*gc.as_ptr()).obj_type;
                 crate::gc_type_is_not_array!(ty) && ty != crate::gc::GC_TYPE_LAZY_ARRAY
             }
-            None => true,
+            TrackedProbe::Dead => true,
+            TrackedProbe::Unknown => {
+                crate::value::addr_class::debug_assert_unknown_is_immortal(addr);
+                false
+            }
         }
     }
 }

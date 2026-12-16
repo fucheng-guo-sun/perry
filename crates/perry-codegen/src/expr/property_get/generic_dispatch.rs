@@ -40,11 +40,9 @@ pub(crate) const PACKED_SPILL_FLIP: i64 = 0xC000_0000;
 ///
 /// Every consumer of the key — `js_object_get_field_ic_miss`, the two
 /// `js_object_get_field_by_name_f64` arms, the class-ref helper — sits on a
-/// COLD edge of the dispatch diamond, but the load used to be emitted once up
-/// front, in the entry block, so the hit path of every generic property read
-/// paid a dependent load of a global it never used. Emitting it per consumer
-/// duplicates dead-cheap code into blocks that are already making a call, and
-/// takes the load off the fast path entirely.
+/// COLD edge of the inline dispatch diamond, so the load is emitted per consumer: the
+/// inline hit path never pays for a global it does not use. The exceptions load it up
+/// front: the typed-feedback observe call and the outlined site.
 ///
 /// The pool entry is a *mutable* global — GC evacuation rewrites it — so
 /// re-reading it at each consumer is not merely cheap, it is the correct
@@ -77,12 +75,17 @@ fn recv_handle(
     }
 }
 
-/// Byte offset of `MapHeader::meta` / `SetHeader::meta` (LP64), the cell's
+/// Byte offsets of `MapHeader::meta` and `SetHeader::meta`, the cell's
 /// `ObjectMeta` edge the inline `.size` arm requires null. The runtime pins
-/// both with `offset_of!` asserts; `collection_meta_offsets_match_the_runtime`
-/// ties these literals to them.
-pub(super) const MAP_HEADER_META_OFFSET: &str = "24";
-pub(super) const SET_HEADER_META_OFFSET: &str = "16";
+/// them per pointer width with `offset_of!` asserts;
+/// `collection_meta_offsets_match_the_runtime` ties these literals to them.
+pub(super) const fn collection_meta_offsets(ilp32: bool) -> (&'static str, &'static str) {
+    if ilp32 {
+        ("16", "12")
+    } else {
+        ("24", "16")
+    }
+}
 
 /// `perry_runtime::gc::GC_FLAG_FORWARDED` (0x80), spelled as a signed `i8`.
 const GC_FLAG_FORWARDED_I8: &str = "-128";
@@ -888,17 +891,14 @@ pub(crate) fn lower_property_site_tail(
             .cond_br(&is_collection, &meta_label, &probe_label);
         ctx.current_block = meta_idx;
         let handle = recv_handle(ctx, fused_recv.as_ref(), &entry_handle);
-        let meta_offset = ctx.block().select(
-            I1,
-            &is_map,
-            I64,
-            MAP_HEADER_META_OFFSET,
-            SET_HEADER_META_OFFSET,
-        );
+        let ilp32 = crate::target_layout::target_is_ilp32(ctx.target_triple);
+        let (map_meta, set_meta) = collection_meta_offsets(ilp32);
+        let meta_offset = ctx.block().select(I1, &is_map, I64, map_meta, set_meta);
         let meta_addr = ctx.block().add(I64, &handle, &meta_offset);
         let meta_ptr = ctx.block().inttoptr(I64, &meta_addr);
-        let meta = ctx.block().load(I64, &meta_ptr);
-        let no_meta = ctx.block().icmp_eq(I64, &meta, "0");
+        let meta_ty = if ilp32 { I32 } else { I64 };
+        let meta = ctx.block().load(meta_ty, &meta_ptr);
+        let no_meta = ctx.block().icmp_eq(meta_ty, &meta, "0");
         ctx.block()
             .cond_br(&no_meta, &intrinsic_label, &probe_label);
         ctx.current_block = intrinsic_idx;
