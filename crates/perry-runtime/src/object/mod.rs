@@ -193,6 +193,7 @@ pub(crate) mod owned_state_bag;
 pub(crate) mod prop_plan;
 pub(crate) mod proto_validity;
 pub(crate) mod shape_store;
+pub(crate) mod ui_state_handle;
 pub(crate) use global_this::{
     default_prepare_stack_trace_func_ptr, is_array_prototype_method_value,
     scan_error_constructor_root_mut, ERROR_CONSTRUCTOR_PTR,
@@ -1740,11 +1741,6 @@ fn transition_cache_insert(
     }
     // Eagerly stabilize small shapes so growth cannot invalidate a cached
     // target. Large one-off dictionaries stay lazy to avoid prefix copies.
-}
-
-pub fn scan_object_cache_roots(mark: &mut dyn FnMut(f64)) {
-    let mut visitor = crate::gc::RuntimeRootVisitor::for_copy(mark);
-    scan_object_cache_roots_mut(&mut visitor);
 }
 
 pub fn scan_object_cache_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
