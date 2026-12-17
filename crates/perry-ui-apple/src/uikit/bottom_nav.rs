@@ -1,26 +1,27 @@
-//! Issue #553 — `BottomNavigation` on UIKit: a UITabBar. `tabbar` is one whose icons come from
+//! `BottomNavigation` on UIKit: a UITabBar. `tabbar` is one whose icons come from
 //! the labels.
 
-use crate::callbacks::{call_later, HeldCallback};
-use crate::widgets::keep_alive;
+use crate::callbacks::call_later;
+use crate::widgets::{graphics, keep_alive};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, AnyThread, DefinedClass};
 use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSString};
 use objc2_ui_kit::{UITabBar, UITabBarItem, UIView};
 use perry_ffi::copy_string_from_raw as str_from_header;
+use perry_ui::callback::Callback;
 
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "PerryTabBarDelegate"]
-    #[ivars = HeldCallback]
+    #[ivars = Callback]
     struct PerryTabBarDelegate;
 
     impl PerryTabBarDelegate {
         #[unsafe(method(tabBar:didSelectItem:))]
         fn did_select_item(&self, _bar: &AnyObject, item: &UITabBarItem) {
             let callback = self.ivars().clone();
-            call_later("tab bar onSelect", callback, Some(item.tag() as f64));
+            call_later(callback, Some(item.tag() as f64));
         }
     }
 );
@@ -29,7 +30,7 @@ define_class!(
 pub fn create(on_select: f64) -> i64 {
     let _mtm = MainThreadMarker::new().expect("perry/ui must run on the main thread");
     unsafe {
-        let delegate = PerryTabBarDelegate::alloc().set_ivars(HeldCallback::new(on_select));
+        let delegate = PerryTabBarDelegate::alloc().set_ivars(Callback::new(on_select));
         let delegate: Retained<PerryTabBarDelegate> = msg_send![super(delegate), init];
         let bar: Retained<UIView> = msg_send![class!(UITabBar), new];
         let _: () = msg_send![&*bar, setDelegate: &*delegate];
@@ -76,6 +77,10 @@ pub(super) fn add(handle: i64, icon: &str, label: &str) {
     };
     items.push(item);
     bar.setItems_animated(Some(&NSArray::from_retained_slice(&items)), false);
+    // The first one, as on the other platforms.
+    if let [only] = &items[..] {
+        bar.setSelectedItem(Some(only));
+    }
 }
 
 /// Set or clear the badge string on an item. Empty string clears.
@@ -87,41 +92,17 @@ pub fn set_badge(handle: i64, index: i64, badge_ptr: *const u8) {
     }
 }
 
-/// Issue #706 — override the active tab's icon/label tint.
-/// Maps to UITabBar.tintColor (RGBA 0.0-1.0).
 pub fn set_tint_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
-    let _mtm = MainThreadMarker::new().expect("perry/ui must run on the main thread");
-    let Some(bar) = super::get_widget(handle) else {
-        return;
-    };
-    unsafe {
-        let color: Retained<AnyObject> = msg_send![
-            objc2::runtime::AnyClass::get(c"UIColor").unwrap(),
-            colorWithRed: r as objc2_core_foundation::CGFloat,
-            green: g as objc2_core_foundation::CGFloat,
-            blue: b as objc2_core_foundation::CGFloat,
-            alpha: a as objc2_core_foundation::CGFloat
-        ];
-        let _: () = msg_send![&*bar, setTintColor: &*color];
+    if let Some(bar) = super::get_widget(handle) {
+        let color = graphics::color([r, g, b, a]);
+        let _: () = unsafe { msg_send![&*bar, setTintColor: &*color] };
     }
 }
 
-/// Issue #706 — override the unselected items' tint.
-/// Maps to UITabBar.unselectedItemTintColor (RGBA 0.0-1.0).
 pub fn set_unselected_tint_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
-    let _mtm = MainThreadMarker::new().expect("perry/ui must run on the main thread");
-    let Some(bar) = super::get_widget(handle) else {
-        return;
-    };
-    unsafe {
-        let color: Retained<AnyObject> = msg_send![
-            objc2::runtime::AnyClass::get(c"UIColor").unwrap(),
-            colorWithRed: r as objc2_core_foundation::CGFloat,
-            green: g as objc2_core_foundation::CGFloat,
-            blue: b as objc2_core_foundation::CGFloat,
-            alpha: a as objc2_core_foundation::CGFloat
-        ];
-        let _: () = msg_send![&*bar, setUnselectedItemTintColor: &*color];
+    if let Some(bar) = super::get_widget(handle) {
+        let color = graphics::color([r, g, b, a]);
+        let _: () = unsafe { msg_send![&*bar, setUnselectedItemTintColor: &*color] };
     }
 }
 

@@ -898,6 +898,7 @@ export function textSetNumberOfLines(widget: Widget, lines: number): void;
  *
  * Modes: `0` = word-wrap (no ellipsis), `1` = head ("…foo"),
  * `2` = middle ("fo…ar"), `3` = tail ("foo…"). Tail is the most common.
+ * On macOS, head and middle show one line, whatever the cap is.
  */
 export function textSetTruncationMode(widget: Widget, mode: number): void;
 /**
@@ -1099,16 +1100,9 @@ export function datePickerSetDate(widget: Widget, year: number, month: number, d
 export function datePickerGetSelectedDate(widget: Widget): string;
 
 // ---------------------------------------------------------------------------
-// Chart widget (issue #474, v1) — line / bar / pie via CoreGraphics on macOS.
-// `kind` is 0=line, 1=bar, 2=pie. iOS / tvOS / visionOS / watchOS / Android /
-// Windows / GTK4 stub the FFI today (returns 0 on create, no-op on data
-// updates). Apple Charts framework / SwiftUI Charts integration on iOS 16+ is
-// a follow-up.
-//
-// Out of scope v1 (per #474 scope): multi-series line, grouped/stacked bars,
-// donut, area, axis labels, legend, hover/tap tooltips, animated transitions,
-// color theming. The base widget plumbing lands first; richer modes follow
-// once the surface is used in TS apps.
+// Chart widget (issue #474): line, bar or pie.
+// `kind` is 0=line, 1=bar, 2=pie. It draws one series and an optional title. Only Android draws
+// the labels of the points. watchOS has no charts.
 // ---------------------------------------------------------------------------
 
 export function Chart(kind: number, width: number, height: number): Widget;
@@ -1183,14 +1177,10 @@ export function pdfViewGetCurrentPage(widget: Widget): number;
 export function pdfViewSetScale(widget: Widget, scale: number): void;
 
 // ---------------------------------------------------------------------------
-// Rich text editor (issue #478, v1) — NSTextView with NSAttributedString
-// storage. Plain-text + HTML round-trip cover persistence; bold/italic/
-// underline cover inline formatting via NSResponder actions. Markdown
-// round-trip, block formatting (headings/lists/blockquotes/code blocks),
-// configurable toolbar, paste handling are #478 follow-ups.
-// macOS: native NSTextView. iOS / tvOS / visionOS / watchOS / Android /
-// Windows / GTK4 stub the FFI today.
-// `setHtml` returns 1 on success, 0 on failure (e.g. malformed HTML).
+// Rich text editor (issue #478). Plain text and HTML cover persistence; bold, italic and
+// underline act on the selection. On Windows and GTK4 the HTML carries only the text and its
+// lines, not the styles.
+// `setHtml` returns 1 on success and 0 on failure.
 // ---------------------------------------------------------------------------
 
 export function RichTextEditor(
@@ -1419,10 +1409,8 @@ export function lazyvstackSetScrollEndCallback(view: Widget, onScrollEnd: () => 
  * `bottomNavSetSelected(bar, i)` for programmatic selection (does NOT
  * fire `onSelect`).
  *
- * Real on macOS (custom NSStackView + NSButton strip with SF Symbol
- * icons) + iOS (UITabBar). Stubs on Android / GTK4 / Windows / tvOS /
- * watchOS / visionOS — those platforms reach the bar through the
- * BottomNavigationView / GtkBox / Pivot equivalents in a follow-up.
+ * The first tab is selected until then. tvOS draws a bar of its own style, and
+ * watchOS has none.
  */
 export function BottomNavigation(onSelect: (index: number) => void): Widget;
 
@@ -1432,14 +1420,12 @@ export function bottomNavAddItem(bar: Widget, icon: string, label: string): void
 /** Set or clear the badge string on a tab. Empty string clears the badge. */
 export function bottomNavSetBadge(bar: Widget, index: number, badge: string): void;
 
-/** Programmatically select a tab. Does NOT fire `onSelect`. */
+/** Programmatically select a tab. Does NOT fire `onSelect`. An index without a tab changes nothing. */
 export function bottomNavSetSelected(bar: Widget, index: number): void;
 
 /**
- * Issue #706 — set the active tab's icon/label tint (RGBA 0.0-1.0).
- * On iOS this maps to `UITabBar.tintColor`. On macOS this overrides the
- * iOS-default-blue used in the custom NSStackView styling. Stubbed on
- * GTK4 / Windows / Android / tvOS / watchOS / visionOS.
+ * Set the color of the selected tab (RGBA 0.0-1.0). GTK4 applies it to the
+ * label only, and Windows draws its buttons in the colors of the system.
  */
 export function bottomNavSetTintColor(
   bar: Widget,
@@ -1450,8 +1436,7 @@ export function bottomNavSetTintColor(
 ): void;
 
 /**
- * Issue #706 — set the inactive tabs' icon/label tint (RGBA 0.0-1.0).
- * On iOS this maps to `UITabBar.unselectedItemTintColor`.
+ * Set the color of the other tabs (RGBA 0.0-1.0), as `bottomNavSetTintColor` does.
  */
 export function bottomNavSetUnselectedTintColor(
   bar: Widget,
@@ -1822,8 +1807,13 @@ export function frameSplitAddChild(frameSplit: Widget, child: Widget): void;
 // ---------------------------------------------------------------------------
 
 export function toolbarCreate(): Widget;
+/**
+ * Add a button at the end of a toolbar. A toolbar has one item for each `identifier`: a later
+ * one with the same is ignored.
+ */
 export function toolbarAddItem(toolbar: Widget, identifier: string, label: string, callback: () => void): void;
-export function toolbarAttach(toolbar: Widget, window: Widget): void;
+/** Show a toolbar in a window, in place of the one it had. `0` is the window of the `App`. */
+export function toolbarAttach(toolbar: Widget, window: Window | 0): void;
 
 // ---------------------------------------------------------------------------
 // Clipboard
@@ -2113,11 +2103,11 @@ export function appSetTimer(app: Widget, intervalMs: number, callback: () => voi
  * - `"regular"` (default): normal app — dock icon, app-switcher entry,
  *   main window auto-presented at launch.
  * - `"accessory"`: menu-bar / status-item app — **no dock icon**, no
- *   app-switcher entry, and on macOS the launch window is **not**
- *   auto-presented (open windows on demand from the tray instead). The
- *   macOS equivalent of `LSUIElement`.
+ *   app-switcher entry, and the main window is **not** shown at launch
+ *   (open windows on demand from the tray instead). The macOS
+ *   equivalent of `LSUIElement`.
  * - `"background"`: fully background (`NSApplicationActivationPolicy.Prohibited`);
- *   also suppresses the launch window on macOS.
+ *   the main window is not shown at launch either.
  *
  * Windows: `accessory`/`background` hide the taskbar button. Linux/GTK4:
  * maps to the equivalent hint. No-op on mobile/TV backends.

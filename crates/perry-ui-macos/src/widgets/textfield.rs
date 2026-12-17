@@ -1,5 +1,3 @@
-use crate::ffi::{js_gc_pin_user_ptr, js_string_from_bytes};
-use crate::srgb;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{define_class, msg_send, ClassType, Message};
@@ -7,10 +5,19 @@ use objc2_app_kit::{NSTextField, NSTextView, NSView};
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSNotificationCenter, NSRange, NSRunLoop, NSString,
 };
+use perry_ui::callback::Callback;
 use perry_ui::geisterhand::{self, Event, Widget};
-use perry_ui_apple::callbacks::{action::on_notification, HeldCallback};
+use perry_ui_apple::callbacks::action::on_notification;
+use perry_ui_apple::widgets::text_input;
 use std::cell::RefCell;
 use std::collections::HashMap;
+
+use perry_ffi::copy_string_from_raw as str_from_header;
+
+pub use perry_ui_apple::widgets::text_input::{
+    get_string, set_font_size, set_str as set_text_str, set_string as set_string_value,
+    set_text_color,
+};
 
 thread_local! {
     /// A selection requested before the field editor exists is applied when editing begins.
@@ -33,8 +40,8 @@ pub(super) fn post_did_focus(field: &AnyObject) {
 ///
 /// # Safety
 /// `field` is an `NSTextField`.
-pub(super) unsafe fn on_change(field: &NSView, handle: i64, label: &'static str, callback: f64) {
-    let callback = HeldCallback::new(callback);
+pub(super) unsafe fn on_change(field: &NSView, handle: i64, callback: f64) {
+    let callback = Callback::new(callback);
     on_notification(
         field,
         "NSControlTextDidChangeNotification",
@@ -45,7 +52,7 @@ pub(super) unsafe fn on_change(field: &NSView, handle: i64, label: &'static str,
             if let Some(binding) = &binding {
                 binding.suppress.set(true);
             }
-            callback.call(label, Some(text_of(notification)));
+            callback.call(|| text_of(notification));
             if let Some(binding) = &binding {
                 binding.suppress.set(false);
             }
@@ -55,11 +62,11 @@ pub(super) unsafe fn on_change(field: &NSView, handle: i64, label: &'static str,
 
 /// The text of the field that posted `notification`, for the program.
 fn text_of(notification: &AnyObject) -> f64 {
-    let text: Retained<NSString> = unsafe {
+    let text = unsafe {
         let field: Retained<AnyObject> = msg_send![notification, object];
-        msg_send![&*field, stringValue]
+        text_input::read(&field)
     };
-    perry_ui::js::string(&text.to_string())
+    perry_ui::js::string(&text)
 }
 
 define_class!(
@@ -132,9 +139,6 @@ pub(crate) fn text_field(string: &NSString, _mtm: MainThreadMarker) -> Retained<
     field.into_super()
 }
 
-/// Extract a &str from a *const StringHeader pointer.
-use perry_ffi::copy_string_from_raw as str_from_header;
-
 /// Create an editable NSTextField with a placeholder string and onChange callback.
 /// `placeholder_ptr` is a StringHeader pointer, `callback` is a NaN-boxed closure.
 pub fn create(placeholder_ptr: *const u8, callback: f64) -> i64 {
@@ -151,7 +155,7 @@ pub fn create(placeholder_ptr: *const u8, callback: f64) -> i64 {
         let handle = super::register_widget(view);
 
         let field = super::get_widget(handle).unwrap();
-        on_change(&field, handle, "textfield callback", callback);
+        on_change(&field, handle, callback);
         on_notification(
             &field,
             "NSControlTextDidBeginEditingNotification",
@@ -264,54 +268,19 @@ pub fn selection_end(handle: i64) -> f64 {
     (range.location + range.length) as f64
 }
 
-/// Set the text of an editable text field from a StringHeader pointer.
-pub fn set_string_value(handle: i64, text_ptr: *const u8) {
-    let text = unsafe { str_from_header(text_ptr) };
-    if let Some(view) = super::get_widget(handle) {
-        let ns_string = NSString::from_str(&text);
-        unsafe {
-            let tf: &NSTextField = &*(Retained::as_ptr(&view) as *const NSTextField);
-            tf.setStringValue(&ns_string);
-        }
-    }
-}
-
-/// Get the current string value from a textfield, returns a NaN-boxed string pointer.
-/// The returned string is pinned (GC_FLAG_PINNED) so it survives garbage collection
-/// until the caller has consumed it. Without pinning, the GC can collect the string
-/// between the return and the caller's use, causing undefined values.
-pub fn get_string(handle: i64) -> *const u8 {
-    if let Some(view) = super::get_widget(handle) {
-        unsafe {
-            let tf: &NSTextField = &*(Retained::as_ptr(&view) as *const NSTextField);
-            let value = tf.stringValue();
-            let bytes = value.to_string();
-            let ptr = js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
-            // Pin the GC allocation so it survives until the caller consumes
-            // it. This string is Eden-resident, so the pin also arms the
-            // copying minor's young-pin latch — which is exactly why it must
-            // go through the runtime helper and not a raw `|= 0x04` on the
-            // header byte (#7645).
-            js_gc_pin_user_ptr(ptr as *mut u8);
-            return ptr as *const u8;
-        }
-    }
-    unsafe { js_string_from_bytes(std::ptr::null(), 0) as *const u8 }
-}
-
 /// Call `on_submit` with the text when the user presses Return.
 pub fn set_on_submit(handle: i64, on_submit: f64) {
     let Some(field) = super::get_widget(handle) else {
         return;
     };
-    let callback = HeldCallback::new(on_submit);
+    let callback = Callback::new(on_submit);
     on_notification(
         &field,
         "NSControlTextDidEndEditingNotification",
         move |notification| {
             // Editing also ends when the field loses the keyboard.
             if ended_with_return(notification) {
-                callback.call("textfield submit callback", Some(text_of(notification)));
+                callback.call(|| text_of(notification));
             }
         },
     );
@@ -344,9 +313,9 @@ fn ended_with_return(notification: &AnyObject) -> bool {
 /// Call `on_focus` when the field gets the keyboard.
 pub fn set_on_focus(handle: i64, on_focus: f64) {
     if let Some(field) = super::get_widget(handle) {
-        let callback = HeldCallback::new(on_focus);
+        let callback = Callback::new(on_focus);
         on_notification(&field, DID_FOCUS, move |_| {
-            callback.call("textfield focus callback", None);
+            callback.run();
         });
     }
 }
@@ -359,17 +328,6 @@ pub fn blur_all() {
         let window: *mut AnyObject = msg_send![app, keyWindow];
         if !window.is_null() {
             let _: () = msg_send![window, makeFirstResponder: std::ptr::null::<AnyObject>()];
-        }
-    }
-}
-
-/// Set the text of a textfield from a Rust &str (used by state binding).
-pub fn set_text_str(handle: i64, text: &str) {
-    if let Some(view) = super::get_widget(handle) {
-        let ns_string = NSString::from_str(text);
-        unsafe {
-            let tf: &NSTextField = &*(Retained::as_ptr(&view) as *const NSTextField);
-            tf.setStringValue(&ns_string);
         }
     }
 }
@@ -407,20 +365,6 @@ pub fn set_background_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
     }
 }
 
-/// Set the font size of the text field.
-pub fn set_font_size(handle: i64, size: f64) {
-    if let Some(view) = super::get_widget(handle) {
-        unsafe {
-            let tf: &NSTextField = &*(Retained::as_ptr(&view) as *const NSTextField);
-            let font: Retained<objc2_app_kit::NSFont> = objc2::msg_send![
-                objc2::runtime::AnyClass::get(c"NSFont").unwrap(),
-                systemFontOfSize: size as objc2_core_foundation::CGFloat
-            ];
-            tf.setFont(Some(&font));
-        }
-    }
-}
-
 /// Set the next key view for tab navigation.
 /// When the user presses Tab in `handle`, focus moves to `next_handle`.
 pub fn set_next_key_view(handle: i64, next_handle: i64) {
@@ -429,17 +373,6 @@ pub fn set_next_key_view(handle: i64, next_handle: i64) {
             unsafe {
                 let _: () = msg_send![&*view, setNextKeyView: &*next_view];
             }
-        }
-    }
-}
-
-/// Set the text color of the text field.
-pub fn set_text_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
-    if let Some(view) = super::get_widget(handle) {
-        unsafe {
-            let tf: &NSTextField = &*(Retained::as_ptr(&view) as *const NSTextField);
-            let color = srgb::ns_color(r, g, b, a);
-            tf.setTextColor(Some(&color));
         }
     }
 }

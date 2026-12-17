@@ -491,10 +491,10 @@ impl Model {
             }
             // Unknown code given a node module namespace may write the
             // string arrays it references (`tls.rootCertificates`).
-            if let TokKind::Builtin(BuiltinNs::Module(module)) = self.toks[t as usize] {
+            if let TokKind::Builtin(BuiltinNs::Module(_)) = self.toks[t as usize] {
                 for i in 0..self.ns_string_arrays.len() {
                     let (display, _, a) = self.ns_string_arrays[i];
-                    if display.strip_prefix(module).is_some_and(|r| r.starts_with('.')) {
+                    if self.holds_string_array(t, display) {
                         self.escape(a, reason);
                     }
                 }
@@ -1127,6 +1127,7 @@ impl Model {
         }
         let call = self.calls.len() as CallId;
         self.calls.push(CallSite {
+            arg_list: crate::model::ArgList::Unstated,
             ordered_spreads: Vec::new(),
             first_arg_fixed: false,
             spread_pos: None,
@@ -1193,6 +1194,7 @@ impl Model {
         self.add_prim(args_n, prim::ALL);
         let call = self.calls.len() as CallId;
         self.calls.push(CallSite {
+            arg_list: crate::model::ArgList::Unstated,
             ordered_spreads: Vec::new(),
             first_arg_fixed: false,
             spread_pos: None,
@@ -1582,6 +1584,7 @@ impl Model {
                 self.add_prim(args_n, prim::ALL);
                 let call = self.calls.len() as CallId;
                 self.calls.push(CallSite {
+                    arg_list: crate::model::ArgList::Unstated,
                     ordered_spreads: Vec::new(),
                     first_arg_fixed: false,
                     spread_pos: None,
@@ -1640,6 +1643,7 @@ impl Model {
                 self.add_prim(args_n, prim::ALL);
                 let call = self.calls.len() as CallId;
                 self.calls.push(CallSite {
+                    arg_list: crate::model::ArgList::Unstated,
                     ordered_spreads: Vec::new(),
                     first_arg_fixed: false,
                     spread_pos: None,
@@ -1657,7 +1661,7 @@ impl Model {
                 self.sink_node(ret, reason);
             }
             TokKind::Bound(b) => {
-                let (target, bthis, bargs) = self.bound[b as usize].clone();
+                let (target, bthis, bargs, _) = self.bound[b as usize].clone();
                 let spread = self.bound_list_spread.get(&b).copied();
                 for n in [target, bthis].into_iter().chain(bargs).chain(spread) {
                     self.sink_node(n, reason);
