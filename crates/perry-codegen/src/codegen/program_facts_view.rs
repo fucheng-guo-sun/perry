@@ -24,6 +24,8 @@ pub struct ProgramFactsView {
     /// Known body classifications; absent without the verification mode.
     pub verification_bodies:
         Option<std::sync::Arc<std::collections::BTreeMap<(u32, String), bool>>>,
+    pub verification_native:
+        std::sync::Arc<std::collections::BTreeMap<u32, perry_api_manifest::NativeSignature>>,
     pub verification_module: Option<String>,
     pub verification_sites: Option<std::sync::Arc<Vec<crate::verify_facts::SiteClaim>>>,
     pub dynamic_code_reach: perry_hir::dynamic_code::DynamicCodeReach,
@@ -377,10 +379,23 @@ pub enum AccessorKind {
     Set,
 }
 
+/// Verification projection of a binding at a normal async resume.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FactsResume {
+    pub primitives: u16,
+    pub classes: Vec<u32>,
+    pub other: bool,
+    pub interval: Option<(i64, i64)>,
+    pub zero_tol: bool,
+}
+
 /// The slice-2 elision inputs of one module.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ElisionFacts {
     pub dynamic_code_reach: perry_hir::dynamic_code::DynamicCodeReach,
+    /// Verification only. A missing entry makes no claim, an empty set
+    /// claims the continuation never receives a value.
+    pub resume_inputs: std::collections::BTreeMap<u32, FactsResume>,
     /// Local id → receiver facts.
     pub locals: std::collections::BTreeMap<u32, FactsRecv>,
     /// HIR function id → receiver facts of its `this`.

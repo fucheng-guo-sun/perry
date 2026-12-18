@@ -65,7 +65,7 @@ pub(crate) fn emit_class_value_cached(ctx: &mut FnCtx<'_>, class_id: u32) -> Str
     let bits = ctx.block().bitcast_double_to_i64(&cached);
     let empty = ctx.block().icmp_eq(I64, &bits, "0");
     let from_l = ctx.block_label(ctx.current_block);
-    let miss_idx = ctx.new_block("classval.miss");
+    let miss_idx = ctx.new_cold_block("classval.miss");
     let join_idx = ctx.new_block("classval.join");
     let miss_l = ctx.block_label(miss_idx);
     let join_l = ctx.block_label(join_idx);
@@ -1443,6 +1443,10 @@ pub(crate) struct FnCtx<'a> {
     /// (`stmt/loops/nopoll_clone.rs`): no loop poll inside one; its emitted
     /// call blocks are cut afterwards.
     pub nopoll_clone_depth: u32,
+    /// Depth of loop copies being lowered whose emitted blocks
+    /// `clone_body::enter_only_if_leaf` checks afterwards: a copy that keeps
+    /// a collecting call is never entered.
+    pub leaf_checked_copy_depth: u32,
     /// Typed receivers a nopoll fast copy loaded once at its entry
     /// (`nopoll_clone::hoist_typed`): binding id -> length and data address.
     /// Set only while that copy is lowered.
@@ -2848,7 +2852,7 @@ pub(crate) fn emit_versioned_loop_callback_deopt(ctx: &mut FnCtx<'_>) {
     let resume_ptr = ctx.block().gep(I64, &context, &[(I64, "2")]);
     let resume = ctx.block().load(I64, &resume_ptr);
     let unmarked = ctx.block().icmp_eq(I64, &resume, "-1");
-    let mark_idx = ctx.new_block("versioned_callback.deopt.mark");
+    let mark_idx = ctx.new_cold_block("versioned_callback.deopt.mark");
     let continue_idx = ctx.new_block("versioned_callback.deopt.continue");
     let mark_label = ctx.block_label(mark_idx);
     let continue_label = ctx.block_label(continue_idx);
@@ -3400,6 +3404,15 @@ impl<'a> FnCtx<'a> {
         self.func.num_blocks() - 1
     }
 
+    /// [`Self::new_block`] for a slow arm this emitter creates itself: a guard
+    /// miss, a generic fallback, a cold or deopt path. A conditional branch
+    /// into it from a non-cold block carries `!prof` weights marking it
+    /// unlikely ([`crate::inst::COLD_ARM_WEIGHTS`]).
+    pub fn new_cold_block(&mut self, name: &str) -> usize {
+        let _ = self.func.create_cold_block(name);
+        self.func.num_blocks() - 1
+    }
+
     /// Label of a block by index — needed when emitting a branch.
     pub fn block_label(&self, idx: usize) -> String {
         self.func
@@ -3471,6 +3484,7 @@ mod fs_await;
 mod hit_path_tests;
 pub(crate) mod index_get;
 pub(crate) use index_get::guarded_array::emit_spread_stack_admission;
+mod await_site;
 pub(crate) mod booleans;
 pub(crate) mod heal_holder;
 pub(crate) mod held_len;

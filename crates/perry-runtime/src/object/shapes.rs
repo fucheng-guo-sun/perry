@@ -29,12 +29,12 @@ use crate::array::ArrayHeader;
 use std::cell::RefCell;
 #[path = "shapes_layout_registration.rs"]
 mod layout_registration;
+#[cfg(test)]
+pub(crate) use layout_registration::DESC_ROW_SABOTAGE;
 pub(crate) use layout_registration::{
     allocate_declared_layout_for_kind, allocate_declared_layout_id, birth_declared_row,
     born_declared_row_differs, fresh_semantic_generation, install_declared_layout,
 };
-#[cfg(test)]
-pub(crate) use layout_registration::DESC_ROW_SABOTAGE;
 
 #[path = "shapes_spread.rs"]
 mod shapes_spread;
@@ -115,9 +115,9 @@ pub(crate) use shapes_evaluation_brand::{
 mod shapes_seed_records;
 #[path = "shapes_worker_seed.rs"]
 mod shapes_worker_seed;
+pub(crate) use shapes_prototype::adopt_program_proto_pages;
 #[cfg(test)]
 pub(crate) use shapes_prototype::clear_class_identity_words;
-pub(crate) use shapes_prototype::adopt_program_proto_pages;
 #[cfg(any(test, debug_assertions))]
 pub(crate) use shapes_prototype::prototype_word_rooted_by_minor;
 pub(crate) use shapes_prototype::{
@@ -125,7 +125,8 @@ pub(crate) use shapes_prototype::{
     proto_id_carries_word, prune_dead_shape_prototypes, shape_prototype_word, write_identity_word,
 };
 pub(crate) use shapes_seed_records::{
-    birth_seed_records, birth_unbanded_row, copied_records_verified, verify_extras_owners, BandRows,
+    birth_seed_records, birth_unbanded_row, copied_records_verified, index_keyless_class_row,
+    seed_proto_id, verify_extras_owners, BandRows,
 };
 #[cfg(test)]
 pub(crate) use shapes_seed_records::{
@@ -1513,6 +1514,20 @@ impl ShapeTable {
         );
         inner.facts_append_fresh(keyed_facts, word);
         inner.family_append_fresh(keys.node(), list, word);
+    }
+
+    /// `[shape-rows]` (`PERRY_GC_LOG`, after each collection's line and at
+    /// the process exit sequence): this agent's dynamic rows
+    /// (in use now, most ever in use, publications, its chunks) and the
+    /// process's claimed chunks against the target's chunk space.
+    pub(crate) fn report_dynamic_rows(&self, at: &str) {
+        let (fresh, free, minted, chunks, limit) = self.slab().dynamic_row_usage();
+        let claimed = shapes_store::dynamic_chunks_claimed();
+        eprintln!(
+            "[shape-rows] at={at} in_use={} peak={fresh} minted={minted} agent_chunks={chunks} process_chunks={claimed}/{limit} rows_per_chunk={}",
+            fresh - free,
+            shapes_store::DYNAMIC_CHUNK_ROWS,
+        );
     }
 
     /// Shared view of the slab. Sound under the single-threaded agent

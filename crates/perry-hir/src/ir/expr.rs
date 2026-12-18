@@ -1435,6 +1435,15 @@ pub enum Expr {
     /// `AsyncStepResumeNow`. Only emitted by `build_async_step_driver_direct`.
     AsyncStepDeclined(Box<Expr>),
 
+    /// Identity at runtime. Both ends of a plain-async suspension name the
+    /// same fresh logical local. The operand runs at suspension only, and
+    /// the continuation reads the shared sent slot only on normal resume.
+    AwaitSite {
+        site: LocalId,
+        resume: bool,
+        value: Box<Expr>,
+    },
+
     /// The await result of an admitted `AsyncStepResumeNow`: `resumed` (the
     /// probe's result, which `AsyncStepDeclined` found no decline) as itself.
     /// `awaited` is the probe's operand; no lowering reads it. It names the
@@ -1860,28 +1869,6 @@ pub enum Expr {
     ChildProcessKillProcess(Box<Expr>),      // child_process.killProcess(handleId) -> void
 
     // Fetch operations
-    FetchWithOptions {
-        // fetch(url, {method, body, headers}) -> Promise<Response>
-        url: Box<Expr>,
-        method: Box<Expr>,
-        body: Box<Expr>,
-        // Statically-extracted headers from an object *literal* whose keys are
-        // all plain (non-computed) string/ident keys: `{ "k": v, ... }`.
-        headers: Vec<(String, Expr)>,
-        // A dynamically-built headers value (a variable, a spread literal, a
-        // call like `Object.assign`/`new Headers`, etc.) that can only be
-        // serialized at runtime. When `Some`, it takes precedence over the
-        // static `headers` pairs above. See #4932.
-        headers_dynamic: Option<Box<Expr>>,
-        // The `init.signal` AbortSignal, when present, so the request can be
-        // aborted (`controller.abort()` / `AbortSignal.timeout`). Lowered to a
-        // `js_fetch_set_pending_signal` call emitted just before the fetch.
-        signal: Option<Box<Expr>>,
-        // The `init.redirect` mode, when present. Lowered to the pending-mode
-        // bridge immediately before `js_fetch_with_options`, whose ABI predates
-        // RequestInit redirect support.
-        redirect: Option<Box<Expr>>,
-    },
     FetchGetWithAuth {
         // fetchWithAuth(url, authHeader) -> Promise<Response>
         url: Box<Expr>,

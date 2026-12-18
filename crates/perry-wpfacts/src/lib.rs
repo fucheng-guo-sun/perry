@@ -78,6 +78,7 @@ mod tests;
 pub mod topstop;
 mod trunc_locals;
 mod units;
+pub mod unknown_seeds;
 mod unksrc;
 mod zero_sign;
 
@@ -110,17 +111,9 @@ pub(crate) const STAR_KEY: &str = "\u{1}*";
 /// `builtins::interpreted_code_runs`).
 pub(crate) const PROGRAM_GLOBAL_KEY: &str = "\u{1}prog";
 
-/// The JS kind of a native-library extern's result as perry's lowering makes
-/// it from the manifest descriptor (perry-codegen `lower_call/extern_func.rs`):
-/// `void` is `undefined`, `string` / `i64_str` a string, `bool` a boolean,
-/// every numeric descriptor a number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NativeResult {
-    Number,
-    String,
-    Boolean,
-    Undefined,
-}
+mod native_abi;
+pub use native_abi::NativeExterns;
+pub use perry_api_manifest::{NativeParam, NativeResult, NativeSignature};
 
 #[derive(Clone, Debug, Default)]
 pub struct FactsConfig {
@@ -200,13 +193,9 @@ pub struct FactsConfig {
     /// (the Node treatment, no runtime guard). Off (default): only the source
     /// literal `__proto__` stores under it; codegen guards the rest.
     pub computed_proto_writes: bool,
-    /// ASSUMED (owner 2026-11-16, "Assume it for now", interim until an
-    /// exact link-time check of the library's imports): a native-library
-    /// extern whose manifest signature (`perry.nativeLibrary.functions`) has
-    /// only primitive parameters and result reaches no program object. By
-    /// symbol, the externs the driver found so, with their result kind
-    /// (`Gen::native_extern_call`); empty: every extern call is unknown code.
-    pub native_externs: std::collections::BTreeMap<String, NativeResult>,
+    /// Manifest contracts. As for primitive externs, a native function can
+    /// access program objects only through values delivered to foreign code.
+    pub native_externs: NativeExterns,
     /// JSON position classes (`solve::json_pos`), default OFF
     /// (`PERRY_FACTS_JSON_POSITIONS=1`): off, a parse's objects are one
     /// token (BATCHB28: on, the three.js skin solve runs past its bound).
@@ -413,8 +402,8 @@ pub struct ProgramFacts {
     /// activation pass left inactive (`Act::missed`); must be 0. Above 0 the
     /// body reach is incomplete and the solve claims nothing (`stats.aborted`).
     pub activation_missed: Option<usize>,
-    /// R-ACT-CLOSE-ITER: the solves over the fixed set (1 when the first
-    /// closed; 0 per unit and in the facts' own D2 pass).
+    /// Precise solves over a supplied activation set (0 per unit and
+    /// when the facts compute activation themselves).
     pub activation_rounds: usize,
     /// The solve stopped at an explicit limit (`FactsConfig::max_work`,
     /// `max_pts`): the one-line error the compile fails with. No fact is
@@ -464,11 +453,8 @@ pub struct ProgramFacts {
     /// aborted solve answers `Some`). Interpreted code writes none (owner
     /// rule 2026-11-29).
     pub fnproto_bind_written: Option<String>,
-    /// ASSUMED (`FactsConfig::native_externs`): the extern call sites
-    /// (module path, the call's byte offset; `None`: a spread call) modeled
-    /// by the native-extern assumption; every fact of the program rests on
-    /// it when this is non-empty.
-    pub native_extern_sites: Vec<(String, Option<u32>)>,
+    /// Direct native calls and their claimed ABI, by module and source offset.
+    pub native_extern_sites: Vec<(String, Option<u32>, NativeSignature)>,
     /// #13645: an array's `@@iterator` may not be the builtin, and why
     /// (`Model::array_iteration_writes`); `None`: compiled code never
     /// changes it. Interpreted code writes none (owner rule 2026-11-29).
@@ -633,6 +619,7 @@ fn generate<'a>(
     g.dynimport_sabotage = cfg.sabotage.as_deref() == Some("dynimport");
     g.chain_call_sabotage = cfg.sabotage.as_deref() == Some("chaincall");
     g.native_export_sabotage = cfg.sabotage.as_deref() == Some("nativeexport");
+    g.sitew_sabotage = cfg.sabotage.as_deref() == Some("sitew-accessor");
     g.exportskey_sabotage = cfg.sabotage.as_deref() == Some("exportskey-guard");
     if let Some(s) = g.m.stop_top.as_mut() {
         for (i, p) in s.paths.iter().enumerate() {
@@ -643,6 +630,10 @@ fn generate<'a>(
     }
     g.m.range_sabotage = cfg.sabotage.as_deref() == Some("range");
     g.m.rerun_sabotage = cfg.sabotage.as_deref() == Some("rerunlists");
+    g.m.eq_presence_sabotage = cfg.sabotage.as_deref() == Some("eqpresence");
+    g.m.prim_eq_sabotage = cfg.sabotage.as_deref() == Some("primeq");
+    g.m.typeof_str_sabotage = cfg.sabotage.as_deref() == Some("typeofstr");
+    g.m.process_ipc_sabotage = cfg.sabotage.as_deref() == Some("processipc");
     g.m.wl_order = cfg.wl_order.unwrap_or_else(crate::model::WlOrder::from_env);
     g.m.arr_len_sabotage = cfg.sabotage.as_deref() == Some("arrlen");
     g.m.work_sabotage = cfg.sabotage.as_deref() == Some("work");
@@ -650,6 +641,11 @@ fn generate<'a>(
     g.m.elem_undef = !cfg.no_elem_undef;
     g.m.elem_undef_sabotage = cfg.sabotage.as_deref() == Some("arrundef");
     g.m.copy_len_sabotage = cfg.sabotage.as_deref() == Some("copylen");
+    g.m.numkey_sabotage = cfg.sabotage.as_deref() == Some("numkey");
+    g.m.numkey_wrong = cfg.sabotage.as_deref() == Some("numkey-wrong");
+    g.m.mapkeys_sabotage = cfg.sabotage.as_deref() == Some("mapkeys");
+    g.m.concat_sabotage = cfg.sabotage.as_deref() == Some("concat");
+    g.m.mapkeys_wrong = cfg.sabotage.as_deref() == Some("mapkeys-wrong");
     g.m.symfor_sabotage = cfg.sabotage.as_deref() == Some("symfor");
     g.m.spread_key_sabotage = cfg.sabotage.as_deref() == Some("spreadkey");
     g.m.rfam_off = cfg.sabotage.as_deref() == Some("fam")
@@ -724,6 +720,10 @@ fn generate<'a>(
     g.m.inbounds_sabotage = cfg.sabotage.as_deref() == Some("inbounds");
     r#gen::in_bounds::configure_read(&mut g.m, cfg.sabotage.as_deref());
     g.m.no_hole_sabotage = cfg.sabotage.as_deref() == Some("nohole");
+    g.m.verify_named_delete = cfg.verify_facts;
+    g.m.named_delete_sabotage = cfg.verify_facts && cfg.sabotage.as_deref() == Some("nameddelete");
+    g.m.path_copy_sabotage = cfg.sabotage.as_deref() == Some("pathcopy");
+    g.m.iter_record_sabotage = cfg.sabotage.as_deref() == Some("iterrecord");
     g.m.declined_sabotage = cfg.sabotage.as_deref() == Some("declined");
     g.m.feed_core_error_own(cfg.sabotage.as_deref() == Some("ceown"));
     g.m.chan_sabotage = cfg.sabotage.as_deref() == Some("nochan");
@@ -747,6 +747,7 @@ fn generate<'a>(
     g.m.zs_record = cfg.verify_facts;
     g.leaving_writes = !cfg.no_leaving_writes;
     g.leaving_write_sabotage = cfg.sabotage.as_deref() == Some("leavingwrite");
+    g.var_decl_write_sabotage = cfg.sabotage.as_deref() == Some("vardeclwrite");
     g.int_ranges = !cfg.no_int_ranges;
     g.m.len_u32 =
         !cfg.no_int_ranges && std::env::var("PERRY_FACTS_LEN_U32").as_deref() != Ok("0");
@@ -756,6 +757,14 @@ fn generate<'a>(
     g.m.optimistic_json_key = cfg.optimistic_json_key;
     g.m.computed_proto_writes = cfg.computed_proto_writes;
     g.m.native_externs = cfg.native_externs.clone();
+    if cfg.verify_facts && cfg.sabotage.as_deref() == Some("nativeabi") {
+        for sig in g.m.native_externs.values_mut() {
+            sig.result = match sig.result {
+                NativeResult::Number => NativeResult::String,
+                _ => NativeResult::Number,
+            };
+        }
+    }
     g.m.json_positions = cfg.json_positions;
     g.m.node_addons = cfg.node_addons;
     g.name_folds = reach::name_folds() && cfg.sabotage.as_deref() != Some("noreachfolds");
@@ -1134,14 +1143,25 @@ fn compute_act<'a>(
         Some(Some(given)) => given.over(&sorted),
         Some(None) => new_act(),
     };
-    // R-ACT-CLOSE-ITER: the rounds solved over a fixed set.
-    let mut rounds = 0usize;
+    // R-ACT-CLOSE-ITER: the pass seeds D2. Prepare even the dormant
+    // bodies before summary planning freezes slots and birth contexts.
+    // Reaching one then wakes its deferred transfers in this same solve.
+    let rounds = usize::from(act.as_ref().is_some_and(|a| a.fixed));
+    if let Some(a) = act.as_mut().filter(|a| a.fixed) {
+        let off = cfg
+            .sabotage
+            .as_deref()
+            .and_then(|s| s.strip_prefix("activation:"))
+            .is_some_and(|s| s.split('+').any(|p| p == "close-iter" || p == "act-closed"));
+        if !off {
+            a.inert = true;
+        }
+    }
     // An explicit limit stopped the solve (`ProgramFacts::bound_error`).
     let mut bound_error = None;
-    let (mut g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms) = loop {
+    let (mut g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms) = {
         let activation = act.as_ref().map(|a| a.on.len());
         let again = act.clone();
-        rounds += act.as_ref().is_some_and(|a| a.fixed) as usize;
         let (mut g, mut gen_ms, mut t1) =
             generate(&sorted, cfg, published, view, act.take(), Hold::Once, t0);
         crate::diagnostics::keysnap_plan(&mut g);
@@ -1155,15 +1175,7 @@ fn compute_act<'a>(
             let why = g.m.hold_why.take();
             drop(g);
             let t2 = std::time::Instant::now();
-            let (g2, _, t3) = generate(
-                &sorted,
-                cfg,
-                published,
-                view,
-                again.clone(),
-                Hold::Seeded(why),
-                t2,
-            );
+            let (g2, _, t3) = generate(&sorted, cfg, published, view, again, Hold::Seeded(why), t2);
             g = g2;
             gen_ms += t3.duration_since(t2).as_secs_f64() * 1000.0;
             t1 = t3;
@@ -1184,37 +1196,6 @@ fn compute_act<'a>(
             g.m.solve();
         }
         let checks_ms = t1.elapsed().as_secs_f64() * 1000.0 - first_solve_ms;
-        // R-ACT-CLOSE-ITER: a solve over a fixed set that reached bodies the
-        // set left inactive solves again with them active, until it reaches
-        // none. Only keys in `seen` (the finite set of functions the
-        // activation pass classified) and not in `on` are missed, so each
-        // round adds at least one of finitely many keys: the rounds end. A
-        // solve stopped at an explicit limit is not repeated: the compile
-        // fails. A miss after the last round (`missed`) still withholds
-        // every fact (R-ACT-CLOSED, below).
-        let missed = g.m.act.as_mut().map(|a| std::mem::take(&mut a.missed_keys));
-        if let (false, Some(keys), Some(mut next)) = (g.m.work_exceeded(), missed, again) {
-            // The negative control `activation:close-iter` stops after the
-            // first round (R-ACT-CLOSED alone).
-            let off = cfg
-                .sabotage
-                .as_deref()
-                .and_then(|s| s.strip_prefix("activation:"))
-                .is_some_and(|s| s.split('+').any(|p| p == "close-iter"));
-            if !keys.is_empty() && next.fixed && !off {
-                let n = keys.len();
-                next.on.extend(keys);
-                eprintln!(
-                    "perry: wpfacts: activation set not closed: the solve reached {n} bodies outside it; solving again with them active (round {}, {} active, {:.0} ms)",
-                    rounds + 1,
-                    next.on.len(),
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-                drop(g);
-                act = Some(next);
-                continue;
-            }
-        }
         if g.m.work_exceeded() {
             // An explicit limit (default none, owner 2026-12-12): the
             // compile fails; nothing is claimed.
@@ -1225,12 +1206,12 @@ fn compute_act<'a>(
             bound_error = Some(g.m.bound_error("precise solve", t0));
             g.m.aborted = true;
         }
-        break (g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms);
+        (g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms)
     };
     // D2: the set at the fixpoint is final: the walked bodies outside it
     // were inert.
     let mut activation = activation;
-    if g.m.act.as_ref().is_some_and(|a| a.inert && !a.fixed) {
+    if g.m.act.as_ref().is_some_and(|a| a.inert) {
         let a = g.m.act.as_ref().unwrap();
         let live: Vec<model::FnIdx> = a
             .walked_fns
@@ -1239,9 +1220,13 @@ fn compute_act<'a>(
             .filter(|&f| a.state.get(f as usize) != Some(&model::FN_INERT))
             .collect();
         let walked = live.into_iter().map(|f| g.m.act_key(f)).collect();
-        let seen = (0..g.m.funcs.len() as u32)
-            .map(|f| g.m.act_key(f))
-            .collect();
+        // Keep the supplied classification universe. A later HIR pass
+        // may have introduced functions the activation pass never saw.
+        let seen = (!a.fixed).then(|| {
+            (0..g.m.funcs.len() as u32)
+                .map(|f| g.m.act_key(f))
+                .collect()
+        });
         // An inert body's sites get no verdict (generic code), as an
         // unwalked body's never had one.
         let inert = |m: &model::Model, f: model::FnIdx| m.fn_inert(f);
@@ -1257,11 +1242,13 @@ fn compute_act<'a>(
         );
         let a = g.m.act.as_mut().unwrap();
         a.walked = walked;
-        a.seen = seen;
+        if let Some(seen) = seen {
+            a.seen = seen;
+        }
         a.fixed = true;
         let inert = a.state.iter().filter(|&&s| s == model::FN_INERT).count();
         activation = Some(format!(
-            "active={} functions={} inert={inert}",
+            "active={} functions={} inert={inert} rounds={rounds}",
             a.on.len(),
             g.m.funcs.len()
         ));
@@ -1477,7 +1464,7 @@ fn compute_act<'a>(
         (g.m.rest_tmpls, g.m.rest_refused) = (rest, refused);
         rest_elems::mark_fields(&g.m, &mut templates);
     }
-    let mut bindings = bindings::collect(&g);
+    let mut bindings = bindings::collect(&g, cfg.verify_facts);
     // NXETAG1: TRUNC-ONLY locals take the facts of the program whose
     // writes of them are `| 0` (`trunc_locals`); before every pass that
     // reads a binding's representation.
@@ -1703,15 +1690,16 @@ fn compute_act<'a>(
     } else {
         g.m.array_iteration_writes()
     };
-    let native_extern_sites: Vec<(String, Option<u32>)> =
+    let native_extern_sites =
         g.m.native_extern_fired
             .iter()
-            .map(|&(mi, off)| {
+            .map(|(mi, off, sig)| {
                 (
                     sorted
-                        .get(mi as usize)
+                        .get(*mi as usize)
                         .map_or(String::new(), |s| s.0.to_owned()),
-                    off,
+                    *off,
+                    sig.clone(),
                 )
             })
             .collect();

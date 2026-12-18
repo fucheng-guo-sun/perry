@@ -1,6 +1,7 @@
 //! The exhaustive remainder of `Expr`, part: builtin objects (dates, sets, math, strings, regexps and the web algorithms).
 
 use super::*;
+use crate::r#gen::StepSlot;
 
 impl<'a> Gen<'a> {
     /// The other half of a fold HIR chose by the receiver's bare NAME
@@ -181,7 +182,23 @@ impl<'a> Gen<'a> {
                         region: ext,
                     },
                 );
-                let key = self.const_key(mi, k);
+                // Rule R-NUM-KEY: DefinePropertyOrThrow's key is
+                // ToPropertyKey(k) (ECMA-262 20.1.2.4 step 2, 7.1.19): a
+                // constant Number is the name its ToString spells
+                // (6.1.6.1.20: 3 -> "3", -0 -> "0", 1.5 -> "1.5"), the
+                // receiver deciding as for that String key.
+                let key = match self.m.numkey_sabotage {
+                    false => self.const_property_key(mi, k),
+                    true => self.const_key(mi, k),
+                };
+                // The wrong-fact control: a Number names a non-numeric key.
+                let key = match self.m.numkey_wrong {
+                    true => key.map(|s| match s.parse::<f64>() {
+                        Ok(_) => format!("n{s}"),
+                        Err(_) => s,
+                    }),
+                    false => key,
+                };
                 let accessor = self.accessor_descriptor(mi, d);
                 // An accessor literal's own `get` / `set` is its constructor
                 // argument: each define installs its own, whatever its key.
@@ -805,6 +822,28 @@ impl<'a> Gen<'a> {
                 }
                 o
             }
+            Expr::AwaitSite {
+                site,
+                resume,
+                value,
+            } => {
+                let v = self.expr(fx, value);
+                let result = self.local(mi, *site);
+                if *resume {
+                    self.region_read(fx, result)
+                } else {
+                    // Await (27.7.5.3): only this operand's fulfillment
+                    // reaches the normal continuation. The step driver
+                    // still observes the operand and routes rejections.
+                    let (fulfilled, rejected) = self.awaited_r(v);
+                    self.m.edge(fulfilled, result);
+                    let normal = self.step_slot(fx, StepSlot::Fulfilled);
+                    let error = self.step_slot(fx, StepSlot::Rejected);
+                    self.m.edge(fulfilled, normal);
+                    self.m.edge(rejected, error);
+                    v
+                }
+            }
             Expr::IterResultSet(v, done) => {
                 let vn = self.expr(fx, v);
                 let r = self.iter_res_node(fx, *done);
@@ -824,9 +863,6 @@ impl<'a> Gen<'a> {
                 // R-JOBTHROW: the error resume carries the awaited
                 // promise's reason (and `thrown`, the rejections no promise
                 // holds), not an unrelated promise's.
-                let (aw, rj) = self.awaited_r(v);
-                let arg = self.tmp("step-arg");
-                self.m.edge(aw, arg);
                 // A plain-async step resumes with the value as a normal
                 // completion and the reason as a throw completion, each
                 // through its own carrier (`StepSplits`); any other step
@@ -834,6 +870,16 @@ impl<'a> Gen<'a> {
                 let err = match step_closure.as_ref() {
                     Expr::LocalGet(id) => self.step.by_self.get(&(mi, *id)).copied(),
                     _ => None,
+                };
+                // Plain steps settle each AwaitSite once, before the
+                // operand join. Other generators chain the operand here.
+                let (arg, rj) = if err.is_some() {
+                    (
+                        self.step_slot(fx, StepSlot::Fulfilled),
+                        self.step_slot(fx, StepSlot::Rejected),
+                    )
+                } else {
+                    self.awaited_r(v)
                 };
                 let err = err.unwrap_or(arg);
                 self.m.edge(rj, err);
@@ -943,7 +989,6 @@ impl<'a> Gen<'a> {
             | Expr::ChildProcessExecFile { .. }
             | Expr::ChildProcessExecFileSync { .. }
             | Expr::ChildProcessSpawnBackground { .. }
-            | Expr::FetchWithOptions { .. }
             | Expr::FetchGetWithAuth { .. }
             | Expr::FetchPostWithAuth { .. }
             | Expr::NetCreateServer { .. }

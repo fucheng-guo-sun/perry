@@ -71,6 +71,11 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     // A dynamic `new` names its callee in the not-a-constructor TypeError; the
     // text is pending only for this construct's own runtime call.
     let callee_text = match expr {
+        // A bare imported variable lowers to New even when its getter
+        // returns a primitive. Name it just as a NewDynamic site would.
+        Expr::New { class_name, .. } if ctx.imported_vars.contains(class_name) => {
+            Some(class_name.as_str().into())
+        }
         Expr::NewDynamic { callee_text, .. } | Expr::NewDynamicSpread { callee_text, .. } => {
             callee_text.clone()
         }
@@ -929,7 +934,7 @@ fn lower_cjs_class_ref_new(
         let shared_bits = ctx.block().bitcast_double_to_i64(&shared);
         let same = ctx.block().icmp_eq(I64, &callee_bits, &shared_bits);
         let hit_idx = ctx.new_block("cjsclass.hit");
-        let miss_idx = ctx.new_block("cjsclass.miss");
+        let miss_idx = ctx.new_cold_block("cjsclass.miss");
         let join_idx = ctx.new_block("cjsclass.join");
         let hit_l = ctx.block_label(hit_idx);
         let miss_l = ctx.block_label(miss_idx);

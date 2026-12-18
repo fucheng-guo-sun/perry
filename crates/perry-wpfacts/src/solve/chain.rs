@@ -176,6 +176,12 @@ impl Model {
                         .atom_index
                         .get(crate::STAR_KEY)
                         .is_some_and(|a| self.accessor_atoms.contains(a))
+                    // R-MAP-KEYS: the numeric class answers a numeric name.
+                    || self
+                        .atom_index
+                        .get(NUM_KEY)
+                        .is_some_and(|n| self.accessor_atoms.contains(n))
+                        && crate::solve::numeric_key(&self.atoms[a as usize])
             }
             Key::Any(_) => !self.accessor_atoms.is_empty(),
         }
@@ -350,6 +356,14 @@ impl Model {
                     self.load_from(origin, origin, Key::Named(pk), dst);
                 }
                 self.with_b(|m| builtins::tok_load(m, start, key, dst));
+                // Rule R-GETTER-VALUE: a getter of the realm that `start`
+                // holds or inherits runs on the Receiver `origin`
+                // (`Reflect.get(proto, k, r)`, `super.k`), not on `start`.
+                if let Key::Named(a) = key
+                    && origin != start
+                {
+                    self.with_b(|m| builtins::realm_getter_on(m, start, origin, a, dst));
+                }
                 if !self.stops_at(start, key) {
                     let up = self.cv(start, key);
                     self.edge(up, dst);

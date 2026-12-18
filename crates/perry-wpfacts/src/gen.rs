@@ -121,6 +121,13 @@ pub(crate) enum ParamGuard {
     Keys(Vec<String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StepSlot {
+    Value(bool),
+    Fulfilled,
+    Rejected,
+}
+
 pub(crate) struct ModInfo {
     pub path: String,
     pub locals: FxHashMap<u32, NodeId>,
@@ -135,9 +142,8 @@ pub(crate) struct ModInfo {
     pub scope: FxHashMap<String, NodeId>,
     pub ns_tok: Tok,
     pub site_counter: u32,
-    /// A plain-async step's iter-result slot, per function and `done` flag
-    /// of its writes (`Gen::iter_res_node`).
-    pub iterres: FxHashMap<(FnIdx, bool), NodeId>,
+    /// Shared step driver inputs. Each continuation has its own local.
+    pub iterres: FxHashMap<(FnIdx, StepSlot), NodeId>,
     pub iterout: FxHashMap<FnIdx, NodeId>,
     /// Per for-of loop (its value local): what its step yields
     /// (`Gen::step_yield_node`).
@@ -568,6 +574,10 @@ pub struct Gen<'a> {
     /// branch's writes are dropped from the reads after it, also a branch
     /// that falls through to them.
     pub leaving_write_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=vardeclwrite`): a loop's
+    /// `var` declarators are not writes of the local
+    /// (`Gen::narrow_enter_loop`).
+    pub var_decl_write_sabotage: bool,
     /// The loops and `switch`es (`jumps`) and `try` statements (`tries`)
     /// the walk is inside: where an unlabeled `break`/`continue` lands, and
     /// whether a `throw` or a `finally` stays inside a narrowing's code.
@@ -593,6 +603,8 @@ pub struct Gen<'a> {
     pub(crate) exports_keys: Vec<exports_key::ModuleExports>,
     /// Sabotage `exportskey-guard`: R-EXPORTS-KEY skips its cycle guard (G).
     pub exportskey_sabotage: bool,
+    /// Negative control for SITEW. Omit the literal's accessor installation.
+    pub sitew_sabotage: bool,
     /// RPG1b: the walk is at a statement of a function body (`order_ok`),
     /// inside that many loops of it (`StoreSite::in_loop`).
     pub order_ok: bool,
@@ -601,8 +613,8 @@ pub struct Gen<'a> {
     /// (`FuncInfo::at_most_once`; the module's top level): at loop depth 0 a
     /// class expression of it is evaluated at most once.
     pub at_most_once_pos: bool,
-    /// Object-literal IIFE parameter node → the literal template it births.
-    pub iife_birth: FxHashMap<NodeId, TmplId>,
+    /// Object-literal IIFE (module, function id) → the literal template it births.
+    pub iife_birth: FxHashMap<(u32, u32), TmplId>,
     /// Construction-phase analysis of plain functions used as constructors.
     pub fn_phase: FxHashMap<FnIdx, CtorPhase>,
     /// DECISIONS 149b: the receiver-rooted stores (`rooted.rs`), by
@@ -1074,6 +1086,7 @@ impl<'a> Gen<'a> {
             last_if_test: None,
             compound_get: None,
             leaving_write_sabotage: false,
+            var_decl_write_sabotage: false,
             jumps: 0,
             tries: 0,
             dynimport_seen: Default::default(),
@@ -1083,6 +1096,7 @@ impl<'a> Gen<'a> {
             once_ids: Vec::new(),
             exports_keys: Vec::new(),
             exportskey_sabotage: false,
+            sitew_sabotage: false,
             order_ok: false,
             loop_depth: 0,
             at_most_once_pos: false,
@@ -1252,6 +1266,15 @@ impl<'a> Gen<'a> {
                 for spec in &imp.specifiers {
                     let (local, node) = match (spec, target) {
                         (ImportSpecifier::Named { imported, local }, Some(t)) => {
+                            if self.native_import(imp, t, imported).is_some()
+                                && !self.native_export_sabotage
+                            {
+                                // A direct call needs only the ABI. Materialize
+                                // the foreign function on a value use.
+                                self.unnamed_imports
+                                    .insert((mi, local.clone()), (imp, Some(imported.clone())));
+                                continue;
+                            }
                             let a = self.m.atom(imported);
                             (local.clone(), self.export_node(t, a))
                         }

@@ -76,6 +76,12 @@ pub fn map_cons(
             dst: n(dst),
         },
         IntegerEqual { value, dst } => IntegerEqual { value, dst: n(dst) },
+        PrimEqual { lit, ne, dst } => PrimEqual {
+            lit,
+            ne,
+            dst: n(dst),
+        },
+        TypeofValue { dst } => TypeofValue { dst: n(dst) },
         ProxyArmTarget {
             owner,
             index,
@@ -602,7 +608,10 @@ pub fn map_cons(
             src: n(src),
             site,
             subj: if subj == NO_NODE { NO_NODE } else { n(subj) },
-            copy,
+            copy: copy.map(|mut k| {
+                k.path_gate = k.path_gate.map(&mut n);
+                k
+            }),
         },
         EnumKeyStore {
             o,
@@ -615,7 +624,11 @@ pub fn map_cons(
             src: n(src),
             site,
             from,
-            copy: copy.map(|c| SameCopy { idx: n(c.idx), ..c }),
+            copy: copy.map(|mut c| {
+                c.idx = n(c.idx);
+                c.key.path_gate = c.key.path_gate.map(&mut n);
+                c
+            }),
         },
         EnumKeyAny { o, src, site } => EnumKeyAny {
             o: n(o),
@@ -677,11 +690,13 @@ pub fn map_cons(
             right,
         },
         Plus {
+            nested,
             str,
             num,
             other,
             right,
         } => Plus {
+            nested,
             str: n(str),
             num: n(num),
             other: if other == NO_NODE { NO_NODE } else { n(other) },
@@ -925,6 +940,8 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | TypeIs { .. }
             | Objects { .. }
             | TypeofObject { .. }
+            | PrimEqual { .. }
+            | TypeofValue { .. }
             | Brand { .. }
             | NotUndefined { .. }
             | Hard { .. }

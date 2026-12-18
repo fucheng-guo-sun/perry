@@ -86,7 +86,7 @@ fn try_lower_tag_guarded_string_method(
     }
 
     let string_idx = ctx.new_block("anystr.string");
-    let generic_idx = ctx.new_block("anystr.generic");
+    let generic_idx = ctx.new_cold_block("anystr.generic");
     let merge_idx = ctx.new_block("anystr.merge");
     let tag_idx = ctx.new_block("anystr.tag");
     let string_label = ctx.block_label(string_idx);
@@ -278,7 +278,7 @@ pub(crate) fn emit_tag_guarded_string_call(
     patched_before: Option<&str>,
 ) -> Result<String> {
     let string_idx = ctx.new_block("anystr.string");
-    let generic_idx = ctx.new_block("anystr.generic");
+    let generic_idx = ctx.new_cold_block("anystr.generic");
     let merge_idx = ctx.new_block("anystr.merge");
     let string_label = ctx.block_label(string_idx);
     let generic_label = ctx.block_label(generic_idx);
@@ -429,7 +429,7 @@ fn lower_method_call_chain(
     }
 
     // Number `.toFixed`/`.toPrecision`/`.toExponential`, Buffer/Number
-    // `.toString(encoding|radix)`, and the universal `.toString()` arms.
+    // `.toString(encoding|radix)`, and numeric `.toString()`.
     if let Some(value) =
         number_string::try_lower_number_string_methods(ctx, object, property, args)?
     {

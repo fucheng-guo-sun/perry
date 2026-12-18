@@ -1203,6 +1203,7 @@ fn walk_expr_children_level<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
             f(value);
             f(step_closure);
         }
+        Expr::AwaitSite { value, .. } => f(value),
         Expr::AsyncStepAdmitted { resumed, awaited } => {
             f(resumed);
             f(awaited);
@@ -1521,31 +1522,6 @@ fn walk_expr_children_level<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
             f(log_file);
             if let Some(e) = env_json {
                 f(e);
-            }
-        }
-        Expr::FetchWithOptions {
-            url,
-            method,
-            body,
-            headers,
-            headers_dynamic,
-            signal,
-            redirect,
-        } => {
-            f(url);
-            f(method);
-            f(body);
-            for (_, v) in headers {
-                f(v);
-            }
-            if let Some(hd) = headers_dynamic {
-                f(hd);
-            }
-            if let Some(s) = signal {
-                f(s);
-            }
-            if let Some(r) = redirect {
-                f(r);
             }
         }
         Expr::FetchGetWithAuth { url, auth_header } => {

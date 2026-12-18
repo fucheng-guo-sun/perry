@@ -56,6 +56,7 @@ impl<const GB: u32> ShapeSlab<GB> {
             chunk_end: 0,
             len: 0,
             free_rows: Vec::new(),
+            minted: 0,
             agent: false,
             protos: Default::default(),
         }
@@ -171,6 +172,15 @@ impl<const GB: u32> ShapeSlab<GB> {
         }
     }
 
+    /// The address of identity `proto_id`'s word in this agent, made if it
+    /// has none yet; 0 for an identity without a word.
+    #[inline(always)]
+    pub(in super::super) fn identity_cell(&mut self, proto_id: u64) -> u64 {
+        self.protos
+            .identity_slot_ensure(proto_id)
+            .map_or(0, |slot| slot as usize as u64)
+    }
+
     #[inline(always)]
     pub(super) fn write_record(
         &mut self,
@@ -197,10 +207,7 @@ impl<const GB: u32> ShapeSlab<GB> {
     ) -> ShapeRecord {
         #[cfg(test)]
         WRITTEN_CALLS.with(|calls| calls.set(calls.get() + 1));
-        record.proto_cell = self
-            .protos
-            .identity_slot_ensure(record.proto_id)
-            .map_or(0, |slot| slot as usize as u64);
+        record.proto_cell = self.identity_cell(record.proto_id);
         record.set(RECORD_FLAG_PRESENT, true);
         record.shape_id = ShapeId(id);
         record.layout_word = word;
@@ -392,6 +399,30 @@ impl<const GB: u32> ShapeSlab<GB> {
         self.publish(identity, requested, record)
     }
 
+    /// This agent's dynamic rows: `(fresh, free, minted, chunks, chunk
+    /// space)`. `fresh` counts the chunk rows ever taken; a publication takes
+    /// a freed row before a fresh one, so `fresh` is also the most rows ever
+    /// in use at once, and `fresh - free` the rows in use now. `chunks` are
+    /// this agent's ([`super::dynamic_chunks_claimed`] counts the process's);
+    /// the chunk space is how many chunks its Region can hold.
+    pub(in super::super) fn dynamic_row_usage(&self) -> (u32, u32, u64, u32, u32) {
+        let chunks = (self.chunks.inline().len() + self.chunks.more.len()) as u32;
+        let fresh = if chunks == 0 {
+            0
+        } else {
+            chunks * DYNAMIC_CHUNK_ROWS - (self.chunk_end - self.next_row)
+        };
+        let space =
+            (self.row_limit() as u32).saturating_sub(DYNAMIC_BASE_ROWS) / DYNAMIC_CHUNK_ROWS;
+        (
+            fresh,
+            self.free_rows.len() as u32,
+            self.minted,
+            chunks,
+            space,
+        )
+    }
+
     /// Publish `record` under `identity` at a dynamic row: the row this slab
     /// freed last, at its next generation, or else the next fresh row of its
     /// current chunk (claiming a chunk when the last is spent). Taking a
@@ -410,6 +441,7 @@ impl<const GB: u32> ShapeSlab<GB> {
             // conflict. The entry leaves the list only once it is published.
             let published = self.publish(identity, word, record)?;
             self.free_rows.pop();
+            self.minted += 1;
             return Ok(published);
         }
         if self.next_row >= self.chunk_end {
@@ -423,6 +455,7 @@ impl<const GB: u32> ShapeSlab<GB> {
         let word = Self::word_for(identity, self.next_row, 0, &record)?;
         let published = self.publish(identity, word, record)?;
         self.next_row += 1;
+        self.minted += 1;
         self.row_bound = self.row_bound.max(self.next_row);
         if self.agent {
             // The directory buffers were published by `publish` when they

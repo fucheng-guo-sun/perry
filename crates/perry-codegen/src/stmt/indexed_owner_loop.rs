@@ -778,7 +778,7 @@ fn boxed_binding(ctx: &mut FnCtx<'_>, id: u32) -> String {
 /// Number is one, or the witness reports the site.
 pub(crate) fn verify_number_input(ctx: &mut FnCtx<'_>, number: &str, value: &str, id: u32) {
     crate::verify_facts::tick(ctx);
-    let miss = ctx.new_block("indexed.owner.verify_miss");
+    let miss = ctx.new_cold_block("indexed.owner.verify_miss");
     let miss_l = ctx.block_label(miss);
     branch_guard(ctx, number, &miss_l);
     let ok = ctx.current_block;
@@ -860,10 +860,26 @@ fn admit_owner(ctx: &mut FnCtx<'_>, id: u32, kind: u8, slow: &str) -> Storage {
         branch_guard(ctx, &plain, slow);
     }
     let ptr = ctx.block().inttoptr(I64, &raw);
-    let len = owner_proof(ctx, id, kind)
-        .and_then(|o| o.exact_len)
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| ctx.block().load(I32, &ptr));
+    let live = ctx.block().load(I32, &ptr);
+    // The facts' extents (`min_len`, `exact_len`) are birth lengths. A
+    // detach clears the live length to 0 and frees out-of-line bytes, and
+    // the facts do not see every detach route (a `buffer` getter called
+    // through its descriptor, a byte stream). A proven owner is never
+    // resizable, so its birth extents hold exactly while the live length
+    // still reaches the proven minimum: test that once at entry.
+    let len = match owner_proof(ctx, id, kind).map(|o| (o.min_len, o.exact_len)) {
+        Some((min_len, exact_len)) => {
+            if min_len > 0 {
+                let attached = ctx.block().icmp_uge(I32, &live, &min_len.to_string());
+                let next = ctx.new_block("indexed.owner.attached");
+                let next_l = ctx.block_label(next);
+                ctx.block().cond_br(&attached, &next_l, slow);
+                ctx.current_block = next;
+            }
+            exact_len.map(|n| n.to_string()).unwrap_or(live)
+        }
+        None => live,
+    };
     let data = crate::expr::byte_cell::owner_data(ctx, &raw, &word, "indexed.owner.data");
     Storage {
         raw,
@@ -1785,7 +1801,7 @@ pub(super) fn lower(
         let controls: Vec<_> = condition.into_iter().chain(update).collect();
         super::loops::emit_gc_loop_safepoint(ctx, body, &controls);
     }
-    let slow_idx = ctx.new_block("indexed.owner.slow");
+    let slow_idx = ctx.new_cold_block("indexed.owner.slow");
     let slow_l = ctx.block_label(slow_idx);
     let done_idx = ctx.new_block("indexed.owner.done");
     let done_l = ctx.block_label(done_idx);
@@ -1963,7 +1979,10 @@ pub(super) fn lower(
     let admission_idx = ctx.current_block;
     let dynamic_entry_guards = ctx.func.blocks()[entry_blocks_start..]
         .iter()
-        .filter(|b| b.label.starts_with("indexed.owner.admitted"))
+        .filter(|b| {
+            b.label.starts_with("indexed.owner.admitted")
+                || b.label.starts_with("indexed.owner.attached")
+        })
         .count();
     let scan_start = ctx.func.num_blocks();
     ctx.current_block = fast_idx;
