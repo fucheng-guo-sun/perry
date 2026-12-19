@@ -65,6 +65,7 @@ mod abi_validation_tests {
 
     fn manifest_with_abi(abi: Option<&str>) -> NativeLibraryManifest {
         NativeLibraryManifest {
+            handed_only: false,
             module: "test".to_string(),
             abi_version: abi.map(String::from),
             functions: vec![],

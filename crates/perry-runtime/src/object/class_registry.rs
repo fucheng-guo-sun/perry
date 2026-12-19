@@ -52,7 +52,8 @@ mod decl_accessors;
 pub(crate) mod declarations;
 pub(crate) use decl_accessors::{
     class_chain_setter_apply, install_decl_prototype_accessor_at, instance_chain_getter_value,
-    instance_chain_setter_apply, instance_chain_setter_apply_bytes, invoke_instance_getter,
+    instance_chain_setter_apply, instance_chain_setter_apply_bytes, instance_proto_accessor_bytes,
+    invoke_instance_getter,
 };
 pub use declarations::{
     js_register_class_declaration, ClassDeclaration, ClassMemberDecl, CLASS_MEMBER_GETTER,
@@ -156,9 +157,8 @@ pub use class_meta::{
 };
 pub(crate) use class_meta::{
     identify_global_builtin_constructor, report_dispatch_miss,
-    text_encoding_stream_new_with_constructor, validate_web_compression_stream_format,
-    CLASS_ID_COMPRESSION_STREAM, CLASS_ID_DECOMPRESSION_STREAM, CLASS_ID_TEXT_DECODER_STREAM,
-    CLASS_ID_TEXT_ENCODER_STREAM,
+    text_encoding_stream_new_with_constructor, CLASS_ID_COMPRESSION_STREAM,
+    CLASS_ID_DECOMPRESSION_STREAM, CLASS_ID_TEXT_DECODER_STREAM, CLASS_ID_TEXT_ENCODER_STREAM,
 };
 // ── prototype_methods.rs ────────────────────────────────────────────────────
 #[cfg(test)]

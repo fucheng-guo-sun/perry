@@ -101,6 +101,16 @@ pub(crate) use helpers::{
 pub(crate) use member::lower_new_member_native;
 pub(crate) use non_ident::lower_new_non_ident;
 
+// A named import and the same namespace property must reach the same
+// allocator. Stream aliases Socket in both forms.
+fn net_constructor(export: &str) -> Option<&str> {
+    match export {
+        "Stream" => Some("Socket"),
+        "Socket" | "Server" | "BlockList" | "SocketAddress" => Some(export),
+        _ => None,
+    }
+}
+
 /// Keep the resolved module property as the constructor operand of [[Construct]].
 fn lower_module_export_new(
     ctx: &mut LoweringContext,
@@ -218,6 +228,15 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
     }
 
     if let ast::Expr::Ident(callee_ident) = callee_expr {
+        let local = callee_ident.sym.as_ref();
+        if let Some((module, Some(export))) = ctx.lookup_native_module(local)
+            && crate::is_bs3_owner(module)
+            && ctx.lookup_local(local).is_none()
+            && ctx.lookup_class(local).is_none()
+        {
+            let export = export.to_owned();
+            return lower_module_export_new(ctx, new_expr, "better-sqlite3", &export);
+        }
         // Bun.Terminal returns an already-built runtime object. Like
         // bun:ffi's explicit-return constructors below, a named import must
         // call the native export directly instead of falling through to the
@@ -340,6 +359,20 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
             });
         }
         if ctx.lookup_local(callee_name).is_none() {
+            // A callable data export owns its [[Construct]] behavior even when
+            // capitalized. Keep the actual value instead of allocating an
+            // empty instance for a class that was never declared.
+            if let Some((module, Some(export))) = ctx.lookup_native_module(callee_name)
+                && ctx.lookup_class(callee_name).is_none()
+                && perry_api_manifest::module_has_symbol(module, export).is_some_and(|entry| {
+                    matches!(entry.kind, perry_api_manifest::ApiKind::Property)
+                })
+                && perry_dispatch::native_callable_exports::export_value_symbol(module, export)
+                    .is_some()
+            {
+                let (module, export) = (module.to_owned(), export.to_owned());
+                return lower_module_export_new(ctx, new_expr, &module, &export);
+            }
             let export = match ctx.lookup_native_module(callee_name) {
                 Some(("events" | "node:events", Some("EventEmitter"))) => Some("EventEmitter"),
                 Some(("events" | "node:events", None | Some("default"))) => Some("default"),
@@ -1050,28 +1083,16 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 }
             }
 
-            // #1691: an inline `new Request(...)` / `new Response(...)` / etc.
-            // whose result is consumed immediately (never bound to a local)
-            // skips the var-decl detection in destructuring/var_decl.rs, so
-            // `uses_fetch` would stay false and the auto-optimize build would
-            // strip the fetch / http-client feature — the link then fails on
-            // `_js_request_new` / `_js_request_text` / … Set the flag here so
-            // the inline and variable-assigned forms agree. (Lowering itself
-            // is unchanged — these fall through to `Expr::New { class_name }`
-            // below, which codegen dispatches to the runtime ctor.)
-            if matches!(
-                class_name.as_str(),
-                "Request"
-                    | "Response"
-                    | "Headers"
-                    | "FormData"
-                    | "Blob"
-                    | "File"
-                    | "ReadableStream"
-                    | "ReadableStreamBYOBReader"
-                    | "WritableStream"
-                    | "TransformStream"
-            ) {
+            // Inline and bound constructors both need their providers.
+            if is_fetch_constructor_name(&class_name)
+                || matches!(
+                    class_name.as_str(),
+                    "ReadableStream"
+                        | "ReadableStreamBYOBReader"
+                        | "WritableStream"
+                        | "TransformStream"
+                )
+            {
                 ctx.uses_fetch = true;
             }
 
@@ -1090,14 +1111,15 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 let arg = args.drain(..).next().unwrap_or(Expr::Undefined);
                 return Ok(Expr::ObjectCoerce(Box::new(arg)));
             }
-            if class_name == "Map" && !shadowed_by_user_binding {
+            if (class_name == "Map"
+                || crate::lower::buffer_constructor_options_index(&class_name).is_some())
+                && !shadowed_by_user_binding
+                && (force_global_intrinsic || ctx.lookup_native_module(&class_name).is_none())
+            {
                 // A bare identifier is a read of the live global binding.
-                // Evaluate that constructor once before its arguments, then
-                // construct the value it returned. The MapNew fast path
-                // skipped this observable Get entirely and ignored alternate
-                // constructors returned by an accessor.
+                // Get the constructor once, before evaluating its arguments.
                 return Ok(global_property_new_dynamic(
-                    "Map",
+                    &class_name,
                     lower_optional_args(ctx, new_expr.args.as_deref())?,
                     new_byte_offset,
                 ));
@@ -1763,18 +1785,21 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                 .unwrap_or_default();
             if ctx.lookup_class(&class_name).is_none() {
                 if let Some(resolved) = ctx.resolve_class_alias(&class_name) {
-                    if matches!(
-                        resolved.as_str(),
-                        "Blob"
-                            | "File"
-                            | "FormData"
-                            | "Headers"
-                            | "Request"
-                            | "Response"
-                            | "WebSocket"
-                    ) {
+                    if is_fetch_constructor_name(&resolved) || resolved == "WebSocket" {
                         if is_fetch_constructor_name(&resolved) {
                             ctx.uses_fetch = true;
+                        }
+                        if ctx.is_global_class_alias(&class_name)
+                            && let Some(id) = callee_local_at_entry
+                        {
+                            return Ok(Expr::NewDynamic {
+                                cjs_class_ref: None,
+                                byte_end: 0,
+                                callee: Box::new(Expr::LocalGet(id)),
+                                args,
+                                byte_offset: new_byte_offset,
+                                callee_text: None,
+                            });
                         }
                         // The alias holds the global (`const NativeHeaders =
                         // globalThis.Headers`), but `Expr::New` names its class
@@ -1905,13 +1930,11 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
             // capitalized class exports on the specialized paths below, except
             // WASI: its registered runtime constructor owns the native context.
             if let Some((module, Some(export))) = ctx.lookup_native_module(&class_name) {
-                // Named imports use the same ordinary Socket allocator as
-                // namespace construction, including Stream and import aliases.
                 // A declared class can fall through to static New below even
                 // while the module-global import registry still has its name.
                 // Class/value owners must win over that stale import entry.
                 if module == "net"
-                    && matches!(export, "Socket" | "Stream")
+                    && let Some(method) = net_constructor(export)
                     && ctx.lookup_class(&class_name).is_none()
                     && !ctx
                         .resolve_class_alias(&class_name)
@@ -1924,7 +1947,7 @@ pub(super) fn lower_new(ctx: &mut LoweringContext, new_expr: &ast::NewExpr) -> R
                         module: "net".to_string(),
                         class_name: None,
                         object: None,
-                        method: "Socket".to_string(),
+                        method: method.to_string(),
                         args,
                     });
                 }

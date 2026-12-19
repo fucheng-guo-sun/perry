@@ -2247,6 +2247,7 @@ js_native_abi_check_buffer_byte_len	usize	f64
 js_native_abi_check_buffer_data_ptr	ptr	f64
 js_native_abi_check_f32	f32	f64
 js_native_abi_check_f64	f64	f64
+js_native_abi_check_optional_f64	f64	f64
 js_native_abi_check_i16	i16s	f64
 js_native_abi_check_i32	i32s	f64
 js_native_abi_check_i64	i64	f64
@@ -3731,7 +3732,7 @@ js_register_stream_handle_kind_probe	void	ptr
 js_register_stream_handle_probe	void	ptr
 js_register_text_id_handler	void	ptr
 js_register_tls_handle_kind_probe	void	ptr
-js_register_web_stream_constructors	void	ptr,ptr,ptr
+js_register_web_stream_constructors	void	ptr,ptr,ptr,ptr,ptr
 js_register_widget_hidden_handler	void	ptr
 js_register_worker_threads_callable_dispatch	void	ptr
 js_register_worker_threads_environment_data	void	ptr,ptr
@@ -4048,6 +4049,7 @@ js_static_this_resolve	f64	f64
 js_static_this_resolve_class	f64	i32s,ptr
 js_stdlib_has_active_handles	i32s	
 js_stdlib_init_dispatch	void	
+js_stdlib_install_bs3_owner	void	
 js_stdlib_install_bundled_streams	void	
 js_stdlib_install_compiled	void	
 js_stdlib_install_compression_gzip	void	
@@ -5414,6 +5416,7 @@ perry_ffi_promise_resolve_bits	void	ptr,i64
 perry_ffi_promise_resolve_deferred	void	ptr,ptr,ptr
 perry_ffi_run_pending	void	i64
 perry_ffi_spawn_blocking	void	ptr,ptr
+perry_fn_bs3__factory	f64	
 perry_function_definition_copy_v2	i32u	ptr,ptr,ptr,i32u,ptr,i32u
 perry_function_family_symbol_set	f64	ptr,i32u,f64,f64,f64,i32s
 perry_function_run_admits	i32s	ptr,ptr,i64,i32u
@@ -5953,6 +5956,7 @@ perry_web_ffi_release	i32s	i32s
 perry_web_ffi_reserve	ptr	usize
 perry_web_ffi_status	i32s	
 perry_web_ffi_string	i64	
+perry_web_ffi_tape	i64	i64
 perry_web_ffi_text	i64	i64
 perry_web_ffi_throw	void	i32s,i64
 perry_web_foreach_keyed_register	void	f64,i64,f64,f64
@@ -5967,6 +5971,10 @@ perry_wpfacts_check_call	ptr	f64,i64,i64
 perry_wpfacts_check_call_miss	i32s	ptr,i64
 perry_wpfacts_check_field	i32s	f64,f64,i64,i64,i64,i32s,i32s,i32s,i32s,i64
 perry_wpfacts_check_miss	i32s	f64,i64
+ps_bs3_core_prepare	f64	ptr,i64,f64,f64,f64,f64
+ps_bs3_get	f64	ptr,i64,f64
+ps_bs3_run	f64	ptr,i64,f64
+ps_bs3_safe	f64	ptr,i64,f64
 setInterval	i64	i64,f64
 setenv	i32s	ptr,ptr,i32s
 unsetenv	i32s	ptr

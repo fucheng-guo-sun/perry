@@ -504,6 +504,13 @@ pub struct Gen<'a> {
     /// Negative control `nativeexport`: an import of a body-less extern
     /// binds nothing (the pre-NATRET1 empty callee), `link_exports`.
     pub native_export_sabotage: bool,
+    /// Negative control `extresult` (`Gen::native_call`).
+    pub ext_result_sabotage: bool,
+    /// The birth of each manifest extern's function value: one function
+    /// object per link symbol (the linker binds a symbol to one address),
+    /// as a module export has one birth. Its identity, not a memo: two
+    /// reads of one extern are the same value (`Gen::native_fn_value`).
+    pub extern_births: std::collections::BTreeMap<String, Tok>,
     /// Integer intervals are generated (`FactsConfig::no_int_ranges`).
     pub int_ranges: bool,
     /// Array literals record their birth length (`solve::arr_len`;
@@ -526,6 +533,14 @@ pub struct Gen<'a> {
     /// Rule ALIAS-GUARD: the `(v, x)` pairs of `let v = x` right before
     /// the early-exit guard being narrowed (`narrow::guard_aliases`).
     pub(crate) guard_aliases: Vec<(u32, u32)>,
+    /// Rule EXIT-ARM (`Gen::exit_arm_begin`): while the early-exit guard
+    /// after an `if` is narrowed, the locals the arm that completes may
+    /// write, each with the collector of the writes the `if` made.
+    pub(crate) exit_arm_written: Vec<(u32, NodeId)>,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=exitnarrow`): the early-exit
+    /// guard narrows a local the completing arm wrote as if the arm had not
+    /// run.
+    pub exit_narrow_sabotage: bool,
     /// A name-keyed fold (`Expr::WeakRefDeref`, the FinalizationRegistry
     /// pair) is also the ordinary method call its helper makes on a
     /// receiver of another kind (`reach::name_folds`).
@@ -578,6 +593,10 @@ pub struct Gen<'a> {
     /// `var` declarators are not writes of the local
     /// (`Gen::narrow_enter_loop`).
     pub var_decl_write_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=assertw`): an asserting or
+    /// predicate call narrows a local its own argument list wrote (rule
+    /// ARG-WRITE, `narrow::holds_past_args`).
+    pub arg_write_sabotage: bool,
     /// The loops and `switch`es (`jumps`) and `try` statements (`tries`)
     /// the walk is inside: where an unlabeled `break`/`continue` lands, and
     /// whether a `throw` or a `finally` stays inside a narrowing's code.
@@ -1067,6 +1086,8 @@ impl<'a> Gen<'a> {
             dynimport_sabotage: false,
             chain_call_sabotage: false,
             native_export_sabotage: false,
+            ext_result_sabotage: false,
+            extern_births: Default::default(),
             int_ranges: true,
             arr_lengths: true,
             new_array_site: None,
@@ -1075,6 +1096,8 @@ impl<'a> Gen<'a> {
             guard_ranges: true,
             guard_presence: true,
             guard_aliases: Vec::new(),
+            exit_arm_written: Vec::new(),
+            exit_narrow_sabotage: false,
             name_folds: true,
             leaving_writes: true,
             zs_ok: false,
@@ -1087,6 +1110,7 @@ impl<'a> Gen<'a> {
             compound_get: None,
             leaving_write_sabotage: false,
             var_decl_write_sabotage: false,
+            arg_write_sabotage: false,
             jumps: 0,
             tries: 0,
             dynimport_seen: Default::default(),

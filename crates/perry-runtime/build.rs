@@ -187,10 +187,12 @@ fn emit_runtime_build_id() {
     println!("cargo:rustc-env=PERRY_RUNTIME_BUILD_ID={build_id}");
 }
 
-fn arg_kind_rust_type(k: ArgKind) -> &'static str {
+/// The Rust parameters of argument `i`: a `Bytes` span is two.
+fn arg_kind_rust_params(i: usize, k: ArgKind) -> String {
     match k {
-        ArgKind::Widget | ArgKind::I64Raw | ArgKind::Str => "i64",
-        ArgKind::F64 | ArgKind::Closure => "f64",
+        ArgKind::Widget | ArgKind::I64Raw | ArgKind::Str => format!("_a{i}: i64"),
+        ArgKind::F64 | ArgKind::Closure => format!("_a{i}: f64"),
+        ArgKind::Bytes => format!("_a{i}: *const u8, _a{i}_len: usize"),
     }
 }
 
@@ -642,15 +644,12 @@ fn write_family_bits(out: &Path) {
 }
 
 /// The Worker's shape (`messaging/worker_metadata.rs`): its own keys, in
-/// the order perry-stdlib's `worker_object` sets them, and the metadata
-/// getters on `Worker.prototype`, both from the one declaration the compiler
-/// reads (`perry_runtime_manifest::worker_shape`).
+/// the order perry-stdlib's `worker_object` sets them, from the one
+/// declaration the compiler reads (`perry_runtime_manifest::worker_shape`).
+/// The metadata getters of `Worker.prototype` are its realm declaration's.
 fn write_worker_shape(out: &Path) {
-    use perry_runtime_manifest::worker_shape::{WORKER_OWN_KEYS, WORKER_PROTOTYPE_ACCESSORS};
-    let text = format!(
-        "pub const WORKER_OWN_KEYS: &[&str] = &{WORKER_OWN_KEYS:?};\n\
-         const WORKER_PROTOTYPE_ACCESSORS: &[&str] = &{WORKER_PROTOTYPE_ACCESSORS:?};\n"
-    );
+    use perry_runtime_manifest::worker_shape::WORKER_OWN_KEYS;
+    let text = format!("pub const WORKER_OWN_KEYS: &[&str] = &{WORKER_OWN_KEYS:?};\n");
     std::fs::write(out.join("worker_shape.rs"), text).expect("emit worker shape");
 }
 
@@ -877,7 +876,7 @@ fn emit_stub(out: &mut String, stub: &perry_runtime_manifest::Stub) {
         .args
         .iter()
         .enumerate()
-        .map(|(i, k)| format!("_a{}: {}", i, arg_kind_rust_type(*k)))
+        .map(|(i, k)| arg_kind_rust_params(i, *k))
         .collect::<Vec<_>>()
         .join(", ");
     let (ret_ty, default) = return_kind(stub.ret);

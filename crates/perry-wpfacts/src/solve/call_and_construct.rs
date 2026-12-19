@@ -93,6 +93,9 @@ impl Model {
                 }
             }
         }
+        if self.is_native_value(t) {
+            return self.foreign_call(call, t, this_tok);
+        }
         self.diagnostic_callee(call, t);
         if !self.named_own_member(call, t, this_tok) {
             crate::family_reach::callee(self, t);
@@ -437,6 +440,9 @@ impl Model {
             crate::builtins::drain_ns_pair_replay(self);
         }
         let foreign = self.foreign_calls.contains(&call) || (t == TOP && self.foreign_fn_value);
+        if t == TOP && !foreign {
+            self.top_plain_calls.push((call, sink_this));
+        }
         let r = if foreign && t == TOP && self.diagnostic.is_some() {
             // ROOTS2: the escape names its call, as below for a call of ⊤
             // that is not foreign code: the unknown callee decides.
@@ -1257,6 +1263,9 @@ impl Model {
     }
 
     pub fn construct(&mut self, call: CallId, t: Tok) {
+        if self.is_native_value(t) {
+            return self.foreign_call(call, t, None);
+        }
         self.diagnostic_callee(call, t);
         if !self.sum.ready {
             self.defer(crate::summary::Deferred::Construct(call, t));
@@ -1583,7 +1592,15 @@ impl Model {
                                     let pts = &self.nodes[pv as usize].pts;
                                     pts.len() == 1 && pts.contains_tok(pt)
                                 })
-                        })) => {}
+                        })) =>
+            {
+                // The constructor runs no program code, but its instance is
+                // still the capability's promise the static returns.
+                let ctx = self.birth_ctx(call);
+                let inst = self.site_tok(tm, ctx);
+                let ret = self.calls[call as usize].ret;
+                self.add_tok(ret, inst);
+            }
             TokKind::ClassObj(_) | TokKind::Func(_, _) => self.construct(call, t),
             TokKind::Bound(b) => {
                 if !self.construct_done.insert((call, t)) {
@@ -2018,6 +2035,9 @@ impl Model {
 
     /// `recv.key(args)` on token `t`.
     pub(super) fn method_on(&mut self, t: Tok, key: Key, call: CallId) {
+        if self.is_native_value(t) {
+            return self.native_value_method(t, key, call);
+        }
         // A name-keyed fold's dispatch (`Gen::name_fold_call`): the helper
         // serves a receiver of its own kind itself, with no lookup: the body
         // the prototype method calls too (`name_fold_own`).
@@ -2172,6 +2192,13 @@ impl Model {
                 {
                     let callee = self.member_value(t, key);
                     self.bind_via(callee, call, t);
+                    return;
+                }
+            }
+        }
+        if self.ns_prim_call_wrong {
+            if let (TokKind::Builtin(ns), Key::Named(a)) = (&self.toks[t as usize], key) {
+                if builtins::ns_prim_member(*ns, &self.atoms[a as usize]) {
                     return;
                 }
             }

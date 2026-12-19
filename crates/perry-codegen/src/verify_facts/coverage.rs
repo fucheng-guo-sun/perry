@@ -75,6 +75,13 @@ pub(crate) enum Fact {
     /// A by-name method call keeps its built-in lowering by what the facts
     /// prove of its receiver's values (wpfacts `method_sites`).
     MethodSite,
+    /// VFRECV1: a named method call the facts prove runs one class method
+    /// body is a direct call of it (`ElisionFacts::method_calls`).
+    MethodCall,
+    /// VFSUITE1: a named read or store the facts prove calls one class
+    /// accessor is a direct call of its getter or setter
+    /// (`ElisionFacts::accessors`).
+    AccessorCall,
     /// A loop's trip bound from its counter's interval
     /// (`stmt::loops::bounded_poll`).
     LoopTrip,
@@ -141,6 +148,8 @@ impl Fact {
             Self::NamedLength => "named length",
             Self::QuietSites => "quiet sites",
             Self::MethodSite => "method site",
+            Self::MethodCall => "proven method call",
+            Self::AccessorCall => "proven accessor call",
             Self::LoopTrip => "loop trip bound",
             Self::Lifetime => "lifetime",
         }

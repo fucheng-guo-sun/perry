@@ -15,6 +15,7 @@ impl Model {
     /// Copy edge a → b (pts(a) ⊆ pts(b)).
     #[track_caller]
     pub fn edge(&mut self, a: NodeId, b: NodeId) {
+        self.gen_units.set(self.gen_units.get() + 1);
         #[cfg(test)]
         if self.packet_emit(crate::summary::packet::Emission::Edge(a, b)) {
             return;
@@ -151,13 +152,13 @@ impl Model {
                 self.note_nopos(std::panic::Location::caller(), "edge");
                 let s = self.stop_top.as_mut().unwrap();
                 let at = (std::panic::Location::caller(), s.rule, s.phase);
-                s.edge_at.insert((a as u64) << 32 | b as u64, at);
+                s.edge_at.insert((a, b), at);
             } else {
                 self.stop_top
                     .as_mut()
                     .unwrap()
                     .edge_pos
-                    .insert((a as u64) << 32 | b as u64, p);
+                    .insert((a, b), p);
             }
         }
         if let Some(tp) = self.term_preds.as_mut() {

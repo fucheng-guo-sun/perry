@@ -2398,6 +2398,20 @@ pub struct Model {
     pub rest_tmpls: crate::pts::FxHashSet<TmplId>,
     pub rest_refused: FxHashMap<TmplId, String>,
     pub max_work: u64,
+    /// Work the compile's earlier passes over the same program already did
+    /// (the activation pass, an earlier round, a restart): `max_work` is one
+    /// budget for the whole facts phase (`Model::phase_work`).
+    pub work_before: u64,
+    /// Generation's steps (a constraint attached, an edge made), in
+    /// generation and in the solve: part of the facts phase's budget
+    /// (`Model::phase_work`) beside `work`, so a phase whose cost is in
+    /// building the graph stops at the budget too. Not in `Stats::work`.
+    pub gen_units: std::cell::Cell<u64>,
+    /// `gen_units` count toward the budget: a model the compile's pipeline
+    /// generated (`generate`); a model a unit test builds by hand measures
+    /// the solver's `work` alone. `PERRY_FACTS_SABOTAGE=work` (the old
+    /// accounting) leaves them out too.
+    pub gen_budget: bool,
     pub max_nodes: usize,
     pub atoms: Vec<String>,
     pub atom_index: FxHashMap<String, Atom>,
@@ -2594,6 +2608,11 @@ pub struct Model {
     /// Number key of `defineProperty`, `in` and `delete` is an unknown key and
     /// a digit-string store is an element store, as before the rule.
     pub numkey_sabotage: bool,
+    /// Negative control of rule GLOBGET (`PERRY_FACTS_SABOTAGE=globget`,
+    /// verify-facts must stop): an accessor lookup made on the global
+    /// sentinel visits the sentinel's own token, as before the rule
+    /// (`Model::global_holder`).
+    pub globget_sabotage: bool,
     /// Wrong-fact control of rule R-NUM-KEY (`PERRY_FACTS_SABOTAGE=numkey-wrong`,
     /// verify-facts must stop): `defineProperty` under a Number names a
     /// non-numeric key.
@@ -2611,6 +2630,15 @@ pub struct Model {
     /// a call of the native `Symbol.for` returns any String, `undefined` or a
     /// Symbol of unknown identity, as every Symbol static did before.
     pub symfor_sabotage: bool,
+    /// Negative control of rule R-NS-PRIM-CALL
+    /// (`PERRY_FACTS_SABOTAGE=nsprimcall`): a method call of a namespace member
+    /// declared as a primitive is the generic unknown static again.
+    pub ns_prim_call_sabotage: bool,
+    /// Wrong-fact control of rule R-NS-PRIM-CALL
+    /// (`PERRY_FACTS_SABOTAGE=nsprimcall-wrong`): a method call of a namespace
+    /// member declared as a primitive binds no stored value either (a
+    /// redefined `Object.name` function is never called): VF must trap.
+    pub ns_prim_call_wrong: bool,
     /// Negative control of rule SPREAD-KEY (`PERRY_FACTS_SABOTAGE=spreadkey`):
     /// a computed member of an object literal with a spread stores under the
     /// Any key whatever its key names.
@@ -2903,6 +2931,18 @@ pub struct Model {
     /// plain own data slot (`derive::own_data_or_absent_why`, key-scoped;
     /// the template's other keys keep their facts).
     pub defined_keys: FxHashMap<TmplId, Vec<Atom>>,
+    /// The named keys a definition names on a template's objects without
+    /// the E5 mark (rules D2 / D3: a data, generic or accessor descriptor
+    /// under a key that is no birth key). Such a definition creates the key
+    /// only where it meets it absent (ECMA-262 10.1.6.3 step 2); where a
+    /// program store writes the key too, the layout holds it and the
+    /// definition may meet it present (step 5 on): the object leaves its
+    /// layout (`derive::template::layout_exit`).
+    pub late_defined: FxHashMap<TmplId, Vec<Atom>>,
+    /// `PERRY_FACTS_SABOTAGE=defcls`: a data or generic definition of a key
+    /// the layout holds keeps the layout claims (negative control of
+    /// `layout_exit`; verify-facts must stop).
+    pub defcls_sabotage: bool,
     /// Rule BD-A: the attribute entry of each birth key a class's
     /// constructor defines with a literal data descriptor
     /// (`CtorPhase::birth_defines`), on the defining class's template.
@@ -4200,6 +4240,26 @@ pub struct Model {
     pub foreign_call_reasons: crate::pts::FxHashSet<u32>,
     /// Foreign code was handed a value: it holds ⊤ (`note_foreign_holds`).
     pub foreign_holds: bool,
+    /// R-EXT-RESULT: the values handed to foreign code (the `jsvalue`
+    /// arguments of every manifest call, the arguments and receivers of a
+    /// call of a native-born value, what is stored into one). Native code
+    /// reaches a program object only through them (P-NV), so every
+    /// native-born value may be one of them.
+    pub foreign_held: Option<NodeId>,
+    /// One bit per token: the token is native-born (`is_native_value`).
+    pub native_value_bits: Vec<u64>,
+    /// Calls of ⊤ that ran while no native-born value had reached unknown
+    /// code (`sink_this`): once one does (`native_value_escapes`), each is
+    /// a foreign call too.
+    pub top_plain_calls: Vec<(CallId, bool)>,
+    /// The final fixpoint was read as the verdicts read it
+    /// (`native_values_unknown_to_verdicts`): no solve runs after it.
+    pub verdict_view: bool,
+    /// Negative control `extcallee`: a native-born value that reaches
+    /// unknown code does not make a call of ⊤ foreign.
+    pub ext_callee_sabotage: bool,
+    /// Negative control `nbtruthy` (`Model::native_value_apply`).
+    pub nb_truthy_sabotage: bool,
     /// Per module: a Worker of the program may run it (`Gen::worker_side`):
     /// it is reachable from a Worker entry module, or some Worker's entry
     /// is not named. A module past the end counts as one (unknown).

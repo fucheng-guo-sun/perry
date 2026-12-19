@@ -17,6 +17,7 @@ use std::sync::Mutex;
 mod backup;
 mod better;
 mod bind;
+pub(crate) mod bs3;
 mod bun;
 mod connection;
 mod database_sync;

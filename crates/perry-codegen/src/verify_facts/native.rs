@@ -9,9 +9,11 @@ fn slot(p: P, t: &T) -> bool {
     match p {
         P::Json => matches!(t, T::Json),
         P::Foreign => matches!(t, T::JsValue | T::Ptr | T::Promise(_)),
+        P::Bytes => matches!(t, T::Bytes),
         P::Checked => matches!(
             t,
             T::String
+                | T::OptionalF64
                 | T::Bool
                 | T::I64String
                 | T::F64
@@ -66,7 +68,7 @@ pub(crate) fn native_return(ctx: &mut FnCtx<'_>, callee: &Expr, value: &str) {
                 blk.icmp_eq(I64, &tag, STRING_TAG_TOP16_I64)
             }
             R::Undefined => blk.icmp_eq(I64, &bits, TAG_UNDEFINED_I64),
-            R::Promise => {
+            R::Promise(_) => {
                 let brand = blk.call(I32, "js_value_is_promise", &[(DOUBLE, value)]);
                 blk.icmp_ne(I32, &brand, "0")
             }

@@ -269,7 +269,17 @@ pub(crate) fn lower_module_decl(
                             // shim's manifest lacks binds nothing either.
                             if !is_node_core
                                 && imported != "default"
+                                && !(crate::is_bs3_owner(&source)
+                                    && matches!(
+                                        imported.as_str(),
+                                        "SqliteError" | "module.exports"
+                                    ))
                                 && perry_api_manifest::module_lacks_member(&source, &imported)
+                                // #1991: perry/ui's `Key`, `Modifier` and `MouseButton` are
+                                // const enums with no runtime export; they are registered as
+                                // HIR enums below, so they must not be deferred as unknown.
+                                && !(source == "perry/ui"
+                                    && perry_ui_model::const_enum_members(&imported).is_some())
                             {
                                 ctx.deferred_unknown_native_imports.insert(
                                     local.clone(),
@@ -421,6 +431,7 @@ pub(crate) fn lower_module_decl(
                             // registration function. Other native modules keep
                             // the historical namespace-object default.
                             let native_method = if source == "test"
+                                || crate::is_bs3_owner(&source)
                                 || is_cjs_style_native_default_import(&source)
                             {
                                 Some("default".to_string())
@@ -1161,7 +1172,9 @@ pub(crate) fn lower_module_decl(
                                                                 "mysql2" | "mysql2/promise",
                                                                 "getConnection",
                                                             ) => Some("PoolConnection"),
-                                                            ("better-sqlite3", "prepare") => {
+                                                            ("better-sqlite3", "prepare")
+                                                                if !crate::bs3_owner() =>
+                                                            {
                                                                 Some("Statement")
                                                             }
                                                             _ => None,

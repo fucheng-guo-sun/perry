@@ -9,6 +9,7 @@
 //! design section 3.2; `scripts/wpfacts_recompute.py` re-implements them.
 
 mod accessor_lookup;
+mod native_born;
 mod accessors;
 mod copy;
 mod define;
@@ -191,11 +192,20 @@ impl Model {
         }
         self.add_tokens_vd(n, Tokens::Slice(toks), prim, strs, sdelta, syms);
     }
-    /// Past one of the solve's explicit deterministic limits (default none):
-    /// work, nodes or points-to entries. The compile then fails
-    /// (`Model::bound_error`); there is no cheaper mode.
+    /// The facts phase's work so far: this model's and the earlier passes'
+    /// (`Model::work_before`). The work bound reads it.
+    pub(crate) fn phase_work(&self) -> u64 {
+        self.work_before
+            .saturating_add(self.work_total())
+            .saturating_add(if self.gen_budget && !self.work_sabotage {
+                self.gen_units.get()
+            } else {
+                0
+            })
+    }
+
     pub(crate) fn work_exceeded(&self) -> bool {
-        (self.max_work != 0 && self.work_total() > self.max_work)
+        (self.max_work != 0 && self.phase_work() > self.max_work)
             || (self.max_nodes != 0 && self.nodes.len() > self.max_nodes)
             || (self.max_pts != 0 && self.pts_entries > self.max_pts)
     }
@@ -205,10 +215,10 @@ impl Model {
     /// when it switches to the finite fallback.
     pub(crate) fn bound_reason(&self) -> String {
         let mut r = Vec::new();
-        if self.max_work != 0 && self.work_total() > self.max_work {
+        if self.max_work != 0 && self.phase_work() > self.max_work {
             r.push(format!(
                 "max_work (work {} > {})",
-                self.work_total(),
+                self.phase_work(),
                 self.max_work
             ));
         }
@@ -243,7 +253,7 @@ impl Model {
             "PERRY_FACTS_MAX_WORK"
         };
         let mut knobs = Vec::new();
-        if self.max_work != 0 && self.work_total() > self.max_work {
+        if self.max_work != 0 && self.phase_work() > self.max_work {
             knobs.push(work_knob);
         }
         if (self.max_nodes != 0 && self.nodes.len() > self.max_nodes)
@@ -1094,6 +1104,7 @@ impl Model {
         mut c: Cons,
         frame: Option<Box<(Cons, builtins::DeclaredArm)>>,
     ) {
+        self.gen_units.set(self.gen_units.get() + 1);
         // R-B1-CONV: the read's node is converted before any value reaches it.
         if let Cons::IdxLoad {
             dst, conv: true, ..
@@ -1655,6 +1666,22 @@ impl Model {
         Some(v)
     }
     fn apply_tokens(&mut self, n: NodeId, c: &Cons, toks: Tokens<'_>, prim: u16) {
+        // R-EXT-RESULT: a native-born token reaches `native_value_apply`
+        // only.
+        if !self.native_value_bits.is_empty() && toks.iter().any(|&t| self.is_native_value(t)) {
+            let mut rest: Vec<Tok> = Vec::new();
+            for &t in toks.iter() {
+                if self.is_native_value(t) {
+                    self.native_value_apply(n, c, t);
+                } else {
+                    rest.push(t);
+                }
+            }
+            if rest.is_empty() && prim == 0 {
+                return;
+            }
+            return self.apply_tokens(n, c, Tokens::Slice(&rest), prim);
+        }
         // PROXY2: a Proxy token reaches `proxy_apply` only.
         if toks
             .iter()
@@ -1693,6 +1720,14 @@ impl Model {
         }
         self.objproto_alias = false;
         self.apply_tokens_on(n, c, toks, prim);
+        self.objproto_alias = saved;
+    }
+    /// A rule that carries its node's values without asking their kind,
+    /// run for native-born token `t` as for any token.
+    pub(crate) fn native_value_carried(&mut self, n: NodeId, c: &Cons, t: Tok) {
+        let saved = self.objproto_alias;
+        self.objproto_alias = false;
+        self.apply_tokens_on(n, c, Tokens::Slice(&[t]), 0);
         self.objproto_alias = saved;
     }
     fn apply_tokens_on(&mut self, n: NodeId, c: &Cons, toks: Tokens<'_>, prim: u16) {

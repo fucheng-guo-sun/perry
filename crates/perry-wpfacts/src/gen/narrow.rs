@@ -69,6 +69,40 @@
 //! The bound is a literal, a local, or a local's `length` (an Array's
 //! carries its length interval, `solve::arr_len`).
 //!
+//! ## The arm that completes (rule EXIT-ARM)
+//!
+//! After `if (c) A else B` with exactly one arm that always leaves, the
+//! statements that follow run when the test selected the other arm, after
+//! that arm ran (ECMA-262 14.6.2: the test is evaluated once, then the
+//! selected arm; 14.2.2: the next statement of the list runs when it
+//! completes normally). A local that arm does not write still holds the
+//! value the test saw: the early-exit narrowing's start. A local it may
+//! write holds that value or a value one of its writes produced: its
+//! narrowing is pushed already written, so every read after the `if` sees
+//! the end node, the clipped value joined with the writes the `if` made (a
+//! collector registered before the `if` is walked, as rule DA's;
+//! `Gen::exit_arm_begin`). The test's bound says nothing of a written
+//! value, so such a narrowing carries no `below_length`/`below_local`
+//! use (`Narrow::unwritten`). `PERRY_FACTS_SABOTAGE=exitnarrow` pushes the
+//! narrowing unwritten again (the negative control).
+//!
+//! ## Writes in an argument list (rule ARG-WRITE)
+//!
+//! A call evaluates its callee, then its arguments left to right, then
+//! runs the body (ECMA-262 13.3.6.1 EvaluateCall, 13.3.8.1
+//! ArgumentListEvaluation). What an asserting call (rule ASSERT-CALL) or a
+//! predicate call implies, it implies of the values the arguments had
+//! when each was evaluated. A local that a later argument writes no longer
+//! holds that value when the call completes: after `chk(i, i = i + 1000)`
+//! the guard `x >= 10` of `chk` was false of the old `i`, and `i` holds
+//! the new one. So a fact of the call is kept only where the argument
+//! list writes neither its local nor a local its bound reads
+//! (`holds_past_args`; every form of a write, `written_local`). The
+//! callee of such a call is a function reference: it writes nothing, and
+//! a callee expression that could write runs before every argument.
+//! `PERRY_FACTS_SABOTAGE=assertw` keeps those facts again (the negative
+//! control).
+//!
 //! ## Writes on a leaving path
 //!
 //! A write ends the start reads for the code it can reach, not for the
@@ -194,12 +228,48 @@ fn stmt_has(s: &Stmt, p: &mut impl FnMut(&Expr) -> bool) -> bool {
     perry_hir::walker::stmt_any_expr(s, &mut |e| expr_has(e, p))
 }
 
+/// The write scan of this module: every test for "writes a local" goes
+/// through it. The local the expression `e` itself writes (its operands not
+/// looked at), in every form a write of a local has in the HIR: `LocalSet`
+/// (assignment; the compound and logical assignments, destructuring
+/// targets and `for-in` / `for-of` heads lower to it), `Update`, and the
+/// local a `with` statement's assignment falls back to when the object has
+/// no such property (`WithSet`).
+pub(crate) fn written_local(e: &Expr) -> Option<u32> {
+    match e {
+        Expr::LocalSet(l, _) | Expr::Update { id: l, .. } => Some(*l),
+        Expr::WithSet {
+            fallback:
+                perry_hir::WithSetFallback::Local(l) | perry_hir::WithSetFallback::SloppyImplicit(l),
+            ..
+        } => Some(*l),
+        _ => None,
+    }
+}
+
 fn writes(e: &Expr, id: u32) -> bool {
-    matches!(e, Expr::LocalSet(l, _) | Expr::Update { id: l, .. } if *l == id)
+    written_local(e) == Some(id)
+}
+
+/// Rule ARG-WRITE (module docs, "Writes in an argument list"): whether
+/// the fact `f` a call implies of its arguments' values still holds when
+/// the call has completed: no argument writes the fact's local, nor a
+/// local its bound reads (closure bodies not entered: a local a closure
+/// writes is outside the narrowing scope, `scope_locals`).
+pub(crate) fn holds_past_args(f: &Implied, args: &[Expr]) -> bool {
+    !args.iter().any(|a| {
+        expr_has(a, &mut |e| {
+            written_local(e).is_some_and(|w| match f {
+                Implied::Present(id, _) => w == *id,
+                Implied::Clip(id, _, b) => w == *id || b.reads(w),
+            })
+        })
+    })
 }
 
 /// Whether running `s` may write local `id` (closure bodies not entered):
-/// an assignment or update in one of its expressions (`writes`), or a
+/// an assignment, an update or a `with` fallback write in one of its
+/// expressions (`writes`), or a
 /// declaration of `id` in it or in a statement nested in it. A function's
 /// `var` is one binding for the whole body (ECMA-262 10.2.11
 /// FunctionDeclarationInstantiation: `undefined` at entry); the HIR
@@ -208,7 +278,7 @@ fn writes(e: &Expr, id: u32) -> bool {
 /// existing binding (14.3.2.1 `VariableDeclaration : BindingIdentifier
 /// Initializer`: PutValue), a write like `x = e`. A `Let` without an
 /// initializer and a `catch` parameter bind the local afresh: counted too.
-fn stmt_writes(s: &Stmt, id: u32) -> bool {
+pub(crate) fn stmt_writes(s: &Stmt, id: u32) -> bool {
     fn declares(s: &Stmt, id: u32) -> bool {
         let own = match s {
             Stmt::Let { id: l, .. } => *l == id,
@@ -220,6 +290,26 @@ fn stmt_writes(s: &Stmt, id: u32) -> bool {
         hit
     }
     declares(s, id) || stmt_has(s, &mut |e| writes(e, id))
+}
+
+/// The locals running `s` may write (closure bodies not entered): the
+/// ones `stmt_writes` holds of, a write in one of its expressions
+/// (`written_local`) or a declaration in it or in a statement nested in
+/// it.
+pub(crate) fn written_locals(s: &Stmt, out: &mut Vec<u32>) {
+    fn declared(s: &Stmt, out: &mut Vec<u32>) {
+        match s {
+            Stmt::Let { id, .. } => out.push(*id),
+            Stmt::Try { catch: Some(c), .. } => out.extend(c.param.as_ref().map(|(l, _)| *l)),
+            _ => {}
+        }
+        perry_hir::walker::stmt_for_each_child(s, &mut |c| declared(c, out));
+    }
+    declared(s, out);
+    stmt_has(s, &mut |e| {
+        out.extend(written_local(e));
+        false
+    });
 }
 
 /// Rule FOR-ASSIGN on (`PERRY_FACTS_FOR_ASSIGN=0`: a counter its `for` init
@@ -565,6 +655,68 @@ impl<'a> Gen<'a> {
         !self.leaving_write_sabotage && !(always_exits(branch) && jumps_leave(branch))
     }
 
+    /// Rule EXIT-ARM (module docs, "The arm that completes"). Before the
+    /// statement `s` of a list is walked: when `s` is an `if` with exactly
+    /// one arm that always leaves, one collector per local of the body
+    /// (`scope_locals`) that the other arm may write (`stmt_writes`: an
+    /// assignment, an update or a `var` declarator anywhere in it, nested
+    /// statements and loops included; no closure writes such a local).
+    /// Every write of the local while the `if` is walked reaches its
+    /// collector (`narrowed_write`); the test's and the leaving arm's
+    /// writes reach it too, which only widens it. How many it pushed
+    /// (`exit_arm_end`).
+    pub(crate) fn exit_arm_begin(&mut self, fx: &Fx, s: &Stmt) -> usize {
+        let Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } = s
+        else {
+            return 0;
+        };
+        if self.exit_narrow_sabotage || !self.narrow_scope_covers(fx.f) {
+            return 0;
+        }
+        let then_exits = always_exits(then_branch);
+        let else_exits = else_branch.as_deref().is_some_and(always_exits);
+        let arm: &[Stmt] = match (then_exits, else_exits) {
+            (true, false) => else_branch.as_deref().unwrap_or(&[]),
+            (false, true) => then_branch,
+            _ => return 0,
+        };
+        let Some((_, scope)) = self.narrow_scope.as_ref() else {
+            return 0;
+        };
+        let mut ids: Vec<u32> = Vec::new();
+        for a in arm {
+            written_locals(a, &mut ids);
+        }
+        ids.retain(|x| scope.contains(x));
+        ids.sort_unstable();
+        ids.dedup();
+        let prev = std::mem::replace(&mut self.m.cur_fn, fx.f);
+        for &x in &ids {
+            let c = self.tmp("exit-arm");
+            self.zs_carrier(c);
+            self.def_collect.push((fx.module, x, fx.f, c));
+            self.def_collect_web.push(None);
+        }
+        self.m.cur_fn = prev;
+        ids.len()
+    }
+
+    /// After the `if` (`exit_arm_begin` pushed `k`): the written locals
+    /// and their collectors, for the early-exit guard's narrowings
+    /// (`Gen::exit_arm_written`, `narrow_guard_facts`).
+    pub(crate) fn exit_arm_end(&mut self, k: usize) -> Vec<(u32, NodeId)> {
+        let at = self.def_collect.len() - k;
+        self.def_collect_web.truncate(at);
+        self.def_collect
+            .drain(at..)
+            .map(|(_, id, _, c)| (id, c))
+            .collect()
+    }
+
     /// Before walking a loop: a narrowed local it writes is read through the
     /// end node inside it (a read there may follow the write: in the next
     /// iteration, through the back edge). Every write counts, a `var`
@@ -858,9 +1010,7 @@ impl<'a> Gen<'a> {
         let m = self.modules[mi as usize].1;
         let mut outside = crate::pts::FxHashSet::default();
         let mut note = |e: &Expr| {
-            if let Expr::LocalSet(l, _) | Expr::Update { id: l, .. } = e {
-                outside.insert(*l);
-            }
+            outside.extend(written_local(e));
         };
         for func in &m.functions {
             perry_hir::tdz_check::for_each_function_expr(func, &mut note);
@@ -1249,6 +1399,21 @@ fn implied<'p>(
     depth: u8,
     out: &mut Vec<Implied>,
 ) {
+    implied_w(c, positive, subst, pred, depth, true, out)
+}
+
+/// `implied`; `arg_writes` off is the negative control of rule ARG-WRITE
+/// (`Gen::arg_write_sabotage`): a predicate call's facts are kept past the
+/// writes of its argument list.
+fn implied_w<'p>(
+    c: &Expr,
+    positive: bool,
+    subst: &dyn Fn(u32) -> Option<Bound>,
+    pred: &dyn Fn(u32) -> Option<Predicate<'p>>,
+    depth: u8,
+    arg_writes: bool,
+    out: &mut Vec<Implied>,
+) {
     use crate::model::range::{CLIP_GE, CLIP_GT, CLIP_LE, CLIP_LT};
     use perry_hir::{LogicalOp, UnaryOp};
     match c {
@@ -1259,9 +1424,9 @@ fn implied<'p>(
             ..
         } if positive => {
             let mut l = Vec::new();
-            implied(left, true, subst, pred, depth, &mut l);
+            implied_w(left, true, subst, pred, depth, arg_writes, &mut l);
             out.extend(l.into_iter().filter(|f| holds_past(f, right)));
-            implied(right, true, subst, pred, depth, out);
+            implied_w(right, true, subst, pred, depth, arg_writes, out);
         }
         Expr::Logical {
             op: LogicalOp::Or,
@@ -1270,14 +1435,14 @@ fn implied<'p>(
             ..
         } if !positive => {
             let mut l = Vec::new();
-            implied(left, false, subst, pred, depth, &mut l);
+            implied_w(left, false, subst, pred, depth, arg_writes, &mut l);
             out.extend(l.into_iter().filter(|f| holds_past(f, right)));
-            implied(right, false, subst, pred, depth, out);
+            implied_w(right, false, subst, pred, depth, arg_writes, out);
         }
         Expr::Unary {
             op: UnaryOp::Not,
             operand,
-        } => implied(operand, !positive, subst, pred, depth, out),
+        } => implied_w(operand, !positive, subst, pred, depth, arg_writes, out),
         // A predicate's result is its body's: what the body implies of its
         // parameters, it implies of the arguments that are locals.
         Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } if depth < 2 => {
@@ -1298,8 +1463,21 @@ fn implied<'p>(
                     .and_then(|i| actual[i].clone())
             };
             let mut found = Vec::new();
-            implied(body, positive, &inner, pred, depth + 1, &mut found);
+            implied_w(
+                body,
+                positive,
+                &inner,
+                pred,
+                depth + 1,
+                arg_writes,
+                &mut found,
+            );
             // Only a fact of a parameter that the call binds to a local.
+            // Rule ARG-WRITE: and of a local that still holds the value
+            // the call saw.
+            if arg_writes {
+                found.retain(|f| holds_past_args(f, args));
+            }
             out.extend(found);
         }
         // Rule RP2: `arrayRecordNeedsIterator(t)` decided true, bare or
@@ -1782,7 +1960,8 @@ impl<'a> Gen<'a> {
     /// it, each argument that is a local as `if (C) throw` written here
     /// would, for every leading guard `C` of `f` (`asserts_of`): the code
     /// after the statement runs only when each `C` was false of the
-    /// argument values. How many narrowings to pop after the block.
+    /// argument values. A local the argument list writes is not narrowed
+    /// (rule ARG-WRITE). How many narrowings to pop after the block.
     pub(crate) fn narrow_asserts(&mut self, fx: &Fx, e: &Expr) -> usize {
         if !self.guard_ranges && !self.guard_presence {
             return 0;
@@ -1829,6 +2008,12 @@ impl<'a> Gen<'a> {
                 .iter()
                 .any(|a| matches!(a, Some(Bound::Local(l)) if l == id))
         });
+        // Rule ARG-WRITE: an argument evaluated after the local was passed
+        // may have written it (or a local the bound reads); the guards
+        // held of the values passed.
+        if !self.arg_write_sabotage {
+            facts.retain(|f| holds_past_args(f, args));
+        }
         let webs = self.webs_read_in(fx.module, e);
         self.narrow_facts_apply(fx, facts, None, &webs)
     }
@@ -1931,12 +2116,13 @@ impl<'a> Gen<'a> {
                 .find(|f| f.id == fid)
                 .and_then(predicate_of)
         };
-        implied(
+        implied_w(
             cond,
             positive,
             &|l| Some(Bound::Local(l)),
             &pred,
             0,
+            !self.arg_write_sabotage,
             &mut facts,
         );
         // Rule ALIAS-GUARD (`guard_aliases`): a fact of `v` holds of `x`,
@@ -2221,6 +2407,17 @@ impl<'a> Gen<'a> {
             let end = self.tmp("guard-end");
             self.zs_carrier(end);
             self.m.edge(start, end);
+            // Rule EXIT-ARM: the arm that completed may have written the
+            // local since the test: the reads see the end, which holds the
+            // writes the `if` made.
+            let arm_writes = self
+                .exit_arm_written
+                .iter()
+                .find(|w| w.0 == id)
+                .map(|w| w.1);
+            if let Some(c) = arm_writes {
+                self.m.edge(c, end);
+            }
             if self.m.named_lengths {
                 let local = self.local(mi, id);
                 self.named_reads(local, &[start, end]);
@@ -2231,7 +2428,7 @@ impl<'a> Gen<'a> {
                 f,
                 start,
                 end,
-                written: false,
+                written: arm_writes.is_some(),
                 in_update: false,
                 jumps: self.jumps,
                 tries: self.tries,
