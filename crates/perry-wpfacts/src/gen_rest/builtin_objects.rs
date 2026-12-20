@@ -635,7 +635,7 @@ impl<'a> Gen<'a> {
                 }
                 let owner = self.begin_indexed_owner(mi, t, e);
                 let mut first = born.is_none();
-                for k in ks {
+                for (i, k) in ks.into_iter().enumerate() {
                     let v = self.expr(fx, k);
                     if std::mem::take(&mut first) {
                         self.m.cons(
@@ -647,7 +647,9 @@ impl<'a> Gen<'a> {
                             },
                         );
                     }
-                    if owner {
+                    // The birth input is `size`, the first operand
+                    // (`fill` and `encoding` only fill the bytes).
+                    if owner && i == 0 {
                         if let TokKind::Obj(tm, _) = self.m.toks[t as usize] {
                             self.m.ta_birth_input.insert(tm, v);
                         }
@@ -1154,7 +1156,7 @@ impl<'a> Gen<'a> {
                 let _ = self.prim_kids(fx, e, prim::ALL, "Error message", Protocol::ToPrimitive);
                 self.error_obj(mi, None)
             }
-            Expr::ErrorNewWithCause { message, cause } => {
+            Expr::ErrorNewWithCause { message, cause, .. } => {
                 let _ = self.prim_op(
                     fx,
                     &[message],
@@ -1194,6 +1196,7 @@ impl<'a> Gen<'a> {
                 errors,
                 message,
                 options,
+                ..
             } => {
                 let es = self.expr(fx, errors);
                 let it = self.iterate(es);

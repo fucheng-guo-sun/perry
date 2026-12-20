@@ -68,7 +68,11 @@ mod rest_elems;
 mod rest_fields;
 mod rooted;
 mod shadow_writes;
+mod site_reps;
+mod dv_watch;
 mod ta_elements;
+mod typeof_kinds;
+mod ta_slice;
 pub use shadow_writes::{ShadowLists, ShadowWrites};
 pub mod signatures;
 mod solve;
@@ -76,6 +80,9 @@ mod summary;
 #[cfg(test)]
 mod tests;
 pub mod topstop;
+mod toint_uses;
+mod int_webs;
+pub use int_webs::IntCosts;
 mod trunc_locals;
 mod units;
 pub mod unknown_seeds;
@@ -127,6 +134,8 @@ pub struct FactsConfig {
     pub roots: Vec<String>,
     /// Capture observational site data for the existing facts dump only.
     pub diagnostics: bool,
+    /// The target processor's costs for the integer webs (`int_webs`).
+    pub int_costs: IntCosts,
     /// Record the constraint relations for the independent recomputation.
     pub relations: bool,
     /// No integer intervals (`model::range`): every Number is ⊤
@@ -170,6 +179,17 @@ pub struct FactsConfig {
     /// the narrowed reads after the branch again (`PERRY_FACTS_LEAVING_WRITES=0`;
     /// `gen::narrow`, "Writes on a leaving path").
     pub no_leaving_writes: bool,
+    /// R-WEB-DERIVED off (`PERRY_FACTS_VERSION_RELAY=0`): the start of an
+    /// R-ASSIGNED version (`gen::narrow::push_version`) is a plain copy
+    /// target again and widens after `WIDEN_STEPS` growths.
+    pub no_version_relay: bool,
+    /// R-END-RELAY off (`PERRY_FACTS_END_RELAY=0`): the end node of a
+    /// narrowing (`gen::narrow::end_relay_of`) is a copy target that widens
+    /// after `WIDEN_STEPS` growths even while only its start reaches it.
+    pub no_end_relay: bool,
+    /// R-TRIP-BOUND off (`PERRY_FACTS_TRIP_BOUND=0`): a counter stepped in a
+    /// constant-trip nest is not capped (`gen::trip_bound`).
+    pub no_trip_bound: bool,
     /// An element read's past-the-end `undefined` is unconditional again
     /// (`PERRY_FACTS_ELEM_UNDEF=0`, PR-C1: `Cons::ElemUndef`).
     pub no_elem_undef: bool,
@@ -624,6 +644,9 @@ fn generate<'a>(
     g.chain_call_sabotage = cfg.sabotage.as_deref() == Some("chaincall");
     g.native_export_sabotage = cfg.sabotage.as_deref() == Some("nativeexport");
     g.ext_result_sabotage = cfg.sabotage.as_deref() == Some("extresult");
+    g.ui_row_sabotage = cfg.sabotage.as_deref() == Some("uirow");
+    g.ui_stack_sabotage = cfg.sabotage.as_deref() == Some("uistack");
+    g.ui_shape_sabotage = cfg.sabotage.as_deref() == Some("uishape");
     g.m.ext_callee_sabotage = cfg.sabotage.as_deref() == Some("extcallee");
     g.m.nb_truthy_sabotage = cfg.sabotage.as_deref() == Some("nbtruthy");
     g.sitew_sabotage = cfg.sabotage.as_deref() == Some("sitew-accessor");
@@ -651,19 +674,30 @@ fn generate<'a>(
     g.m.numkey_sabotage = cfg.sabotage.as_deref() == Some("numkey");
     g.m.globget_sabotage = cfg.sabotage.as_deref() == Some("globget");
     g.m.defcls_sabotage = cfg.sabotage.as_deref() == Some("defcls");
+    g.m.late_accessor_sabotage = cfg.sabotage.as_deref() == Some("lateaccessor");
+    g.m.late_symbol_sabotage = cfg.sabotage.as_deref() == Some("latesymbol");
+    g.m.late_define_sabotage = cfg.sabotage.as_deref() == Some("latedefine");
+    g.m.del_definite_sabotage = cfg.sabotage.as_deref() == Some("delkeydefinite");
     g.m.numkey_wrong = cfg.sabotage.as_deref() == Some("numkey-wrong");
     g.m.mapkeys_sabotage = cfg.sabotage.as_deref() == Some("mapkeys");
+    g.m.accrecv_sabotage = cfg.sabotage.as_deref() == Some("accrecv");
+    g.m.thiscallable_sabotage = cfg.sabotage.as_deref() == Some("thiscallable");
+    g.m.effectread_sabotage = cfg.sabotage.as_deref() == Some("effectread");
     g.m.concat_sabotage = cfg.sabotage.as_deref() == Some("concat");
     g.m.mapkeys_wrong = cfg.sabotage.as_deref() == Some("mapkeys-wrong");
+    g.m.dv_kind_sabotage = cfg.sabotage.as_deref() == Some("dvkind");
     g.m.symfor_sabotage = cfg.sabotage.as_deref() == Some("symfor");
     g.m.ns_prim_call_sabotage = cfg.sabotage.as_deref() == Some("nsprimcall");
     g.m.ns_prim_call_wrong = cfg.sabotage.as_deref() == Some("nsprimcall-wrong");
     g.m.spread_key_sabotage = cfg.sabotage.as_deref() == Some("spreadkey");
     g.m.rfam_off = cfg.sabotage.as_deref() == Some("fam")
         || std::env::var("PERRY_FACTS_RFAM").is_ok_and(|v| v == "0");
+    g.m.iset_off = std::env::var("PERRY_FACTS_ISET").is_ok_and(|v| v == "0");
+    g.m.iset_read_sabotage = cfg.sabotage.as_deref() == Some("isetread");
     g.m.forin_arr_sabotage = cfg.sabotage.as_deref() == Some("forinarr");
     g.m.freshroot_off = matches!(cfg.sabotage.as_deref(), Some("freshroot" | "births"));
     g.m.runimage_off = matches!(cfg.sabotage.as_deref(), Some("runimage" | "births"));
+    g.m.birth_toks_off = cfg.sabotage.as_deref() == Some("birthtoks");
     g.m.argsbirth_off = cfg.sabotage.as_deref() == Some("argsbirth")
         || std::env::var("PERRY_FACTS_ARGSBIRTH").is_ok_and(|v| v == "0");
     g.m.fromargs_off = cfg.sabotage.as_deref() == Some("fromargs")
@@ -697,6 +731,16 @@ fn generate<'a>(
     g.m.number_call_sabotage = cfg.sabotage.as_deref() == Some("numbercall");
     g.m.const_numbers = !cfg.no_const_numbers;
     g.m.const_number_sabotage = cfg.sabotage.as_deref() == Some("constnum");
+    g.m.dv_readonly_off = !dv_watch::enabled();
+    g.m.dv_readonly_sabotage = cfg.sabotage.as_deref() == Some("dvreadonly");
+    g.m.ta_slice_off = !ta_slice::enabled();
+    g.m.ta_slice_sabotage = cfg.sabotage.as_deref() == Some("sliceowner");
+    g.m.ta_from_sabotage = cfg.sabotage.as_deref() == Some("tafrom");
+    g.m.bytes_operand_off = matches!(
+        std::env::var("PERRY_FACTS_BYTES_OPERAND").as_deref(),
+        Ok("0") | Ok("off") | Ok("false")
+    );
+    g.m.bytes_operand_sabotage = cfg.sabotage.as_deref() == Some("bytesoperand");
     g.m.arr_cap_sabotage = matches!(cfg.sabotage.as_deref(), Some("arrcap" | "densebirth"));
     g.m.arr_floor_sabotage = cfg.sabotage.as_deref() == Some("arrfloor");
     g.m.arr_append_sabotage = cfg.sabotage.as_deref() == Some("arrappend");
@@ -757,10 +801,17 @@ fn generate<'a>(
     g.m.zero_sign_nz_sabotage = cfg.sabotage.as_deref() == Some("zerosign-nz");
     g.m.zs_record = cfg.verify_facts;
     g.leaving_writes = !cfg.no_leaving_writes;
+    g.version_relay = !cfg.no_version_relay;
+    g.end_relay = !cfg.no_end_relay;
+    g.end_relay_sabotage = cfg.sabotage.as_deref() == Some("endrelay");
+    g.trip_bound = !cfg.no_trip_bound;
     g.leaving_write_sabotage = cfg.sabotage.as_deref() == Some("leavingwrite");
     g.var_decl_write_sabotage = cfg.sabotage.as_deref() == Some("vardeclwrite");
     g.exit_narrow_sabotage = cfg.sabotage.as_deref() == Some("exitnarrow");
     g.arg_write_sabotage = cfg.sabotage.as_deref() == Some("assertw");
+    g.cell_guard_on = std::env::var("PERRY_FACTS_CELL_GUARD").as_deref() != Ok("0");
+    g.cell_guard_sabotage = cfg.sabotage.as_deref() == Some("cellguard");
+    g.sum_guard_on = g.cell_guard_on && std::env::var("PERRY_FACTS_SUM_GUARD").as_deref() != Ok("0");
     g.int_ranges = !cfg.no_int_ranges;
     g.m.len_u32 =
         !cfg.no_int_ranges && std::env::var("PERRY_FACTS_LEN_U32").as_deref() != Ok("0");
@@ -1371,10 +1422,13 @@ fn compute_act<'a>(
                     model::Key::Named(a) => m.accessors.get(&(*h, *a)).map_or(0, |x| x.0.len()),
                     model::Key::Any(_) => m.accessor_keys.get(h).map_or(0, |x| x.len()),
                 };
+                let sum = |f: &dyn Fn(&model::AccSub) -> usize| -> usize {
+                    gr.subs.values().map(f).sum()
+                };
                 (
-                    m.nodes[gr.ar as usize].pts.len(),
-                    m.nodes[gr.gt as usize].pts.len(),
-                    m.nodes[gr.ar as usize].succ.len(),
+                    sum(&|s| m.nodes[s.ar as usize].pts.len()),
+                    sum(&|s| m.nodes[s.gt as usize].pts.len()),
+                    gr.subs.len(),
                     ng,
                     *h,
                     *k,
@@ -1384,7 +1438,7 @@ fn compute_act<'a>(
         gs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         for (ar, gt, succ, ng, h, k) in gs.iter().take(12) {
             eprintln!(
-                "perry: wpfacts accgroup {} key={} ar={ar} gt={gt} ar_succ={succ} accessors={ng}",
+                "perry: wpfacts accgroup {} key={} ar={ar} gt={gt} subs={succ} accessors={ng}",
                 m.tok_name(*h),
                 m.key_name(*k)
             );
@@ -1535,6 +1589,24 @@ fn compute_act<'a>(
             cfg.diagnostics.then_some(&mut trunc_probe),
         );
     }
+    // R-TOINT-USES: the locals no use can tell from their ToInt32.
+    if !g.m.aborted && g.int_ranges {
+        let sabotage = cfg.sabotage.as_deref() == Some("toint");
+        toint_uses::collect(&g.modules, &mut bindings, sabotage);
+    }
+    // INT64D: the integer webs decide which admissible locals are carried as
+    // integers; after every pass that changes a local's representation,
+    // before every pass that reads one (`signatures`).
+    if !g.m.aborted && g.int_ranges && int_webs::enabled() {
+        let borders = signatures::call_borders(&g, &sites);
+        int_webs::collect(
+            &g.modules,
+            &mut bindings,
+            cfg.int_costs,
+            &borders,
+            cfg.diagnostics.then_some(&mut trunc_probe),
+        );
+    }
     rest_elems::export(&g, &mut bindings);
     records::export(&g, &mut bindings);
     fill_births::export(&g.m, &mut bindings);
@@ -1634,6 +1706,12 @@ fn compute_act<'a>(
         &g,
         &mut bindings,
         cfg.sabotage.as_deref() == Some("taelement"),
+        cfg.diagnostics.then_some(&mut rep_probe),
+    );
+    site_reps::collect(
+        &g,
+        &mut bindings,
+        cfg.sabotage.as_deref() == Some("sitearr"),
         cfg.diagnostics.then_some(&mut rep_probe),
     );
     element_keys::collect(&g, &mut bindings);
@@ -1971,6 +2049,17 @@ impl ProgramFacts {
 /// (`quiet_sites`).
 pub fn quiet_sites_enabled() -> bool {
     quiet_sites::enabled()
+}
+
+/// `PERRY_FACTS_TYPEOF_KINDS=0` turns rule R-TYPEOF-SET off (`typeof_kinds`).
+pub fn typeof_kinds_enabled() -> bool {
+    typeof_kinds::enabled()
+}
+
+/// `PERRY_FACTS_SITE_ARR_REPS=0` turns rule R-SITE-ARR-NULLISH off
+/// (`site_reps`).
+pub fn site_arr_reps_enabled() -> bool {
+    site_reps::enabled()
 }
 
 /// `PERRY_FACTS_TA_ELEMENTS=0` turns the typed-array element-site fact off

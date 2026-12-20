@@ -448,6 +448,7 @@ pub(crate) fn run(
     native_externs: perry_wpfacts::NativeExterns,
     node_addons: bool,
     host: Option<&'static perry_wpfacts::host::HostTable>,
+    target: Option<&str>,
 ) -> Option<Arc<perry_wpfacts::ProgramFacts>> {
     if !perry_wpfacts::enabled_from_env() {
         return None;
@@ -476,6 +477,13 @@ pub(crate) fn run(
         dce_bodies: perry_codegen::verify_facts::dce_enabled(),
         roots,
         diagnostics: dump.is_some(),
+        // The integer webs are priced with the costs of the processor the
+        // program is compiled for.
+        int_costs: target
+            .and_then(perry_codegen::resolve_target_triple)
+            .map_or_else(perry_wpfacts::IntCosts::host, |t| {
+                perry_wpfacts::IntCosts::of_triple(&t)
+            }),
         birth_census: std::env::var_os("PERRY_FACTS_BIRTH_CENSUS").is_some(),
         relations,
         no_int_ranges: matches!(
@@ -518,6 +526,18 @@ pub(crate) fn run(
         ),
         no_leaving_writes: matches!(
             std::env::var("PERRY_FACTS_LEAVING_WRITES").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        ),
+        no_version_relay: matches!(
+            std::env::var("PERRY_FACTS_VERSION_RELAY").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        ),
+        no_end_relay: matches!(
+            std::env::var("PERRY_FACTS_END_RELAY").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        ),
+        no_trip_bound: matches!(
+            std::env::var("PERRY_FACTS_TRIP_BOUND").as_deref(),
             Ok("0") | Ok("off") | Ok("false")
         ),
         no_elem_undef: matches!(
@@ -1424,7 +1444,20 @@ fn elision_for(
     // with `PERRY_FACTS_TA_ELEMENTS=0`.
     if perry_wpfacts::ta_elements_enabled() {
         out.ta_elements.extend(mb.ta_elements.iter().copied());
+        out.ta_view_elements
+            .extend(mb.ta_view_elements.iter().copied());
     }
+    // R-SITE-ARR-NULLISH (wpfacts `site_reps`): empty with
+    // `PERRY_FACTS_SITE_ARR_REPS=0`.
+    if perry_wpfacts::site_arr_reps_enabled() {
+        for (offset, rep, nullish) in &mb.site_arr_reps {
+            if let perry_codegen::FactsRep::Arr(r) = facts_rep(perry_wpfacts::Rep::Arr(*rep)) {
+                out.site_arr_reps.insert(*offset, (r, *nullish));
+            }
+        }
+    }
+    // R-TOINT-USES (wpfacts `toint_uses`).
+    out.toint32_inputs.extend(mb.toint_locals.iter().copied());
     for (id, b) in &mb.locals {
         if b.await_site {
             let sabotage = pf.sabotage.as_deref() == Some("awaitsite");
@@ -1450,6 +1483,7 @@ fn elision_for(
                     kind: o.kind,
                     min_len: o.min_len,
                     exact_len: o.exact_len,
+                    fixed_len: o.fixed_len,
                     allocations: o.allocations.clone(),
                 },
             );
@@ -1479,6 +1513,16 @@ fn elision_for(
                 if b.int_range.is_some_and(|(lo, _)| lo >= 0) {
                     out.nonneg_int32_inputs.insert(*id);
                 }
+            }
+        }
+        // An integer web's wide member: its interval is the proof the i64
+        // slot rests on (`perry_codegen` `expr::int64_local`).
+        if b.rep == perry_wpfacts::Rep::I64 {
+            if let Some(range) = b.int_range {
+                out.int64_ranges.insert(*id, range);
+            }
+            if b.zero_tol {
+                out.zero_tolerant_locals.insert(*id);
             }
         }
         out.local_reps.insert(*id, facts_rep(b.rep));
@@ -1517,6 +1561,21 @@ fn elision_for(
         }
         if b.nullish_booleans {
             out.nullish_boolean_locals.insert(*id);
+        }
+        // R-TYPEOF-SET: `typeof` of a read is a tag test. The negative
+        // control `typeof` claims plain objects for every local that holds
+        // a value at all (its primitives as they are).
+        match b.typeof_kinds {
+            Some(prims) => {
+                out.typeof_locals.insert(*id, prims);
+            }
+            None if pf.sabotage.as_deref() == Some("typeof")
+                && (b.prims != 0 || b.other || !b.class_ids.is_empty()) =>
+            {
+                out.typeof_locals
+                    .insert(*id, b.prims & perry_wpfacts::model::prim::ALL);
+            }
+            None => {}
         }
         if b.stable_length {
             out.stable_length_locals.insert(*id, b.stable_front);
@@ -2166,6 +2225,18 @@ pub(crate) fn activation(
             std::env::var("PERRY_FACTS_LEAVING_WRITES").as_deref(),
             Ok("0") | Ok("off") | Ok("false")
         ),
+        no_version_relay: matches!(
+            std::env::var("PERRY_FACTS_VERSION_RELAY").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        ),
+        no_end_relay: matches!(
+            std::env::var("PERRY_FACTS_END_RELAY").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        ),
+        no_trip_bound: matches!(
+            std::env::var("PERRY_FACTS_TRIP_BOUND").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        ),
         no_elem_undef: matches!(
             std::env::var("PERRY_FACTS_ELEM_UNDEF").as_deref(),
             Ok("0") | Ok("off") | Ok("false")
@@ -2346,6 +2417,7 @@ fn facts_rep(r: perry_wpfacts::Rep) -> perry_codegen::FactsRep {
         Rep::Boxed => FactsRep::Boxed,
         Rep::F64 => FactsRep::F64,
         Rep::I32 => FactsRep::I32,
+        Rep::I64 => FactsRep::I64,
         Rep::Arr(a) => FactsRep::Arr(FactsArrRep {
             elem: match a.elem {
                 ElemRep::Boxed => FactsElemRep::Boxed,

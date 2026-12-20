@@ -628,7 +628,6 @@ js_box_release	void	ptr
 js_box_scope_release	void	ptr
 js_box_set	void	ptr,f64
 js_box_set_bits	void	ptr,i64
-js_box_set_bits_trusted_no_barrier	void	ptr,i64
 js_boxed_bigint_new	f64	f64
 js_boxed_boolean_new	f64	f64
 js_boxed_number_new	f64	f64
@@ -3732,7 +3731,8 @@ js_register_stream_handle_kind_probe	void	ptr
 js_register_stream_handle_probe	void	ptr
 js_register_text_id_handler	void	ptr
 js_register_tls_handle_kind_probe	void	ptr
-js_register_web_stream_constructors	void	ptr,ptr,ptr,ptr,ptr
+js_register_web_compression_stream_constructors	void	ptr,ptr
+js_register_web_stream_constructors	void	ptr,ptr,ptr
 js_register_widget_hidden_handler	void	ptr
 js_register_worker_threads_callable_dispatch	void	ptr
 js_register_worker_threads_environment_data	void	ptr,ptr
@@ -4062,6 +4062,7 @@ js_stdlib_install_external_net_pump	void
 js_stdlib_install_external_net_tls	void	
 js_stdlib_install_external_tls_server	void	
 js_stdlib_install_external_zlib_pump	void	
+js_stdlib_install_streams_compression	void	
 js_stdlib_install_tls_runtime	void	
 js_stdlib_install_turnloop_http_client	void	
 js_stdlib_install_web_fetch	void	
@@ -5933,6 +5934,7 @@ perry_verify_facts_life_arg	i64	i64
 perry_verify_facts_life_arg_dead	void	i64,i64,i64,i64
 perry_verify_facts_life_dead	void	i64,i64,i64,i64,i64
 perry_verify_facts_miss	i32s	f64,i64,i64
+perry_verify_facts_native_promise	void	f64,i32s,i64,i64
 perry_verify_facts_record_array	i32s	f64,i64,i64
 perry_verify_facts_record_claim	void	f64
 perry_verify_facts_record_identity	i32s	f64,f64,i64,i64

@@ -3,7 +3,7 @@
 
 use super::arrays::array_method;
 use super::calls::{cb_call, cb_call_in, maybe_absent, method_call, to_prim};
-use super::iteration::{entry_pairs, iter_over, iterator_method, WK_ITERATOR};
+use super::iteration::{entry_pairs, iter_over, iterate, iterator_method, WK_ITERATOR};
 use super::species::{
     capability_executor, promise_species, regexp_species, regexp_species_constructor, then_finally,
 };
@@ -17,6 +17,11 @@ pub(in crate::builtins) fn bobj_method(
     name: Option<&str>,
     call: CallId,
 ) {
+    // R-DV-READONLY (c): a native member other than a read-only one runs
+    // with `this` = a DataView of a watch.
+    if what == "DataView" {
+        crate::dv_watch::method(m, t, name);
+    }
     let born = members::realm_born(what);
     if let Some(name) = name {
         let callable = match born {
@@ -578,7 +583,26 @@ pub(in crate::builtins) fn bobj_method(
                 (true, false) => prim::NUM,
                 (false, _) => prim::UNDEF,
             };
+            // Rule R-DV-KIND-READ: an integer get is an integer Number in
+            // the element type's whole interval, never -0 or NaN (25.3.1.5
+            // GetViewValue step 13, 25.1.3.17 RawBytesToNumeric, Table 73),
+            // whatever the bytes and the byte order. Float and BigInt kinds
+            // have none. A call that throws (offset out of range, detached
+            // buffer) returns nothing.
+            let kind = dataview_int_range(n).filter(|_| get && !big).map(|(lo, hi)| {
+                let hi = if m.dv_kind_sabotage && n == "getUint8" { 127 } else { hi };
+                crate::model::Rg {
+                    num: crate::model::Iv::int(lo, hi),
+                    chr: crate::model::range::CHAR_ANY,
+                    frac: false,
+                }
+            });
+            let saved = match kind {
+                Some(rg) => m.cur_range.replace(rg),
+                None => m.cur_range,
+            };
             ret_prim(m, call, p);
+            m.cur_range = saved;
         }
         // A method the buffer's or DataView's prototype chain declares
         // (`slice` spread, `toString`): its arguments converted,
@@ -684,6 +708,20 @@ pub(crate) fn dataview_access(n: &str) -> Option<(bool, bool)> {
     }
 }
 
+/// Rule R-DV-KIND-READ: the interval of an integer `DataView.prototype`
+/// get (ECMA-262 Table 73 element types). Float and BigInt kinds: none.
+pub(crate) fn dataview_int_range(n: &str) -> Option<(i64, i64)> {
+    Some(match n {
+        "getInt8" => (-128, 127),
+        "getUint8" => (0, 255),
+        "getInt16" => (-32768, 32767),
+        "getUint16" => (0, 65535),
+        "getInt32" => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        "getUint32" => (0, i64::from(u32::MAX)),
+        _ => return None,
+    })
+}
+
 /// `postMessage(v, transfer)` of a Worker (`worker_method`) and of the
 /// Worker global (WGPOST, builtins.rs: perry-stdlib worker_surface.rs
 /// `web_worker_post_message` ignores `this` and calls the same
@@ -704,35 +742,37 @@ pub(in crate::builtins) fn worker_post_message(m: &mut Model, call: CallId) {
         );
     }
     if let Some(&tl) = c.arg(1) {
-        let rb = m.reason("B3 transfer list");
-        let inner = m.node_l("worker-transfer");
-        m.cons(
-            tl,
-            Cons::Load {
-                key: Key::any(),
-                dst: inner,
-                region: m.thrown,
-            },
-        );
-        let ta = m.atom("transfer");
-        m.cons(
-            tl,
-            Cons::Load {
-                key: Key::Named(ta),
-                dst: inner,
-                region: m.thrown,
-            },
-        );
-        let items = m.node_l("worker-transfer-item");
-        m.edge(inner, items);
-        m.cons(
-            inner,
-            Cons::Load {
-                key: Key::any(),
-                dst: items,
-                region: m.thrown,
-            },
-        );
+        transfer_list(m, call, tl);
+    }
+    ret_prim(m, call, prim::UNDEF);
+}
+
+/// The transfer list `tl` of a structured clone with transfer (HTML
+/// StructuredSerializeWithTransfer), as the runtime reads it
+/// (perry-runtime thread/transfer_list.rs `js_worker_transfer_sequence`):
+/// the values iterating `tl` yields, or those iterating the `transfer` of
+/// an options object yields. The list is read through `@@iterator`, so a
+/// Set, a generator or an Array whose `@@iterator` was replaced are lists
+/// like an Array ([`iterate`]: the elements of an array-like and what the
+/// protocol's `next()` gives; the protocol's calls are the call's own).
+/// Each value is transferred (B3): an ArrayBuffer is detached, so every
+/// view of it loses its length and elements. Used by `worker_post_message`
+/// and by the declared effect `transfer_list(slot)`
+/// (`MessagePort.prototype.postMessage`).
+pub(in crate::builtins) fn transfer_list(m: &mut Model, call: CallId, tl: NodeId) {
+    let rb = m.reason("B3 transfer list");
+    let ta = m.atom("transfer");
+    let option = m.node_l("transfer-option");
+    m.cons(
+        tl,
+        Cons::Load {
+            key: Key::Named(ta),
+            dst: option,
+            region: m.thrown,
+        },
+    );
+    for list in [tl, option] {
+        let items = iterate(m, call, list);
         m.cons(
             items,
             Cons::Hard {
@@ -741,7 +781,6 @@ pub(in crate::builtins) fn worker_post_message(m: &mut Model, call: CallId) {
             },
         );
     }
-    ret_prim(m, call, prim::UNDEF);
 }
 
 /// W-HOST (LADDER18): a method of the host Worker `t` (perry-stdlib

@@ -133,6 +133,11 @@ impl Model {
         if self.ledger.is_none() {
             return self.escape_at(t, reason);
         }
+        // An escape `escape_at` decides changes nothing records no root and
+        // no edge: the ledger's graph holds only escapes that took effect.
+        if self.escape_is_noop(t, reason) {
+            return self.escape_at(t, reason);
+        }
         let again = self.is_escaped(t);
         let Some(l) = self.ledger.as_mut() else {
             return self.escape_at(t, reason);
@@ -160,9 +165,36 @@ impl Model {
             && self.foreign_only_reasons.contains(&reason)
     }
 
-    fn escape_at(&mut self, t: Tok, reason: u32) {
+    /// `escape_at` returns at once for `t` and `reason`: a resolve or reject
+    /// function handed as an argument of a foreign call, or a native-born
+    /// value handed to foreign code.
+    fn escape_is_noop(&self, t: Tok, reason: u32) -> bool {
+        let arg = self.foreign_arg_reason == Some(reason);
+        if arg && self.is_settle_fn(t) {
+            return true;
+        }
+        self.is_native_value(t)
+            && (arg
+                || self.foreign_reason == Some(reason)
+                || self.foreign_call_reasons.contains(&reason))
+    }
+
+    fn escape_at(&mut self, t: Tok, mut reason: u32) {
         if self.hands_no_one(reason) {
             return;
+        }
+        // A resolve or reject function that is an argument of a foreign
+        // call is called by native code through the call's
+        // `foreign_callback`, nothing else. Any other value of the
+        // argument, and what it reaches, escapes as a value handed to
+        // foreign code. A resolve or reject function handed any other way
+        // (a call of ⊤, a store on a native-born value, a field of a handed
+        // value) has no such call: unknown code may call it.
+        if self.foreign_arg_reason == Some(reason) {
+            if self.is_settle_fn(t) {
+                return;
+            }
+            reason = self.foreign_hand_reason();
         }
         // R-EXT-CALLEE: a native-born value is no program object, so its
         // escape hands over nothing; reaching unknown program code (any
@@ -172,12 +204,6 @@ impl Model {
             {
                 self.native_value_escapes();
             }
-            return;
-        }
-        // A resolve or reject function handed to native code (a native
-        // thenable's `then`) is called by it, nothing else
-        // (`Model::foreign_callback`).
-        if self.foreign_reason == Some(reason) && self.is_settle_fn(t) {
             return;
         }
         if self.foreign_reason == Some(reason) || self.foreign_call_reasons.contains(&reason) {
@@ -668,9 +694,16 @@ impl Model {
     /// `__lookupGetter__` on `t` or its chain): they escape, so unknown code
     /// may call them with any receiver and catch what they throw
     /// (`escape_fn_params`: their throw region feeds ESCRAISE).
+    ///
+    /// Both walks are accesses by unknown code: a group they hit runs its
+    /// accessor functions in their unknown-code instances only (the walk
+    /// below escapes them), never in the instance of `t`'s layout
+    /// (`esc_walk_nodes`, `group_hit`).
     fn escaped_accessor_runs(&mut self, t: Tok, w: NodeId, reason: u32) {
-        self.accessor_walk(t, t, Key::any(), ChainAct::Store(w, self.thrown));
         let r = self.node_l("escaped-load");
+        self.esc_walk_nodes.insert(w);
+        self.esc_walk_nodes.insert(r);
+        self.accessor_walk(t, t, Key::any(), ChainAct::Store(w, self.thrown));
         self.sink_node(r, reason);
         self.accessor_walk(t, t, Key::any(), ChainAct::Load(r, self.thrown));
         let fns = if crate::hold_ledger::blast() {

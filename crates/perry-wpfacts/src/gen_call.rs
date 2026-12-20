@@ -681,6 +681,7 @@ impl<'a> Gen<'a> {
         let cfx = Fx {
             guard: None,
             live: None,
+            ret_live: None,
             module: mi,
             f,
             this: info.this,
@@ -787,6 +788,7 @@ impl<'a> Gen<'a> {
             is_arrow,
             is_strict,
             captures,
+            func_id,
             ..
         } = e
         else {
@@ -825,7 +827,14 @@ impl<'a> Gen<'a> {
         #[cfg(test)]
         self.m.packet_declarations(body);
         // Rule WEB: the body's webs before its parameters are walked.
-        self.webs_enter(cfx.module, params, body);
+        let resumable = *is_async
+            || *is_generator
+            || self.modules[cfx.module as usize]
+                .1
+                .async_step_closures
+                .contains(func_id)
+            || perry_hir::fn_proto::function_body_returns_generator_object(body);
+        self.webs_enter(cfx.module, params, body, resumable);
         self.params(cfx, params);
         self.step_register(cfx.module, params, body);
         if *is_generator {
@@ -834,7 +843,7 @@ impl<'a> Gen<'a> {
         }
         self.order_ok = true;
         let own = self.own_helper_shape(params, body, *is_async || *is_generator);
-        let scope = self.narrow_enter_body(cfx.module, f, params, body, captures);
+        let scope = self.narrow_enter_body(cfx.module, f, params, body, captures, resumable);
         self.stmts(cfx, body);
         if crate::r#gen::narrow::may_complete(body) {
             // The body's normal completion returns `undefined`.
@@ -923,6 +932,11 @@ impl<'a> Gen<'a> {
         args: Vec<NodeId>,
         spread: Vec<NodeId>,
     ) -> NodeId {
+        if let Some((n, offset)) = self.dv_buf_arg.take() {
+            if name == "DataView" && args.first() == Some(&n) && spread.is_empty() {
+                crate::dv_watch::watch(&mut self.m, n, _fx.module, offset);
+            }
+        }
         // `new Array(k)` of an integer literal: the length its birth has,
         // when the runtime backs it densely (`capacity >= k`, every slot a
         // hole: `js_array_constructor_single`). A longer one has length `k`

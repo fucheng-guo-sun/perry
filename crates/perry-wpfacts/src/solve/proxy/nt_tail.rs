@@ -908,7 +908,7 @@ impl Model {
             }
             Cons::Implicit {
                 reason,
-                proto: Protocol::Any | Protocol::Callback,
+                proto: Protocol::Any | Protocol::Callback | Protocol::BytesOperand,
                 ..
             } => {
                 let t = self.tok(TokKind::Proxy(p));
@@ -1116,6 +1116,14 @@ impl Model {
                     },
                 );
             }
+            // IterSelf (R-ITER-SELF): GetIterator of a Proxy reads
+            // `@@iterator` through its get trap; the Proxy is kept as its
+            // own iterator whatever the trap gives (no Proxy is excluded
+            // from the self-step).
+            Cons::IterSelf { dst } => {
+                let t = self.tok(TokKind::Proxy(p));
+                self.add_tok(dst, t);
+            }
             // ProtoKey: `E.prototype.key` with E the Proxy is
             // Get( Get( E, "prototype" ), key ): p.[[Get]]( "prototype", p )
             // (10.5.8), whose values the relay reads `key` on.
@@ -1153,7 +1161,7 @@ impl Model {
             // that finds it calls it (10.1.8.1 step 7, 10.1.9.2 step 7:
             // Call( getter, Receiver ), Call( setter, Receiver, « V » )): the
             // accessor group's call of a non-program function value
-            // (`group_call`: `call_tok`, the Proxy's [[Call]], `proxy_call`:
+            // (`sub_bind`: `call_tok`, the Proxy's [[Call]], `proxy_call`:
             // the apply trap or the forward once its target is callable).
             Cons::Accessor { .. } | Cons::DefineAnyKey { .. } => {
                 let function_operand = match *c {

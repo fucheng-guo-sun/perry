@@ -63,6 +63,9 @@ pub(crate) enum Fact {
     /// A local or a field holds only Booleans (wpfacts `booleans`).
     AwaitSite,
     Boolean,
+    /// A local holds plain objects only (wpfacts `typeof_kinds`): its
+    /// `typeof` is a tag test.
+    TypeofSet,
     /// A loop holds a local Array's length across its calls (wpfacts
     /// `held_lengths`).
     HeldLength,
@@ -88,6 +91,9 @@ pub(crate) enum Fact {
     /// LIFE G1: no pointer to a claimed birth exists after its death point
     /// (`verify_facts::life`).
     Lifetime,
+    /// R-TA-HOLD / R-TA-VIEW-HOLD: a held typed-array length and element
+    /// base equal the live value's (`expr::held_extent`).
+    HeldExtent,
 }
 impl Fact {
     pub(super) fn name(self) -> &'static str {
@@ -144,6 +150,7 @@ impl Fact {
             Self::CallKinds => "call kinds",
             Self::AwaitSite => "awaitsite",
             Self::Boolean => "boolean",
+            Self::TypeofSet => "typeof set",
             Self::HeldLength => "held length",
             Self::NamedLength => "named length",
             Self::QuietSites => "quiet sites",
@@ -152,6 +159,7 @@ impl Fact {
             Self::AccessorCall => "proven accessor call",
             Self::LoopTrip => "loop trip bound",
             Self::Lifetime => "lifetime",
+            Self::HeldExtent => "held extent",
         }
     }
 }
