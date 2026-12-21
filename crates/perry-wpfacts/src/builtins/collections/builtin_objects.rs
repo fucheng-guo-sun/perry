@@ -604,6 +604,19 @@ pub(in crate::builtins) fn bobj_method(
             ret_prim(m, call, p);
             m.cur_range = saved;
         }
+        // R-BUF-INHERITED: an ArrayBuffer, SharedArrayBuffer or DataView
+        // owns no property (25.1.4.1 AllocateArrayBuffer, 25.2.2.1, 25.3.2.1:
+        // internal slots only), so a member its prototype does not own
+        // (`toLocaleString`, `toString`, `valueOf`, `hasOwnProperty`, `then`)
+        // is its realm chain's (`Object.prototype`'s, 20.1.3) or absent, as
+        // for a Date: `Object.prototype.toLocaleString` (20.1.3.5) invokes
+        // `this.toString()` and uses no argument.
+        ("DataView" | "ArrayBuffer" | "SharedArrayBuffer", Some(n))
+            if members::ownless_inherited(&what, n).is_some() =>
+        {
+            let p = members::ownless_inherited(&what, n).expect("inherited");
+            realm_born_method(m, t, p, n, call, &format!("argument of {what}.{n}"))
+        }
         // A method the buffer's or DataView's prototype chain declares
         // (`slice` spread, `toString`): its arguments converted,
         // its result a primitive.
@@ -747,18 +760,9 @@ pub(in crate::builtins) fn worker_post_message(m: &mut Model, call: CallId) {
     ret_prim(m, call, prim::UNDEF);
 }
 
-/// The transfer list `tl` of a structured clone with transfer (HTML
-/// StructuredSerializeWithTransfer), as the runtime reads it
-/// (perry-runtime thread/transfer_list.rs `js_worker_transfer_sequence`):
-/// the values iterating `tl` yields, or those iterating the `transfer` of
-/// an options object yields. The list is read through `@@iterator`, so a
-/// Set, a generator or an Array whose `@@iterator` was replaced are lists
-/// like an Array ([`iterate`]: the elements of an array-like and what the
-/// protocol's `next()` gives; the protocol's calls are the call's own).
-/// Each value is transferred (B3): an ArrayBuffer is detached, so every
-/// view of it loses its length and elements. Used by `worker_post_message`
-/// and by the declared effect `transfer_list(slot)`
-/// (`MessagePort.prototype.postMessage`).
+/// Worker and MessagePort postMessage read an Array by index and iterate
+/// other lists. A node can carry both kinds, directly or in options.transfer.
+/// Join both reads for B3, even when an Array replaces its iterator.
 pub(in crate::builtins) fn transfer_list(m: &mut Model, call: CallId, tl: NodeId) {
     let rb = m.reason("B3 transfer list");
     let ta = m.atom("transfer");
@@ -773,6 +777,15 @@ pub(in crate::builtins) fn transfer_list(m: &mut Model, call: CallId, tl: NodeId
     );
     for list in [tl, option] {
         let items = iterate(m, call, list);
+        let key = m.elem_key();
+        m.cons(
+            list,
+            Cons::Load {
+                key,
+                dst: items,
+                region: m.thrown,
+            },
+        );
         m.cons(
             items,
             Cons::Hard {

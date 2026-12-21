@@ -129,7 +129,7 @@ pub(super) fn compile_module_entry(
     enums: &HashMap<(String, String), perry_hir::EnumValue>,
     static_field_globals: &HashMap<(String, String), String>,
     class_ids: &HashMap<String, u32>,
-    func_signatures: &HashMap<u32, (usize, bool, bool, bool)>,
+    func_signatures: &HashMap<u32, (usize, bool, bool)>,
     func_synthetic_arguments: &std::collections::HashSet<u32>,
     module_prefix: &str,
     is_entry: bool,
@@ -1135,10 +1135,18 @@ pub(super) fn compile_module_entry(
             guarded_discriminant_aliases: HashMap::new(),
             module_global_proven_types: &cross_module.module_global_proven_types,
             module_global_transfers: &cross_module.module_global_transfers,
-            reassigned_locals: crate::collectors::reassigned_locals(main_init),
+            reassigned_locals: crate::collectors::reassigned_locals_and_globals(
+                main_init,
+                cross_module
+                    .module_dispatch
+                    .globals_written_by_functions(module_globals),
+            ),
             index_alias_writers: crate::collectors::spec_abi_sites::index_alias_writers(
                 main_init,
                 &[],
+                cross_module
+                    .module_dispatch
+                    .globals_written_by_functions(module_globals),
             ),
             const_string_locals: HashMap::new(),
             const_number_locals: HashMap::new(),
@@ -1327,6 +1335,9 @@ pub(super) fn compile_module_entry(
             call_free_tier_loops: 0,
             deferred_integer_update_accumulators: HashSet::new(),
             i64_local_slots: std::collections::HashMap::new(),
+            u8_lane_locals: std::collections::HashMap::new(),
+            u8_lane_let: None,
+            u8_miss_arm: None,
             local_slot_reps: HashMap::new(),
             // #7109: this entry body selects canonical i32/u32/Str on the same
             // per-value rules as a function body. Phase 1 (#6903) excluded it

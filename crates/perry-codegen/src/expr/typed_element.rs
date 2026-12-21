@@ -495,20 +495,24 @@ pub(crate) enum Lane {
     /// INTSUM1 R-EXACT-SUM: an exact integer key past int32 (an i64 of an
     /// exact chain, `|k| < 2^53`); keys only.
     Wide(String),
-    /// R-U8-ARITH (store values only): `(v, nan, read)`, the Number
-    /// `nan ? NaN : v`; of a bare read (`read`) the value `nan ? undefined : v`.
-    U8(String, String, bool),
+    /// R-U8-ARITH (store values only): `(v, nan, miss)`, the Number `v`, or
+    /// when `nan` what `miss` names (`u8_arith::Miss`: NaN, or `undefined`
+    /// for a read no operator converted).
+    U8(String, String, super::u8_arith::Miss),
+    /// R-KEY-INTEGRAL (keys only): a Number the facts prove an integer,
+    /// finite, of any magnitude ([`integral_key`]); the double itself.
+    Integral(String),
 }
 
 impl Lane {
     /// The value itself (a Number, or `undefined` for a bare lane read that
     /// missed), emitted in the current block.
-    fn number(&self, ctx: &mut FnCtx<'_>) -> String {
+    pub(crate) fn number(&self, ctx: &mut FnCtx<'_>) -> String {
         match self {
-            Lane::Num(v) => v.clone(),
+            Lane::Num(v) | Lane::Integral(v) => v.clone(),
             Lane::Int(i) => ctx.block().sitofp(I32, i, DOUBLE),
             Lane::Wide(k) => ctx.block().sitofp(I64, k, DOUBLE),
-            Lane::U8(v, nan, read) => super::u8_arith::to_value(ctx.block(), v, nan, *read),
+            Lane::U8(v, nan, miss) => super::u8_arith::to_value(ctx.block(), v, nan, *miss),
         }
     }
 }
@@ -615,6 +619,127 @@ fn wide_key(ctx: &FnCtx<'_>, index: &Expr) -> bool {
         && super::i32_fast_path::exact::wide_bits(ctx, index).is_some()
 }
 
+/// `PERRY_TA_KEY_INTEGRAL=0` keeps an integral key on the Number path (A/B).
+/// The lane needs a native 64-bit integer: an ILP32 machine target would
+/// compare an i64 pair, which costs more than the int32 round trip.
+fn integral_lane_enabled(triple: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("PERRY_TA_KEY_INTEGRAL").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    }) && ["x86_64", "aarch64", "arm64", "riscv64", "wasm"]
+        .iter()
+        .any(|arch| triple.starts_with(arch))
+}
+
+/// R-KEY-INTEGRAL: the local whose value `index` is (a read, or `x++` /
+/// `++x`, whose result is one of the binding's values or ToNumeric of one),
+/// when the facts prove every value of that binding an integer Number
+/// (`ElisionFacts::integral_inputs`: an interval, whose bounds may be past
+/// ±2^53; so finite, never NaN) and neither [`int_key`] nor [`wide_key`]
+/// holds. Such a key is a valid integer index exactly when its saturating
+/// `i64` is unsigned-below the length (TypedArray IsValidIntegerIndex): a
+/// negative integer becomes a huge unsigned value and one at or past 2^63
+/// saturates, both above every length (at most 2^32 - 1); `-0` is index 0.
+/// No conversion back and no float compare is needed.
+fn integral_key(ctx: &FnCtx<'_>, index: &Expr) -> Option<u32> {
+    let id = match index {
+        Expr::LocalGet(id) => *id,
+        Expr::Update { id, .. } => *id,
+        _ => return None,
+    };
+    (integral_lane_enabled(ctx.target_triple)
+        && !ctx.wpfacts_off
+        && ctx.facts_number_locals.contains(&id)
+        && ctx.wpfacts.integral_inputs.contains(&id)
+        && !integer_key(ctx, index))
+    .then_some(id)
+}
+
+/// The lowered Number key `value` of `index` in its lane: R-KEY-INTEGRAL
+/// where [`integral_key`] holds (check mode tests the claim here, where it
+/// is consumed), else the Number lane.
+///
+/// R-KEY-I32-SOURCE: where that double is itself `sitofp` of an i32 (the
+/// `x++` of a binding that lives in an i32 slot in this region: the integer
+/// copy of a counted loop), the key is that i32. Nothing converts, and the
+/// binding's double stays unused: an i64 conversion of it would be one LLVM
+/// cannot fold back (`cvttsd2si` is opaque), so it would keep the int ->
+/// double -> int trip alive at every access. The value is exact by
+/// construction; no fact is consumed.
+fn number_key(ctx: &mut FnCtx<'_>, index: &Expr, value: String) -> Lane {
+    let Some(id) = integral_key(ctx, index) else {
+        return Lane::Num(value);
+    };
+    if int_lane_enabled() {
+        let blocks = ctx.func.blocks();
+        if let Some(int) = blocks.iter().rev().find_map(|b| b.signed_i32_source(&value)) {
+            return Lane::Int(int);
+        }
+    }
+    crate::verify_facts::consumed(
+        crate::verify_facts::Fact::IntegralInput,
+        || serde_json::json!({ "local": id }),
+    );
+    crate::facts_consumed::used();
+    if crate::verify_facts::enabled() {
+        // An integer, finite: `floor(x) == x` (false for NaN) below infinity.
+        // `-0` passes: an interval may hold a `-0` no use observes, and the
+        // key reads it as index 0.
+        let blk = ctx.block();
+        let floor = blk.call(DOUBLE, "llvm.floor.f64", &[(DOUBLE, &value)]);
+        let whole = blk.fcmp("oeq", &floor, &value);
+        let magnitude = blk.call(DOUBLE, "llvm.fabs.f64", &[(DOUBLE, &value)]);
+        let finite = blk.fcmp("olt", &magnitude, "0x7FF0000000000000");
+        let ok = blk.and(I1, &whole, &finite);
+        crate::verify_facts::tick(ctx);
+        let miss = ctx.new_cold_block("tael.integral.verify_miss");
+        let next = ctx.new_block("tael.integral.admitted");
+        let (miss_l, next_l) = (ctx.block_label(miss), ctx.block_label(next));
+        ctx.block().cond_br(&ok, &next_l, &miss_l);
+        ctx.current_block = miss;
+        crate::verify_facts::integral_checked(id);
+        let site = crate::verify_facts::site_arg(
+            ctx,
+            &format!("integral key local {id}"),
+            crate::verify_facts::Fact::IntegralInput,
+            &[],
+        );
+        let _ = crate::verify_facts::check(
+            ctx,
+            I32,
+            "perry_wpfacts_check_miss",
+            &[(DOUBLE, &value)],
+            &site,
+        );
+        ctx.block().unreachable();
+        ctx.current_block = next;
+    }
+    Lane::Integral(value)
+}
+
+/// R-KEY-INTEGRAL: the integer of an integral Number as an i64 whose
+/// unsigned order against a length decides the bounds test. An exact
+/// conversion inside the i64 range; outside it x86-64's `cvttsd2si` gives
+/// `i64::MIN` and the saturating conversion `i64::MIN` / `i64::MAX`; every
+/// such result, like every negative integer, is unsigned-above every array
+/// length (at most 2^32 - 1), so the bounds test misses.
+fn emit_integral_index(ctx: &mut FnCtx<'_>, key: &str) -> String {
+    let x86 = ctx.target_triple.starts_with("x86_64");
+    let blk = ctx.block();
+    if x86 {
+        let lane = blk.fresh_reg();
+        blk.emit_raw(format!(
+            "{lane} = insertelement <2 x double> poison, double {key}, i64 0"
+        ));
+        blk.call(I64, "llvm.x86.sse2.cvttsd2si64", &[("<2 x double>", &lane)])
+    } else {
+        blk.call(I64, "llvm.fptosi.sat.i64.f64", &[(DOUBLE, key)])
+    }
+}
+
 /// Whether `index` is lowered as an integer ([`int_key`] or [`wide_key`]).
 fn integer_key(ctx: &FnCtx<'_>, index: &Expr) -> bool {
     int_key(ctx, index) || wide_key(ctx, index)
@@ -654,7 +779,8 @@ fn with_receiver_and_key<'f, R>(
         )
     } else {
         crate::rooting::with_operands_rooted(ctx, &[object, index], |ctx, values| {
-            body(ctx, &values[0], &Lane::Num(values[1].clone()))
+            let key = number_key(ctx, index, values[1].clone());
+            body(ctx, &values[0], &key)
         })
     }
 }
@@ -788,6 +914,9 @@ pub(crate) fn try_lower_store(
     let u8_lane = !value_int
         && matches!(proven, Proof::Owner | Proof::OwnerOrView)
         && super::u8_arith::store_applies(ctx, kind, value);
+    // Its miss arm, for a statement (`u8_arith::MissArm`).
+    let miss_arm =
+        u8_lane && value_discarded && super::u8_arith::miss_arm_applies(ctx, value);
     let lane = !value_int
         && !u8_lane
         && value_discarded
@@ -802,7 +931,7 @@ pub(crate) fn try_lower_store(
     } else {
         (vec![object, index], vec![value])
     };
-    crate::rooting::with_operands_rooted_across(
+    crate::rooting::with_operands_rooted_across_reread(
         ctx,
         &rooted,
         &across,
@@ -815,24 +944,35 @@ pub(crate) fn try_lower_store(
             // Both int forms store the i32's low bits (Uint8Clamped: the
             // lane's exact value, clamped); the Number the exit and the
             // assignment get is `sitofp` of it, made only where it is used.
+            let mut miss = None;
             let stored = if u8_lane {
-                let (v, nan) = super::u8_arith::lower(ctx, value)?;
-                Lane::U8(v, nan, super::u8_arith::is_read(value))
+                if miss_arm {
+                    miss = Some(super::u8_arith::miss_arm_begin(ctx, value));
+                }
+                let lowered = super::u8_arith::lower(ctx, value);
+                super::u8_arith::miss_arm_end(ctx);
+                let (v, nan) = lowered?;
+                Lane::U8(v, nan, super::u8_arith::miss_of(ctx, value))
             } else if value_int || lane {
                 Lane::Int(super::lower_expr_as_i32(ctx, value)?)
             } else {
                 Lane::Num(super::lower_expr(ctx, value)?)
             };
-            Ok((key, stored))
+            Ok((key, stored, miss))
         },
-        |ctx, values, (key, stored)| {
+        |ctx, values, (key, stored, miss), reread| {
             if ctx.block().is_terminated() {
                 return Ok(Some(match stored {
                     Lane::Num(v) => v,
-                    Lane::Int(_) | Lane::Wide(_) | Lane::U8(..) => undefined_literal(),
+                    Lane::Int(_) | Lane::Wide(_) | Lane::U8(..) | Lane::Integral(_) => {
+                        undefined_literal()
+                    }
                 }));
             }
-            let key = key.unwrap_or_else(|| Lane::Num(values[1].clone()));
+            let key = match key {
+                Some(key) => key,
+                None => number_key(ctx, index, values[1].clone()),
+            };
             emit_store(
                 ctx,
                 &values[0],
@@ -846,6 +986,49 @@ pub(crate) fn try_lower_store(
                 proven,
                 held.clone(),
             );
+            // R-U8-ARITH miss arm: a read of the value that missed left the
+            // statement's value in `slot`; the statement's own `[[Set]]`
+            // stores it, with the receiver and key evaluated above, and
+            // joins the hot path here.
+            if let Some(arm) = miss {
+                let end = ctx.new_block("u8.miss.end");
+                let end_l = ctx.block_label(end);
+                ctx.block().br(&end_l);
+                ctx.current_block = arm.block;
+                super::u8_arith::miss_arm_same_depth(ctx, &arm);
+                #[cfg(test)]
+                if super::u8_arith::INJECT_RAW_CALL.with(|c| c.get()) {
+                    ctx.block().emit_raw("  call void @js_gc_collect()");
+                }
+                // Receiver and key as the operand group holds them, re-read
+                // here: the exit ran calls, and the hot path's re-read does
+                // not dominate this block. An int key is a register (no
+                // reference), lowered before the value.
+                let again = reread(ctx)?;
+                let cold_key = if key_int {
+                    key.number(ctx)
+                } else {
+                    again[1].clone()
+                };
+                let missed = ctx.block().load(DOUBLE, &arm.slot);
+                // A may-detach call: `LlBlock::call` refreshes the holds.
+                ctx.block().call(
+                    DOUBLE,
+                    "js_dyn_index_set_strict",
+                    &[
+                        (DOUBLE, &again[0]),
+                        (DOUBLE, &cold_key),
+                        (DOUBLE, &missed),
+                        (I32, if strict { "1" } else { "0" }),
+                    ],
+                );
+                ctx.block().br(&end_l);
+                ctx.current_block = end;
+                super::u8_arith::miss_arm_same_depth(ctx, &arm);
+                // Behind the join nothing of the hot statement is in scope:
+                // its value is discarded (`miss_arm` asks for that).
+                return Ok(Some(undefined_literal()));
+            }
             // The assignment's value; dead (and dropped) when discarded.
             let stored = stored.number(ctx);
             ctx.record_lowered_value(
@@ -1106,7 +1289,17 @@ fn emit_index_below(
             let ok = blk.icmp_ult(I64, k, &len);
             return (k.clone(), ok);
         }
-        Lane::Num(key) => key,
+        // A proven index in `[0, 2^31)` keeps the one int32 conversion.
+        Lane::Integral(key) if !integer_index => {
+            // R-KEY-INTEGRAL: unsigned, a negative or saturated key is
+            // above every length.
+            let k = emit_integral_index(ctx, key);
+            let blk = ctx.block();
+            let len = blk.zext(I32, len, I64);
+            let ok = blk.icmp_ult(I64, &k, &len);
+            return (k, ok);
+        }
+        Lane::Num(key) | Lane::Integral(key) => key,
         Lane::U8(..) => unreachable!("a key is never an R-U8-ARITH lane"),
     };
     let converted = blk.fptosi(DOUBLE, key, I32);
@@ -1431,7 +1624,7 @@ fn in_range_index(blk: &mut crate::block::LlBlock, key: &Lane) -> String {
     let index = match key {
         Lane::Int(index) => index.clone(),
         Lane::Wide(k) => return k.clone(),
-        Lane::Num(key) => blk.fptosi(DOUBLE, key, I32),
+        Lane::Num(key) | Lane::Integral(key) => blk.fptosi(DOUBLE, key, I32),
         Lane::U8(..) => unreachable!("a key is never an R-U8-ARITH lane"),
     };
     blk.zext(I32, &index, I64)
@@ -1516,7 +1709,9 @@ fn emit_store(
             // R-U8-ARITH: a lane value is a Number by construction, or the
             // `undefined` of a bare read that missed, whose ToNumber (NaN,
             // stored as 0) runs no code.
-            Lane::Int(_) | Lane::Wide(_) | Lane::U8(..) => ("true".to_string(), None),
+            Lane::Int(_) | Lane::Wide(_) | Lane::U8(..) | Lane::Integral(_) => {
+                ("true".to_string(), None)
+            }
             // R-TA-STORE-NUMBER: a proven Number converts inline for every
             // value (ToInt32 below), so it never needs the exit.
             Lane::Num(_) if proven_number && is_modular_kind(kind) => ("true".to_string(), None),
@@ -1552,7 +1747,9 @@ fn emit_store(
                 let int = super::u8_arith::to_int32(blk, v, nan);
                 emit_int_lane_store(blk, &ptr, &int, kind);
             }
-            Lane::Wide(_) => unreachable!("a store value is never a wide key"),
+            Lane::Wide(_) | Lane::Integral(_) => {
+                unreachable!("a store value is never a key lane")
+            }
             Lane::Num(value) if proven_number && is_modular_kind(kind) => {
                 let int = ctx.toint32_wrap(value);
                 emit_int_lane_store(ctx.block(), &ptr, &int, kind);
@@ -1670,6 +1867,46 @@ fn is_float_kind(kind: u8) -> bool {
     matches!(kind, 6 | 7)
 }
 
+/// `PERRY_TA_LANE_UPDATE=0` keeps the key of an element update a Number
+/// (A/B arm of R-LANE-UPDATE).
+fn lane_update_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("PERRY_TA_LANE_UPDATE").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
+}
+
+/// R-LANE-UPDATE: how the key of an element update `x[k]++` is an integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateKey {
+    /// An exact integer at every evaluation ([`int_key`] / [`wide_key`]).
+    Int,
+    /// Integer element arithmetic over reads that may miss
+    /// (`u8_arith::key_applies`): the hot key is the lane's `i32`, and a
+    /// read's miss exit finishes the update (`u8_arith::MissArm`).
+    Tree,
+}
+
+/// R-LANE-UPDATE: the integer form of `index` as the key of an element
+/// update, when it has one.
+pub(crate) fn update_key(ctx: &FnCtx<'_>, index: &Expr) -> Option<UpdateKey> {
+    if !lane_update_enabled() {
+        return None;
+    }
+    if integer_key(ctx, index) {
+        return Some(UpdateKey::Int);
+    }
+    super::u8_arith::key_applies(ctx, index).then_some(UpdateKey::Tree)
+}
+
+/// R-LANE-UPDATE: an [`UpdateKey::Int`] key in its lane.
+pub(crate) fn lower_update_key(ctx: &mut FnCtx<'_>, index: &Expr) -> Result<Lane> {
+    lower_key(ctx, index, true)
+}
+
 /// R-TA-KIND-RMW, step 1: steps 1 to 3 of the module docs (the owner tests
 /// as `proven` says, `emit_owner_proof`; the bounds test always), then ONE load of
 /// the element at the kind's width. Branches to `miss` otherwise and leaves
@@ -1678,7 +1915,7 @@ fn is_float_kind(kind: u8) -> bool {
 pub(crate) fn emit_rmw_load(
     ctx: &mut FnCtx<'_>,
     boxed: &str,
-    key: &str,
+    key: &Lane,
     kind: u8,
     integer_index: bool,
     proven: Proof,
@@ -1719,7 +1956,7 @@ pub(crate) fn emit_rmw_load(
 pub(crate) fn emit_rmw_address(
     ctx: &mut FnCtx<'_>,
     boxed: &str,
-    key: &str,
+    key: &Lane,
     kind: u8,
     integer_index: bool,
     proven: Proof,
@@ -1729,7 +1966,7 @@ pub(crate) fn emit_rmw_address(
     let hit = ctx.new_block(label);
     let hit_l = ctx.block_label(hit);
     let biased = emit_owner_proof(ctx, boxed, kind, miss, proven);
-    let (index, ok) = emit_index(ctx, &biased, &Lane::Num(key.to_string()), integer_index);
+    let (index, ok) = emit_index(ctx, &biased, key, integer_index);
     ctx.block().cond_br(&ok, &hit_l, miss);
     ctx.current_block = hit;
     emit_contract_witness(ctx, boxed, kind, &index);
@@ -2013,7 +2250,7 @@ fn emit_number_lane_store(
 pub(crate) fn emit_update_arm(
     ctx: &mut FnCtx<'_>,
     boxed: &str,
-    key: &str,
+    key: &Lane,
     kind: u8,
     integer_index: bool,
     proven: Proof,
@@ -2159,6 +2396,15 @@ enum IntOperand<'e> {
     /// integer (`facts_const_number`), whose read is still lowered in order
     /// (its dead-zone check).
     Constant(i64, Option<&'e Expr>),
+    /// R-INT-CMP-U8: `object[index]` of an integer kind where `object` is a
+    /// binding the declaration-selected tier reads (`ta_element_read`: a
+    /// declared `Uint8Array`, `Buffer`, `Int8Array`, ... local, parameter or
+    /// module binding). The read keeps that tier's admission.
+    Declared {
+        object: &'e Expr,
+        index: &'e Expr,
+        kind: u8,
+    },
 }
 
 /// Re-evaluating it is unobservable and yields the same value: a binding
@@ -2167,30 +2413,89 @@ fn reevaluable(e: &Expr) -> bool {
     matches!(e, Expr::LocalGet(_) | Expr::Integer(_) | Expr::Number(_))
 }
 
+/// A sum or difference of binding reads and literals, nested to any depth.
+fn sum_of_reevaluable(e: &Expr) -> bool {
+    match e {
+        Expr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+            ..
+        } => {
+            (reevaluable(left) || sum_of_reevaluable(left))
+                && (reevaluable(right) || sum_of_reevaluable(right))
+        }
+        _ => false,
+    }
+}
+
+/// A key whose second evaluation is unobservable: [`reevaluable`], or a sum
+/// or difference of such parts that is Number arithmetic on every evaluation
+/// (`key_is_number`: no operand can be a string or an object, so neither
+/// evaluation runs user code or allocates).
+fn reevaluable_key(ctx: &FnCtx<'_>, index: &Expr) -> bool {
+    reevaluable(index)
+        || (sum_of_reevaluable(index) && super::ta_element_read::key_is_number(ctx, index))
+}
+
+/// Negative control for the R-INT-CMP-U8 fixtures
+/// (`tests/parity/language/typed-array/int-cmp-*.ts`):
+/// `PERRY_INT_CMP_SABOTAGE=unsigned` compares every kind unsigned (the
+/// Int8Array case must differ from node), `=bounds` drops the declared
+/// read's bounds test (the out-of-bounds case must differ).
+fn int_cmp_sabotage(rule: &str) -> bool {
+    std::env::var("PERRY_INT_CMP_SABOTAGE").as_deref() == Ok(rule)
+}
+
 const SAFE_INTEGER: f64 = 9_007_199_254_740_992.0;
 
 fn int_operand<'e>(ctx: &FnCtx<'_>, e: &'e Expr) -> Option<IntOperand<'e>> {
-    match e {
+    let read = match e {
         Expr::IndexGet {
             object,
             index,
             element_offset,
             ..
-        } => {
-            if !reevaluable(object) || !reevaluable(index) {
-                return None;
-            }
-            let (kind, proven) = selected_kind(ctx, object, *element_offset)?;
+        }
+        | Expr::Uint8ArrayGet {
+            array: object,
+            index,
+            element_offset,
+        }
+        | Expr::BufferIndexGet {
+            buffer: object,
+            index,
+            element_offset,
+        } => Some((object.as_ref(), index.as_ref(), *element_offset)),
+        _ => None,
+    };
+    if let Some((object, index, element_offset)) = read {
+        if !reevaluable(object) || !reevaluable_key(ctx, index) {
+            return None;
+        }
+        if let Some((kind, proven)) = selected_kind(ctx, object, element_offset) {
             if !is_int_kind(kind) || !key_is_element_candidate(ctx, index) {
                 return None;
             }
-            Some(IntOperand::Element {
+            return Some(IntOperand::Element {
                 object,
                 index,
                 kind,
                 proven,
-            })
+            });
         }
+        // The declaration-selected tier (`ta_element_read::applies`).
+        let kind = super::ta_element_read::receiver_kind(ctx, object)?;
+        if !is_int_kind(kind) || super::compare::is_proven_symbol_expr(ctx, index) {
+            return None;
+        }
+        return Some(IntOperand::Declared {
+            object,
+            index,
+            kind,
+        });
+    }
+    match e {
         Expr::Integer(n) if (*n as f64).abs() <= SAFE_INTEGER => {
             Some(IntOperand::Constant(*n, None))
         }
@@ -2282,6 +2587,29 @@ pub(crate) fn try_lower_int_compare<'f>(
                 notes.push(format!("kind={kind}"));
                 notes.push(proof_note(*proven).to_string());
             }
+            IntOperand::Declared {
+                object,
+                index,
+                kind,
+            } => {
+                let integer_index =
+                    super::index_get::numeric_index_has_integer_array_index_proof(ctx, index);
+                let boxed = super::lower_expr(ctx, object)?;
+                let key = super::lower_expr(ctx, index)?;
+                let ptr = super::ta_element_read::emit_address_or_miss(
+                    ctx,
+                    object,
+                    &boxed,
+                    &key,
+                    *kind,
+                    integer_index,
+                    &slow_l,
+                    sabotaged("r2") || int_cmp_sabotage("bounds"),
+                );
+                lanes.push(emit_int_lane(ctx.block(), &ptr, *kind, I64));
+                notes.push(format!("kind={kind}"));
+                notes.push("declared".to_string());
+            }
             IntOperand::Constant(value, read) => {
                 if let Some(read) = read {
                     super::lower_expr(ctx, read)?;
@@ -2290,6 +2618,11 @@ pub(crate) fn try_lower_int_compare<'f>(
             }
         }
     }
+    let pred = if int_cmp_sabotage("unsigned") {
+        pred.replace('s', "u")
+    } else {
+        pred.to_string()
+    };
     let blk = ctx.block();
     let bit = blk.fresh_reg();
     blk.emit_raw(format!(
@@ -2299,8 +2632,8 @@ pub(crate) fn try_lower_int_compare<'f>(
     let fast_end = blk.label.clone();
     blk.br(&done_l);
     ctx.current_block = slow;
-    // The slow path is the generic compare: it must not take this rule
-    // again (it would re-enter here for the same compare and never end).
+    // The slow path is the compare's lowering without this rule: it must not
+    // take the rule again (it would re-enter here for the same compare and never end).
     let was_off = std::mem::replace(&mut ctx.ta_int_cmp_off, true);
     let boxed = slow_boxed(ctx);
     ctx.ta_int_cmp_off = was_off;
@@ -2504,6 +2837,15 @@ pub(crate) fn try_lower_read_lane(
             "js_dyn_index_get",
             &[(DOUBLE, boxed), (DOUBLE, &key)],
         );
+        // The miss arm of a one-statement lane (`u8_arith::MissArm`): this
+        // exit finishes the statement; the read's value is the hot one and
+        // carries no flag.
+        if ctx.u8_miss_arm.is_some() {
+            super::u8_arith::miss_arm_finish(ctx, boxed, &fallback)?;
+            ctx.current_block = done;
+            super::u8_arith::miss_arm_hit(ctx, &lane);
+            return Ok(Some((lane, "false".to_owned())));
+        }
         let blk = ctx.block();
         let bits = blk.bitcast_double_to_i64(&fallback);
         let undef = blk.icmp_eq(I64, &bits, crate::nanbox::TAG_UNDEFINED_I64);

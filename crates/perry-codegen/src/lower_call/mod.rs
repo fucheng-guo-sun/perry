@@ -37,6 +37,8 @@ mod atomics;
 pub(crate) mod birth_lanes;
 #[cfg(test)]
 mod birth_lanes_tests;
+#[cfg(test)]
+mod nested_new_this_tests;
 pub(crate) mod buffer_intrinsic;
 mod builtin;
 mod builtin_table_gate;
@@ -226,7 +228,10 @@ pub(crate) use new_helpers::{
 };
 // `extract_options_fields` is consumed by `expr.rs` as
 // `crate::lower_call::extract_options_fields` — keep that path stable.
-pub(crate) use options::{extract_literal_options, extract_options_fields};
+pub(crate) use options::{
+    branch_values, config_defined, config_or, config_reads_of, config_typeof_is,
+    extract_literal_options, extract_options_fields, if_config_defined, with_config_reads,
+};
 // `iter_native_module_table` is consumed by `lib.rs`'s public manifest
 // API as `lower_call::iter_native_module_table` — keep that path stable.
 pub(crate) use native_table::iter_native_module_table;

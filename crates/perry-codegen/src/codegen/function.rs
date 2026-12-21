@@ -656,7 +656,7 @@ pub(super) fn compile_function(
     enums: &HashMap<(String, String), perry_hir::EnumValue>,
     static_field_globals: &HashMap<(String, String), String>,
     class_ids: &HashMap<String, u32>,
-    func_signatures: &HashMap<u32, (usize, bool, bool, bool)>,
+    func_signatures: &HashMap<u32, (usize, bool, bool)>,
     func_synthetic_arguments: &std::collections::HashSet<u32>,
     module_boxed_vars: &std::collections::HashSet<u32>,
     closure_rest_params: &HashMap<u32, usize>,
@@ -1487,9 +1487,18 @@ pub(super) fn compile_function(
         guarded_discriminant_aliases: HashMap::new(),
         module_global_proven_types: &cross_module.module_global_proven_types,
         module_global_transfers: &cross_module.module_global_transfers,
-        reassigned_locals: crate::collectors::reassigned_locals(&f.body),
+        reassigned_locals: crate::collectors::reassigned_locals_and_globals(
+            &f.body,
+            cross_module
+                .module_dispatch
+                .globals_written_by_functions(module_globals),
+        ),
         index_alias_writers: crate::collectors::spec_abi_sites::index_alias_writers(
-            &f.body, &f.params,
+            &f.body,
+            &f.params,
+            cross_module
+                .module_dispatch
+                .globals_written_by_functions(module_globals),
         ),
         const_string_locals: std::collections::HashMap::new(),
         const_number_locals: std::collections::HashMap::new(),
@@ -1662,6 +1671,9 @@ pub(super) fn compile_function(
         // Specialized entries seed the canonical-i32 registry with their raw
         // i32 params (empty otherwise — identical to the pre-phase behavior).
         i64_local_slots: std::collections::HashMap::new(),
+        u8_lane_locals: std::collections::HashMap::new(),
+        u8_lane_let: None,
+        u8_miss_arm: None,
         local_slot_reps: spec_i32_param_slots
             .keys()
             .map(|id| (*id, crate::expr::SlotRep::I32))

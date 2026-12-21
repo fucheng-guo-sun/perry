@@ -816,6 +816,13 @@ pub(crate) fn run(
             s.derive_ms,
             elapsed
         );
+        let mut steps: Vec<_> = s.derive_steps.iter().filter(|(_, ms)| *ms >= 1.0).collect();
+        steps.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let steps: Vec<String> = steps
+            .iter()
+            .map(|(step, ms)| format!("{step} {ms:.0}"))
+            .collect();
+        eprintln!("perry: wpfacts: derive steps (ms): {}", steps.join(", "));
     }
     if std::env::var("PERRY_FACTS_ONLY").is_ok_and(|v| v == "1") {
         // Analysis-only run (precision reports, checkers): stop after the
@@ -1498,6 +1505,17 @@ fn elision_for(
         }
         if !b.other && b.class_ids.is_empty() && b.prims == prim::NUM {
             out.number_inputs.insert(*id);
+            // R-KEY-INTEGRAL: an interval proof says every value is an
+            // integer, finite, also where a bound lies past 2^53. Inside
+            // that the int32 and i64 key lanes and the integer webs already
+            // serve the binding (the negative control `integralkey` claims
+            // it for every Number binding).
+            const SAFE: i64 = 1 << 53;
+            if b.int_range.is_some_and(|(lo, hi)| lo < -SAFE || hi > SAFE)
+                || std::env::var("PERRY_FACTS_SABOTAGE").as_deref() == Ok("integralkey")
+            {
+                out.integral_inputs.insert(*id);
+            }
             // A Number binding whose interval proof lies in the int32
             // range: every value it holds is an int32 (never -0).
             if b.int_range

@@ -7,8 +7,8 @@
 //! primitive (no `null`, no `undefined`), no ⊤, no marker, and only births
 //! of typed-array OWNERS of kind `K`: tokens `Obj(tm, _)` of a template a
 //! program `new K(n)` made (`gen/indexed_owner.rs`, `begin_indexed_owner`)
-//! whose constructor argument holds Numbers and nothing else
-//! (`Model::ta_birth_input`). Such a construction allocates its own
+//! whose constructor argument holds primitives and no object
+//! (`Model::ta_birth_input`, R-TA-BIRTH-PRIM: `primitive_birth`). Such a construction allocates its own
 //! fixed-length, non-shared buffer (23.2.5.1.1 AllocateTypedArray with a
 //! length): the object is an owner cell, never a view, never over a
 //! resizable, shared or WebAssembly memory buffer. Every token of one birth,
@@ -23,6 +23,9 @@
 //! [`NULLISH`]: codegen tests the receiver for a heap pointer (any pointer
 //! is such an owner) and sends `null` and `undefined` to the site's runtime
 //! exit, which throws. No other primitive is admitted.
+//! This is a property of the union of the site's copies: a copy (an inlined
+//! call, a summary instance) whose receiver is `null` / `undefined` alone
+//! only sets the bit. A site all of whose copies are so stays refused.
 //!
 //! What the fact does not cover stays with codegen's run-time tests: the key
 //! (an integral Number below the cell's live length; a detached owner has
@@ -82,19 +85,34 @@ const KIND_FLOAT64: u8 = 7;
 const KIND_BIGINT64: u8 = 9;
 const KIND_BIGUINT64: u8 = 10;
 
+/// R-TA-BIRTH-PRIM: the primitive part of a birth's argument node admits an
+/// owner, whatever language primitives it holds. 23.2.5.1
+/// TypedArray(...args): a first argument that is not an Object is a length,
+/// `ToIndex(firstArgument)` (7.1.22), for AllocateTypedArray: a fresh,
+/// fixed-length, non-shared buffer. `undefined` and `null` give 0, a Boolean
+/// and a String their ToNumber; a BigInt, a Symbol and an invalid length
+/// throw, so no object is born. What objects stand beside them is the
+/// caller's question. It says nothing about the length: the node's Number
+/// interval covers its Numbers alone, so no length fact may be read from it
+/// (`Gen::owner_extent` of the argument expression is the source of one).
+pub(crate) fn primitive_birth(input: u16) -> bool {
+    input & !prim::ALL == 0
+}
+
 /// The owner kind of template `tm`: a program birth that allocates its own
 /// fixed-length buffer.
 ///
-/// - `new K(n)` and `Buffer.alloc(n)` whose length argument holds Numbers
-///   alone (AllocateTypedArray with a length; lib/buffer.js `alloc` is
-///   `new FastBuffer(size)` over its own ArrayBuffer, never the pool).
-/// - R-TA-OWNER-COPY: `new K(src)` whose argument holds Numbers and/or a
+/// - `new K(n)` whose length argument holds primitives alone
+///   (`primitive_birth`) and `Buffer.alloc(n)` likewise (lib/buffer.js
+///   `alloc` is `new FastBuffer(size)` over its own ArrayBuffer, never the
+///   pool; a `size` that is no Number throws).
+/// - R-TA-OWNER-COPY: `new K(src)` whose argument holds primitives and/or a
 ///   typed array, a Buffer or an Array of the program (23.2.5.1
 ///   TypedArray(...args): InitializeTypedArrayFromTypedArray and
 ///   InitializeTypedArrayFromList / FromArrayLike allocate a fresh buffer
 ///   of the source's length). Only an ArrayBuffer or SharedArrayBuffer
-///   argument makes a view; ⊤, a marker whose values are not beside it,
-///   any other object and any other primitive are refused.
+///   argument makes a view; ⊤, a marker whose values are not beside it and
+///   any other object are refused.
 fn owner_kind(m: &Model, tm: u32) -> Option<u8> {
     let kind = *m.ta_elem.get(&tm)?;
     let input = &m.nodes[*m.ta_birth_input.get(&tm)? as usize];
@@ -122,11 +140,8 @@ fn owner_kind(m: &Model, tm: u32) -> Option<u8> {
                 _ => false,
             }
     };
-    let prims = if copies {
-        input.prim & !prim::NUM == 0 && (input.prim != 0 || !input.pts.is_empty())
-    } else {
-        input.prim == prim::NUM
-    };
+    let prims =
+        primitive_birth(input.prim) && (input.prim != 0 || (copies && !input.pts.is_empty()));
     let admitted = prims
         && input
             .pts
@@ -144,9 +159,15 @@ fn owner(m: &Model, slices: &HashMap<u32, u8>, tm: u32) -> Option<u8> {
 
 /// The kind of view template `tm`, or `None`. `depth` bounds the
 /// recursion through views of views (a cycle is refused).
-fn view_kind(m: &Model, slices: &HashMap<u32, u8>, tm: u32, depth: u32) -> Option<u8> {
-    let (keeps, srcs) = m.ta_views.get(&tm)?;
-    if !keeps || depth > 8 || srcs.is_empty() {
+fn view_kind(
+    m: &Model,
+    slices: &HashMap<u32, u8>,
+    kept: &HashSet<u32>,
+    tm: u32,
+    depth: u32,
+) -> Option<u8> {
+    let (_, srcs) = m.ta_views.get(&tm)?;
+    if !kept.contains(&tm) || depth > 8 || srcs.is_empty() {
         return None;
     }
     let mut kind = None;
@@ -157,7 +178,7 @@ fn view_kind(m: &Model, slices: &HashMap<u32, u8>, tm: u32, depth: u32) -> Optio
         if t == TOP || m.is_marker(t) {
             return None;
         }
-        let k = owner(m, slices, stm).or_else(|| view_kind(m, slices, stm, depth + 1))?;
+        let k = owner(m, slices, stm).or_else(|| view_kind(m, slices, kept, stm, depth + 1))?;
         match kind {
             None => kind = Some(k),
             Some(j) if j == k => {}
@@ -167,14 +188,20 @@ fn view_kind(m: &Model, slices: &HashMap<u32, u8>, tm: u32, depth: u32) -> Optio
     kind
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// R-TA-SLICE-OWNER: the element kind of a `slice` / `with` receiver
 /// template, owner or not: a program `new K(..)` birth (`ta_elem`, or
 /// `ta_site_kind` whatever its argument), an intrinsic construct of one
 /// kind (`ta_site_kind`), a slice owner, or a `subarray` view of such
 /// (its sources' kind). Only the kind matters: the result is a copy.
-fn elem_kind(m: &Model, slices: &HashMap<u32, u8>, tm: u32, depth: u32) -> Option<u8> {
+fn elem_kind(
+    m: &Model,
+    slices: &HashMap<u32, u8>,
+    kept: &HashSet<u32>,
+    tm: u32,
+    depth: u32,
+) -> Option<u8> {
     if let Some(&k) = m.ta_elem.get(&tm) {
         return Some(k);
     }
@@ -186,8 +213,8 @@ fn elem_kind(m: &Model, slices: &HashMap<u32, u8>, tm: u32, depth: u32) -> Optio
     if let Some(&k) = slices.get(&tm) {
         return Some(k);
     }
-    let (keeps, srcs) = m.ta_views.get(&tm)?;
-    if !keeps || depth > 8 || srcs.is_empty() {
+    let (_, srcs) = m.ta_views.get(&tm)?;
+    if !kept.contains(&tm) || depth > 8 || srcs.is_empty() {
         return None;
     }
     let mut kind = None;
@@ -198,7 +225,7 @@ fn elem_kind(m: &Model, slices: &HashMap<u32, u8>, tm: u32, depth: u32) -> Optio
         if t == TOP || m.is_marker(t) {
             return None;
         }
-        let k = elem_kind(m, slices, stm, depth + 1)?;
+        let k = elem_kind(m, slices, kept, stm, depth + 1)?;
         match kind {
             None => kind = Some(k),
             Some(j) if j == k => {}
@@ -213,6 +240,9 @@ fn elem_kind(m: &Model, slices: &HashMap<u32, u8>, tm: u32, depth: u32) -> Optio
 struct Views {
     /// R-TA-SLICE-OWNER: the slice / with result templates that are owners.
     slices: HashMap<u32, u8>,
+    /// The view templates whose species is the receiver's own kind
+    /// (`ta_slice::kept_views`).
+    kept: HashSet<u32>,
     /// The roots whose buffer may be observed.
     exposed: std::collections::HashSet<u32>,
     /// An exposed template has unknown roots: every view is open.
@@ -237,11 +267,13 @@ fn roots(m: &Model, tm: u32, depth: u32, out: &mut std::collections::HashSet<u32
 impl Views {
     fn new(m: &Model, mut probe: Option<&mut Vec<String>>) -> Views {
         let mut v = Views::default();
+        let kept = crate::ta_slice::kept_views(m);
         v.slices = crate::ta_slice::kinds(
             m,
-            &|slices, tm| elem_kind(m, slices, tm, 0),
+            &|slices, tm| elem_kind(m, slices, &kept, tm, 0),
             probe.as_deref_mut(),
         );
+        v.kept = kept;
         let mut seen: std::collections::HashSet<u32> = m.ta_buffer_seen.iter().copied().collect();
         // R-DV-READONLY: the sources of an open watch are seen.
         seen.extend(crate::dv_watch::seen(m, probe));
@@ -274,9 +306,12 @@ impl Views {
     /// The kind of view template `tm`, or `None`. `depth` bounds the
     /// recursion through views of views (a cycle is refused).
     fn kind(&self, m: &Model, tm: u32, depth: u32) -> Option<u8> {
-        view_kind(m, &self.slices, tm, depth)
+        view_kind(m, &self.slices, &self.kept, tm, depth)
     }
 }
+
+/// `node_kind` of a copy whose receiver holds `null` / `undefined` alone.
+const NULLISH_ONLY: &str = "receiver:nullish-only";
 
 /// The kind every object value of node `n` has, whether the node also
 /// holds `null` or `undefined` (and no other primitive), and whether a view
@@ -290,7 +325,7 @@ fn node_kind(m: &Model, views: &Views, n: NodeId) -> Result<(u8, bool, bool), &'
     if node.pts.is_empty() {
         // `null` / `undefined` alone: every access throws.
         return Err(if nullish {
-            "receiver:primitive"
+            NULLISH_ONLY
         } else {
             "receiver:empty"
         });
@@ -320,6 +355,8 @@ fn node_kind(m: &Model, views: &Views, n: NodeId) -> Result<(u8, bool, bool), &'
                 None => {
                     return Err(if m.ta_elem.contains_key(&tm) {
                         "receiver:not-owner"
+                    } else if m.ta_views.contains_key(&tm) && !views.kept.contains(&tm) {
+                        "receiver:view-species"
                     } else if m.ta_views.contains_key(&tm) {
                         "receiver:view-open"
                     } else {
@@ -363,16 +400,8 @@ pub(crate) fn collect(
     if !enabled() || m.aborted || m.unit_mode {
         return;
     }
-    // A summarized body's node has one copy per instance (`Inst::fresh`):
-    // the fact must hold for each of them too.
-    let mut copies: std::collections::HashMap<NodeId, Vec<NodeId>> = Default::default();
-    for inst in 0..m.sum.insts.len() as u32 {
-        m.inst_copies(inst, |orig, copy| {
-            copies.entry(orig).or_default().push(copy)
-        });
-    }
     let with_copies =
-        |n: NodeId| std::iter::once(n).chain(copies.get(&n).into_iter().flatten().copied());
+        |n: NodeId| std::iter::once(n).chain(g.copies.of(n).iter().copied());
     let views = Views::new(m, probe.as_deref_mut());
     // (module, offset) -> every receiver copy of the site: each HIR copy
     // sharing the offset (an inlined call's clone beside the original
@@ -391,6 +420,11 @@ pub(crate) fn collect(
     let mut sites: BTreeMap<(u32, u32), Result<(u8, bool, bool), &'static str>> = BTreeMap::new();
     let mut seen: BTreeMap<(u32, u32), u8> = BTreeMap::new();
     for (key, copies) in recvs {
+        // R-TA-SITE-NULLISH holds for the union of the copies' values: a copy
+        // whose receiver is `null` / `undefined` alone adds only the nullish
+        // bit to what the other copies hold (each access there throws). A
+        // site with no other copy has no kind.
+        let mut nullish_copy = false;
         for n in m.dead_copies_dropped(copies) {
             let here = node_kind(m, &views, n);
             if sabotage {
@@ -398,12 +432,22 @@ pub(crate) fn collect(
                     seen.entry(key).or_insert(k);
                 }
             }
+            if here == Err(NULLISH_ONLY) {
+                nullish_copy = true;
+                continue;
+            }
             let slot = sites.entry(key).or_insert(here);
             *slot = match (*slot, here) {
                 (Err(why), _) | (Ok(_), Err(why)) => Err(why),
                 (Ok((a, x, va)), Ok((b, y, vb))) if a == b => Ok((a, x || y, va || vb)),
                 (Ok(_), Ok(_)) => Err("receiver:mixed-kinds"),
             };
+        }
+        if nullish_copy {
+            match sites.entry(key).or_insert(Err(NULLISH_ONLY)) {
+                Ok((_, nullish, _)) => *nullish = true,
+                Err(_) => {}
+            }
         }
     }
     for ((mi, offset), verdict) in sites {

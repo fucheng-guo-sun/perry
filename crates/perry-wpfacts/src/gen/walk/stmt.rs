@@ -188,6 +188,10 @@ impl<'a> Gen<'a> {
         // A branch that always leaves: its writes reach only where
         // it jumps to (`narrow_leave`).
         let pre = self.narrow_snapshot();
+        // The else branch runs instead of this one: it starts from here
+        // (`narrow_arm_start`), and after the `if` a narrowing is written
+        // when either branch wrote it (`narrow_arms_join`).
+        let start = self.narrow_written_all();
         let k = self.narrow_guard(fx, condition, true);
         // `if (__step_is_error)`: a plain-async step's error arm.
         let arm = match condition {
@@ -210,8 +214,10 @@ impl<'a> Gen<'a> {
         }
         self.narrow_pop(k);
         self.narrow_leave(then_branch, pre);
+        let after_then = self.narrow_written_all();
         self.own_guard_done(own);
         if let Some(e) = else_branch {
+            self.narrow_arm_start(&start);
             let else_live = if special {
                 fx.live
             } else {
@@ -228,6 +234,12 @@ impl<'a> Gen<'a> {
             self.narrow_pop(k);
             self.narrow_leave(e, pre);
         }
+        let after_else = if else_branch.is_some() {
+            self.narrow_written_all()
+        } else {
+            start
+        };
+        self.narrow_arms_join(&[after_then, after_else]);
         self.last_if_test = Some((t, then_test, else_test, special));
     }
 
@@ -697,6 +709,7 @@ impl<'a> Gen<'a> {
                 // `===` against case values: no coercion, identity.
                 self.jumps += 1;
                 self.m.identity(d, IdentityRoute::Switch);
+                self.switch_total(fx, s, cases, d);
                 // Rule M1: a switch outside every loop, try and other switch
                 // of the body (blocks and `if` around it only), switching on
                 // a parameter (its own node: no default value, no
@@ -773,7 +786,38 @@ impl<'a> Gen<'a> {
                         self.m.switch_runs.insert(f, (j as u32, labels));
                     }
                 }
+                // A case is entered by the dispatch (the state after the
+                // discriminant) or by falling through from the one before
+                // it; one that ends in `break`, `return` or `throw` hands
+                // its writes to the code after the `switch` only. Only when
+                // no case test can write (a literal or a local read).
+                let excl = cases.iter().all(|c| {
+                    c.test.as_ref().is_none_or(|t| {
+                        matches!(
+                            t,
+                            Expr::Integer(_)
+                                | Expr::Number(_)
+                                | Expr::String(_)
+                                | Expr::Bool(_)
+                                | Expr::Null
+                                | Expr::Undefined
+                                | Expr::LocalGet(_)
+                        )
+                    })
+                });
+                let start = self.narrow_written_all();
+                let mut ends: Vec<Vec<bool>> = vec![start.clone()];
+                let mut prev: Option<Vec<bool>> = None;
                 for (i, c) in cases.iter().enumerate() {
+                    if excl {
+                        let mut entry = start.clone();
+                        if let Some(p) = &prev {
+                            for (e, w) in entry.iter_mut().zip(p) {
+                                *e |= *w;
+                            }
+                        }
+                        self.narrow_arm_start(&entry);
+                    }
                     if let Some(t) = &c.test {
                         let tv = self.expr_zs(fx, t);
                         self.m.identity(tv, IdentityRoute::Switch);
@@ -790,10 +834,78 @@ impl<'a> Gen<'a> {
                     self.stmts(fx, &c.body);
                     self.narrow_pop(g3);
                     self.m.clause = clause;
+                    let end = self.narrow_written_all();
+                    prev = (!narrow::always_exits(&c.body)).then(|| end.clone());
+                    ends.push(end);
+                }
+                if excl {
+                    self.narrow_arms_join(&ends);
                 }
                 self.jumps -= 1;
             }
         }
+    }
+}
+
+impl<'a> Gen<'a> {
+    /// Rule R-SWITCH-TOTAL: `s` is the `switch` the body being walked
+    /// completes only by leaving unmatched (`Gen::total_switch`), `d` its
+    /// discriminant's value (evaluated once, ECMA-262 14.12.4). The body's
+    /// result gains `undefined` from the values of `d` that are strictly
+    /// equal to no case literal (`Cons::PrimNoneOf`), not from the body.
+    /// The rule stands on a node of this body with the body's own result
+    /// as its target, so a summary instance copies the two together: a
+    /// discriminant that is another body's node (a captured local, a
+    /// module binding) is read into a node of this one first.
+    fn switch_total(&mut self, fx: &Fx, s: &Stmt, cases: &[perry_hir::SwitchCase], d: NodeId) {
+        if !self
+            .total_switch
+            .is_some_and(|(w, _)| w == s as *const Stmt as usize)
+        {
+            return;
+        }
+        let mut kinds = 0u16;
+        let mut atoms: Vec<crate::model::Atom> = Vec::new();
+        for c in cases {
+            match &c.test {
+                Some(Expr::Undefined) => kinds |= prim::UNDEF,
+                Some(Expr::Null) => kinds |= prim::NULL,
+                Some(Expr::Bool(true)) => kinds |= prim::TRUE,
+                Some(Expr::Bool(false)) => kinds |= prim::FALSE,
+                Some(Expr::String(t)) => match self.m.str_const_atom(t) {
+                    Some(a) => atoms.push(a),
+                    None => return,
+                },
+                _ => return,
+            }
+        }
+        atoms.sort_unstable();
+        atoms.dedup();
+        let strs = self.m.str_set(&atoms);
+        if crate::model::strs_unrestricted(strs) {
+            return;
+        }
+        let read = if self.m.node_fn[d as usize] == fx.f {
+            d
+        } else {
+            let read = self.tmp("switch-total");
+            self.m.edge(d, read);
+            read
+        };
+        debug_assert_eq!(
+            self.m.node_fn[read as usize], fx.f,
+            "R-SWITCH-TOTAL: the rule node must belong to the body whose result it feeds"
+        );
+        self.m.cons(
+            read,
+            Cons::PrimNoneOf {
+                kinds,
+                strs,
+                dst: fx.ret,
+            },
+        );
+        self.m.switch_totals.push((fx.module, fx.f, fx.ret));
+        self.total_switch = self.total_switch.map(|(w, _)| (w, true));
     }
 }
 

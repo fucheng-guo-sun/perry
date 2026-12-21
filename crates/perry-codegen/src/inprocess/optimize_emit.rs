@@ -198,10 +198,10 @@ pub(super) fn optimize_and_emit(
         // stamps (`inline_frames`: the forwarders inlined first, scopes
         // before the inlining of the bodies, the stamp directly before the
         // rewrite).
-        super::inline_frames::inline_forwarders(module, &|| {
+        let scopes = super::inline_frames::inline_forwarders(module, &|| {
             rewrite(crate::linker::STATEPOINT_INLINE_PASS)
         })?;
-        let frames = super::inline_frames::prepare(module);
+        let frames = super::inline_frames::prepare(module, scopes);
         rewrite(crate::linker::STATEPOINT_INLINE_PASS)?;
         if super::stack_checks::prologue_cost_enabled() {
             super::stack_checks::apply(module);
@@ -248,6 +248,12 @@ pub(super) fn optimize_and_emit(
         enforce_rs4gc_instruction_budget(module, budget, &pre_sizes, &rewritten_functions)?;
     }
 
+    let opt = if super::loop_speed::applies(opt, effective_target) {
+        super::loop_speed::apply(module);
+        '2'
+    } else {
+        opt
+    };
     let pipeline = optimization_pipeline(opt);
     let optimize_started = std::time::Instant::now();
     module
@@ -257,6 +263,8 @@ pub(super) fn optimize_and_emit(
         stats.optimize_secs = optimize_started.elapsed().as_secs_f64();
     }
     super::equivalent_shape_bodies::apply(module);
+    // After every pass that rewrites branches: the slow arms' weights.
+    super::cold_paths::reassert(module);
     if native_roots {
         // After the optimizer, which is what shows the last constants.
         super::constant_relocates::fold(module);
@@ -341,6 +349,9 @@ pub(super) fn optimize_and_emit(
 /// plus the `optsize`/`minsize` function attributes, which
 /// `linker::application_size_function_attrs` already writes on every
 /// definition the size levels apply to.
+///
+/// A native `-Os` unit does not come here as `'s'`: it runs `O2` with the
+/// attribute deciding per function ([`super::loop_speed`]).
 pub(super) fn optimization_pipeline(opt: char) -> &'static str {
     match opt {
         '0' => "default<O0>",

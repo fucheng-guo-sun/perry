@@ -88,6 +88,7 @@ pub(crate) use json_construction::{
     try_empty_json_object_preinstalled, try_object_from_inline_json_fields,
     try_object_from_prevalidated_one_field,
 };
+pub(crate) mod arg_cells;
 mod arguments;
 #[cfg(test)]
 mod arguments_bundle_tests;
@@ -106,6 +107,8 @@ mod class_gc_roots;
 mod class_handles;
 pub mod class_image;
 mod class_registry;
+#[cfg(test)]
+mod rooted_args_tests;
 #[cfg(test)]
 pub(crate) use class_registry::clear_class_identity_word;
 /// A perry/thread worker realm inheriting its spawner's class evaluations.
@@ -158,6 +161,7 @@ pub(crate) use gc_slots::{
     gc_field_slot_range, gc_shape_keys_edge_slot, gc_shape_prototype_edge_slot,
     rebuild_array_layout_from_slots, rebuild_object_field_layout,
 };
+pub mod blob_options;
 pub(crate) mod global_fetch;
 pub(crate) use global_fetch::scan_pending_fetch_signal_root_mut;
 pub(crate) mod global_this;

@@ -210,6 +210,7 @@ pub(crate) use helpers::{
     is_global_this_builtin_name, lower_expr_with_expected_type, lower_js_args_array,
     unbox_ffi_str_arg, unbox_pointer_or_null, unbox_str_handle, unbox_to_i64,
 };
+pub(crate) use i32_fast_path::clamp_calls;
 pub(crate) use i32_fast_path::exact as exact_sum;
 pub(crate) use i32_fast_path::temps as i32_temps;
 pub(crate) use i32_fast_path::{
@@ -870,7 +871,7 @@ pub(crate) struct FnCtx<'a> {
     /// Per-function param signature: `(declared_param_count,
     /// has_rest_param)`. Used by FuncRef call sites to know whether
     /// to bundle trailing arguments into a rest array.
-    pub func_signatures: &'a std::collections::HashMap<u32, (usize, bool, bool, bool)>,
+    pub func_signatures: &'a std::collections::HashMap<u32, (usize, bool, bool)>,
     /// Function declarations where Perry appended a synthetic trailing
     /// `arguments` binding. Unlike a real rest parameter, it must receive
     /// every actual argument while fixed parameters still receive their
@@ -1522,6 +1523,16 @@ pub(crate) struct FnCtx<'a> {
     /// `SlotRep::I64`; it is never in `i32_counter_slots` or `locals` (a
     /// bound parameter keeps its unwritten entry slot in `locals`).
     pub i64_local_slots: std::collections::HashMap<u32, String>,
+    /// R-U8-ARITH lane locals (`u8_arith::lower_let`): a `const` whose
+    /// initializer is a lane value, held as the pair beside its own slot.
+    pub u8_lane_locals: std::collections::HashMap<u32, crate::expr::u8_arith::LaneLocal>,
+    /// The `const` the statement being lowered declares, when every later
+    /// read of it stands in a lane (`u8_arith::lane_only_let`).
+    pub u8_lane_let: Option<u32>,
+    /// R-U8-ARITH miss arm (`u8_arith::MissArm`): set while the value tree
+    /// of a one-statement lane store is lowered; a lane read then ends its
+    /// cold arm by finishing the statement instead of merging a miss flag.
+    pub u8_miss_arm: Option<crate::expr::u8_arith::MissArm>,
 
     /// Whether this function context permits canonical-i32 storage selection.
     /// False for async / generator / `was_plain_async` bodies — the async-to-
@@ -1869,6 +1880,9 @@ pub(crate) struct FnCtx<'a> {
     /// constructor being inlined. Pushed when entering a scalar-replaced
     /// ctor body, popped on exit. PropertySet on `this` inside the ctor
     /// routes to the alloca in `scalar_replaced[top]`.
+    /// Non-empty exactly while `this` names a scalar-replaced binding: an
+    /// inlined construction with a heap instance (`lower_call::new`) sets it
+    /// aside for its extent.
     pub scalar_ctor_target: Vec<u32>,
 
     /// Non-escaping `new` locals identified by escape analysis. Maps
@@ -4468,6 +4482,10 @@ fn lower_bitwise_operand_i32_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<O
     if let Expr::LocalGet(id) = expr {
         if let Some(slot) = ctx.i32_counter_slots.get(id).cloned() {
             return Ok(Some(ctx.block().load(I32, &slot)));
+        }
+        // R-TOINT32-LOCAL: ToInt32 of a lane local is its lane.
+        if let Some(int) = u8_arith::lower_local_toint32(ctx, *id)? {
+            return Ok(Some(int));
         }
     }
 

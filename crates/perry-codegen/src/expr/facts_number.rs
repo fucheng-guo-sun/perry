@@ -385,7 +385,7 @@ fn lower_nan_tree(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, bool)> {
 /// Evaluate the operand `e` classified `k` and convert it
 /// (`arith_to_number`). A shadowed local's conversion is its shadow, which
 /// makes reading the local itself unnecessary.
-fn lower_to_number(ctx: &mut FnCtx<'_>, e: &Expr, k: Operand) -> Result<String> {
+pub(crate) fn lower_to_number(ctx: &mut FnCtx<'_>, e: &Expr, k: Operand) -> Result<String> {
     if k == Operand::Shadow {
         if let Some(number) = super::number_shadow::load(ctx, e) {
             return Ok(number);
@@ -464,7 +464,7 @@ pub(crate) fn arith_to_number(
 pub(crate) fn emit_prim_to_number(ctx: &mut FnCtx<'_>, raw: &str) -> String {
     let is_num = crate::stmt::emit_js_value_is_number(ctx, raw);
     let fast_idx = ctx.new_block("facts_num.plain");
-    let slow_idx = ctx.new_block("facts_num.coerce");
+    let slow_idx = ctx.new_cold_block("facts_num.coerce");
     let merge_idx = ctx.new_block("facts_num.merge");
     let fast_label = ctx.block_label(fast_idx);
     let slow_label = ctx.block_label(slow_idx);

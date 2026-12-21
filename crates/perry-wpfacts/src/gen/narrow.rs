@@ -191,6 +191,21 @@
 //! A nested loop that writes `i` ends the start reads before it (its body
 //! reads may run after its own write). Reads in another function body
 //! (a closure walked meanwhile) are never substituted.
+//!
+//! ## Arms that run instead of each other
+//!
+//! The branches of an `if`, of `?:` and the cases of a `switch` that no
+//! case falls into are walked one after the other, but at run time one runs
+//! instead of the other. The arm walked second starts from the `written`
+//! flags as they were before the first (`narrow_arm_start`): a write in the
+//! then branch (`pos = end`) does not make the else branch's read (`pos++`)
+//! read the end node, which would join the else branch's own write into a
+//! cycle the loop test does not clip. After the statement a narrowing is
+//! written when any arm wrote it (`narrow_arms_join`), each arm after its own
+//! leaving rule (`narrow_leave`). A case entered by falling through from the
+//! one before it (one that does not always exit) also starts from that
+//! case's state. `PERRY_FACTS_SABOTAGE=narrowelse` keeps only the last
+//! arm's flags after the statement (the negative control).
 
 use super::*;
 use perry_hir::{CompareOp, Expr, Stmt};
@@ -785,6 +800,44 @@ impl<'a> Gen<'a> {
             self.write_fns(f)
         } else {
             vec![f]
+        }
+    }
+
+    /// Exclusive arms (the branches of an `if`, of `?:`, the cases of a
+    /// `switch` one reaches only by its own test): every narrowing's
+    /// `written` now, whatever the leaving-write knob.
+    pub(crate) fn narrow_written_all(&self) -> Vec<bool> {
+        self.narrow.iter().map(|n| n.written).collect()
+    }
+
+    /// An arm that runs instead of the one walked before it starts from
+    /// `start` (taken before that arm), not from the state it left. A
+    /// narrowing pushed or popped since (`len` differs) leaves the state
+    /// as it is: the walk then keeps the arms in sequence, as before.
+    pub(crate) fn narrow_arm_start(&mut self, start: &[bool]) {
+        if start.len() != self.narrow.len() {
+            return;
+        }
+        for (n, &w) in self.narrow.iter_mut().zip(start) {
+            n.written = w;
+        }
+    }
+
+    /// After exclusive arms: a narrowing is written when any arm wrote it
+    /// (`arms` are the states the arms ended in, each after its own
+    /// `narrow_leave`). The sabotage `narrowelse` keeps the last arm only.
+    pub(crate) fn narrow_arms_join(&mut self, arms: &[Vec<bool>]) {
+        let n = self.narrow.len();
+        if arms.iter().any(|a| a.len() != n) {
+            return;
+        }
+        let arms = if self.narrow_else_sabotage {
+            &arms[arms.len() - 1..]
+        } else {
+            arms
+        };
+        for (i, x) in self.narrow.iter_mut().enumerate() {
+            x.written = arms.iter().any(|a| a[i]);
         }
     }
 
@@ -1444,6 +1497,73 @@ pub(crate) fn may_complete(ss: &[Stmt]) -> bool {
         }
         _ => false,
     })
+}
+
+/// Rule R-SWITCH-TOTAL: the `switch` a body `ss` that may complete
+/// normally (`may_complete`) completes only by leaving unmatched: its last
+/// statement, so nothing runs after it, and
+/// (i) without a `default` clause;
+/// (ii) every case test a String, Boolean, `null` or `undefined` literal
+///      (a Number test is `===` over Numbers, not this rule's test);
+/// (iii) no clause leaves it but by `return` or `throw`: none breaks out
+///      (`breaks_out`: its own `break`, any labeled `break`) or continues
+///      an outer statement, none holds a `finally` that may complete
+///      normally (a `return` under it is then decided by that block), and
+///      the last clause cannot complete normally, so every clause entered
+///      falls through to one that returns or throws (ECMA-262 14.12.2).
+/// Then the body completes normally exactly when no clause is selected.
+pub(crate) fn completes_only_past_switch(ss: &[Stmt]) -> Option<&Stmt> {
+    // A `continue` that leaves `ss` (any labeled one counts), or a
+    // `finally` in it that may complete normally.
+    fn leaves(ss: &[Stmt], in_loop: bool) -> bool {
+        ss.iter().any(|s| match s {
+            Stmt::Continue => !in_loop,
+            Stmt::LabeledContinue(_) => true,
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                leaves(then_branch, in_loop)
+                    || else_branch.as_deref().is_some_and(|e| leaves(e, in_loop))
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
+                leaves(body, true)
+            }
+            Stmt::Switch { cases, .. } => cases.iter().any(|c| leaves(&c.body, in_loop)),
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                finally
+                    .as_deref()
+                    .is_some_and(|f| may_complete(f) || leaves(f, in_loop))
+                    || leaves(body, in_loop)
+                    || catch.as_ref().is_some_and(|c| leaves(&c.body, in_loop))
+            }
+            Stmt::Labeled { body, .. } => leaves(std::slice::from_ref(body), in_loop),
+            _ => false,
+        })
+    }
+    let w = ss.last()?;
+    let Stmt::Switch { cases, .. } = w else {
+        return None;
+    };
+    let literal = |c: &perry_hir::SwitchCase| {
+        matches!(
+            c.test,
+            Some(Expr::Undefined | Expr::Null | Expr::Bool(_) | Expr::String(_))
+        )
+    };
+    (cases.iter().all(literal)
+        && !cases
+            .iter()
+            .any(|c| breaks_out(&c.body) || leaves(&c.body, false))
+        && cases.last().is_some_and(|c| !may_complete(&c.body))
+        && may_complete(ss))
+    .then_some(w)
 }
 
 /// Whether `ss` may leave the loop or `switch` it is the body of by a

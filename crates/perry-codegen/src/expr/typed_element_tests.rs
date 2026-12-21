@@ -481,5 +481,11 @@ mod ta_kind_rmw;
 #[path = "ta_hold_tests.rs"]
 mod ta_hold;
 
+#[path = "u8_miss_arm_tests.rs"]
+mod u8_miss_arm;
+
 #[path = "ta_store_lane_tests.rs"]
 mod ta_store_lane;
+
+#[path = "int_cmp_declared_tests.rs"]
+mod int_cmp_declared;

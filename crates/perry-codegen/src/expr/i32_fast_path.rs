@@ -20,6 +20,7 @@ use crate::types::{DOUBLE, F32, I16, I32, I64, I8};
 
 #[cfg(test)]
 mod bits_tests;
+pub(crate) mod clamp_calls;
 mod native_narrow;
 pub(crate) mod exact;
 pub(crate) mod temps;
@@ -528,22 +529,7 @@ fn i32_chain_magnitude_bits(e: &Expr, env: I32ChainEnv<'_>) -> Option<u32> {
             let Expr::FuncRef(fid) = callee.as_ref() else {
                 return None;
             };
-            if !((env.clamp3_fns.contains(fid) && args.len() == 3)
-                || (env.clamp_u8_fns.contains(fid) && args.len() == 1)
-                || env.integer_returning_fns.contains(fid))
-            {
-                return None;
-            }
-            if env.integer_returning_fns.contains(fid)
-                && !env.clamp3_fns.contains(fid)
-                && !env.clamp_u8_fns.contains(fid)
-                && !env.i32_identity_fns.contains(fid)
-            {
-                return None;
-            }
-            args.iter()
-                .all(|a| i32_chain_magnitude_bits(a, env).is_some())
-                .then_some(I32_CHAIN_LEAF_BITS)
+            clamp_calls::chain_bits(*fid, args, env, i32_chain_magnitude_bits)
         }
         // N1: conditionals and `Math.min`/`max`/`abs` of chains (`temps`).
         Expr::Conditional { .. } | Expr::MathMin(_) | Expr::MathMax(_) | Expr::MathAbs(_) => {
@@ -776,7 +762,7 @@ fn checked_typed_array_i32_kind(
     // (allocated once at module scope, read inside functions) — the
     // module-global runtime-type proof. Sound because the load below is
     // guard-protected (a wrong class misses the runtime KIND cache and defers
-    // to `js_typed_array_read_int32`); a reassigned binding is still excluded.
+    // to the complete `[[Get]]`); a reassigned binding is still excluded.
     // Mirrors the f64 sibling (`ta_param_f64_read.rs`).
     let class = crate::type_analysis::receiver_class_name(ctx, object)
         .or_else(|| {
@@ -820,12 +806,6 @@ fn lower_checked_typed_array_i32_load(
 ) -> Result<String> {
     let obj_box = lower_expr(ctx, object)?;
     let idx_i32 = lower_expr_as_i32(ctx, index)?;
-    // Admission can branch to the runtime before producing an Access. Keep
-    // the receiver's raw handle in the dominating block for that fallback.
-    let obj_bits = ctx.block().bitcast_double_to_i64(&obj_box);
-    let raw = ctx
-        .block()
-        .and(I64, &obj_bits, crate::nanbox::POINTER_MASK_I64);
 
     let chk_idx = ctx.new_block("cta.get.chk");
     let load_idx = ctx.new_block("cta.get.load");
@@ -890,13 +870,9 @@ fn lower_checked_typed_array_i32_load(
         end
     };
 
-    // ---- slow: view / detached / wrong-kind -> full runtime read+ToInt32 ----
+    // ---- slow: view / detached / wrong-kind -> complete [[Get]] + ToInt32 ----
     ctx.current_block = slow_idx;
-    let slow_val = ctx.block().call(
-        I32,
-        "js_typed_array_read_int32",
-        &[(I64, &raw), (I32, &idx_i32)],
-    );
+    let slow_val = super::u8_buffer_read::emit_boxed_element_read_miss_i32(ctx, &obj_box, &idx_i32);
     let slow_end = ctx.block().label.clone();
     ctx.block().br(&merge_label);
 
@@ -1019,14 +995,7 @@ fn region_i32_chain_magnitude_bits(ctx: &FnCtx<'_>, e: &Expr) -> Option<u32> {
             let Expr::FuncRef(fid) = callee.as_ref() else {
                 return None;
             };
-            (((ctx.clamp3_functions.contains(fid) && args.len() == 3)
-                || (ctx.clamp_u8_functions.contains(fid) && args.len() == 1)
-                || ctx.i32_identity_functions.contains(fid))
-                && args.iter().all(|arg| {
-                    !ta_read_maybe_undefined(ctx, arg)
-                        && can_lower_expr_as_i32_in_current_region(ctx, arg)
-                }))
-            .then_some(I32_CHAIN_LEAF_BITS)
+            clamp_calls::region_bits(ctx, *fid, args)
         }
         Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
             (ta_int_elem_load_is_i32_provable(ctx, object, index)
@@ -1091,6 +1060,21 @@ fn region_chain_operand_bits(ctx: &FnCtx<'_>, op: BinaryOp, e: &Expr) -> Option<
         .or_else(|| region_chain_operand_bits(ctx, op, neg_under_toint32(op, e)?))
         .or_else(|| data_view_read_operand_bits(ctx, op, e))
         .or_else(|| conditional_operand_bits(ctx, op, e))
+        .or_else(|| lane_local_operand_bits(ctx, op, e))
+}
+
+/// R-TOINT32-LOCAL: a lane local of R-U8-ARITH (`u8_arith::lower_let`) as
+/// the operand of a ToInt32 operator. Its value is a Number of the lane's
+/// range, NaN or `undefined`: ToNumeric runs no code, and ToInt32 is the
+/// lane's `i32`, 0 where the read missed.
+fn lane_local_operand_bits(ctx: &FnCtx<'_>, op: BinaryOp, e: &Expr) -> Option<u32> {
+    let Expr::LocalGet(id) = e else {
+        return None;
+    };
+    if !is_toint32_operand_op(op) {
+        return None;
+    }
+    super::u8_arith::local_toint32_bits(ctx, *id)
 }
 
 /// R-DV-LANE (a): a facts-proven DataView integer read
@@ -1234,6 +1218,14 @@ fn lower_chain_operand_i32(ctx: &mut FnCtx<'_>, op: BinaryOp, e: &Expr) -> Resul
         if region_chain_operand_bits(ctx, op, x).is_some() {
             let v = lower_chain_operand_i32(ctx, op, x)?;
             return Ok(ctx.block().sub(I32, "0", &v));
+        }
+    }
+    // R-TOINT32-LOCAL: a lane local under a ToInt32 operator is its lane.
+    if is_toint32_operand_op(op) {
+        if let Expr::LocalGet(id) = e {
+            if let Some(v) = super::u8_arith::lower_local_toint32(ctx, *id)? {
+                return Ok(v);
+            }
         }
     }
     if number_local_bitwise_leaf(ctx, op, e) {
@@ -1476,6 +1468,24 @@ pub(crate) fn is_exact_int32_write(
     .is_some()
 }
 
+/// A direct call of helper `fid` as i32 arithmetic on its arguments, where
+/// the arguments are proven; `None` takes the ordinary call.
+fn lower_helper_call_i32(ctx: &mut FnCtx<'_>, fid: u32, args: &[Expr]) -> Result<Option<String>> {
+    match args {
+        [_, _, _] if ctx.clamp3_functions.contains(&fid) => {
+            clamp_calls::try_lower_clamp3_i32(ctx, args)
+        }
+        [v] if ctx.clamp_u8_functions.contains(&fid) => clamp_calls::try_lower_clamp_u8(ctx, v),
+        // `return x` / `return x | 0`.
+        [x] if ctx.i32_identity_functions.contains(&fid)
+            && can_lower_expr_as_i32_in_current_region(ctx, x) =>
+        {
+            Ok(Some(lower_expr_native_i32(ctx, x)?.value))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The `E` of an `E | 0` node.
 fn toint32_leaf_operand(e: &Expr) -> Option<&Expr> {
     match e {
@@ -1584,41 +1594,7 @@ fn try_lower_expr_native_i32_structural(ctx: &mut FnCtx<'_>, e: &Expr) -> Result
             } else {
                 0
             };
-            if ctx.clamp3_functions.contains(&fid) && args.len() == 3 {
-                let v = lower_expr_native_i32(ctx, &args[0])?.value;
-                let lo = lower_expr_native_i32(ctx, &args[1])?.value;
-                let hi = lower_expr_native_i32(ctx, &args[2])?.value;
-                let blk = ctx.block();
-                let r1 = blk.fresh_reg();
-                blk.emit_raw(format!(
-                    "{} = call i32 @llvm.smax.i32(i32 {}, i32 {})",
-                    r1, v, lo
-                ));
-                let r2 = blk.fresh_reg();
-                blk.emit_raw(format!(
-                    "{} = call i32 @llvm.smin.i32(i32 {}, i32 {})",
-                    r2, r1, hi
-                ));
-                Some(r2)
-            } else if ctx.clamp_u8_functions.contains(&fid) && args.len() == 1 {
-                let v = lower_expr_native_i32(ctx, &args[0])?.value;
-                let blk = ctx.block();
-                let r1 = blk.fresh_reg();
-                blk.emit_raw(format!(
-                    "{} = call i32 @llvm.smax.i32(i32 {}, i32 0)",
-                    r1, v
-                ));
-                let r2 = blk.fresh_reg();
-                blk.emit_raw(format!(
-                    "{} = call i32 @llvm.smin.i32(i32 {}, i32 255)",
-                    r2, r1
-                ));
-                Some(r2)
-            } else if ctx.i32_identity_functions.contains(&fid) && args.len() == 1 {
-                Some(lower_expr_native_i32(ctx, &args[0])?.value)
-            } else {
-                None
-            }
+            lower_helper_call_i32(ctx, fid, args)?
         }
         Expr::Uint8ArrayGet {
             array,
@@ -2098,44 +2074,16 @@ fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
             } else {
                 0
             };
-            if ctx.clamp3_functions.contains(&fid) && args.len() == 3 {
-                let v = lower_expr_native_i32(ctx, &args[0])?.value;
-                let lo = lower_expr_native_i32(ctx, &args[1])?.value;
-                let hi = lower_expr_native_i32(ctx, &args[2])?.value;
-                let blk = ctx.block();
-                let r1 = blk.fresh_reg();
-                blk.emit_raw(format!(
-                    "{} = call i32 @llvm.smax.i32(i32 {}, i32 {})",
-                    r1, v, lo
-                ));
-                let r2 = blk.fresh_reg();
-                blk.emit_raw(format!(
-                    "{} = call i32 @llvm.smin.i32(i32 {}, i32 {})",
-                    r2, r1, hi
-                ));
-                r2
-            } else if ctx.clamp_u8_functions.contains(&fid) && args.len() == 1 {
-                let v = lower_expr_native_i32(ctx, &args[0])?.value;
-                let blk = ctx.block();
-                let r1 = blk.fresh_reg();
-                blk.emit_raw(format!(
-                    "{} = call i32 @llvm.smax.i32(i32 {}, i32 0)",
-                    r1, v
-                ));
-                let r2 = blk.fresh_reg();
-                blk.emit_raw(format!(
-                    "{} = call i32 @llvm.smin.i32(i32 {}, i32 255)",
-                    r2, r1
-                ));
-                r2
-            } else if ctx.i32_identity_functions.contains(&fid) && args.len() == 1 {
-                lower_expr_native_i32(ctx, &args[0])?.value
-            } else {
-                // Non-clamp integer-returning helpers still route through the
-                // typed lowering decision. The callee is marked alwaysinline
-                // elsewhere, so optimized IR can still collapse this ABI bridge.
-                let d = lower_expr(ctx, e)?;
-                ctx.block().fptosi(DOUBLE, &d, I32)
+            match lower_helper_call_i32(ctx, fid, args)? {
+                Some(v) => v,
+                // An integer-returning helper, or a clamp whose argument is
+                // not proven: the typed lowering decision of the call, whose
+                // value is an int32 Number. The callee is marked alwaysinline
+                // elsewhere, so optimized IR can still collapse this bridge.
+                None => {
+                    let d = lower_expr(ctx, e)?;
+                    ctx.block().fptosi(DOUBLE, &d, I32)
+                }
             }
         }
         Expr::Uint8ArrayGet {

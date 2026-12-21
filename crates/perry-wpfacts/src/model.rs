@@ -3081,6 +3081,16 @@ pub struct Model {
     /// R-PRIM-EQ never finds a String equal to a String literal
     /// (`prim_equal`), so an arm such a compare opens is declared dead.
     pub prim_eq_sabotage: bool,
+    /// Negative control (`FactsConfig::sabotage` = `switchtotal`): rule
+    /// R-SWITCH-TOTAL never opens (`prim_none_of`), so a body that leaves
+    /// its total `switch` unmatched is said never to return `undefined`.
+    pub switch_total_sabotage: bool,
+    /// `PERRY_FACTS_SWITCH_TOTAL=0`: rule R-SWITCH-TOTAL is off; a body
+    /// that may complete returns `undefined` whatever its `switch` holds.
+    pub switch_total_off: bool,
+    /// Rule R-SWITCH-TOTAL: the bodies whose normal completion the rule
+    /// decides (module, function, result node), for the dump.
+    pub switch_totals: Vec<(u32, FnIdx, NodeId)>,
     /// Negative control for the paired strict comparison gates.
     pub eq_presence_sabotage: bool,
     /// Negative control (`FactsConfig::sabotage` = `typeofstr`): rule
@@ -3603,12 +3613,24 @@ pub struct Model {
     pub ta_elem: FxHashMap<TmplId, u8>,
     pub ta_min_len: FxHashMap<TmplId, u32>,
     pub ta_exact_len: FxHashMap<TmplId, u32>,
+    /// The argument node of each owner birth. It decides only whether the
+    /// birth makes an owner (R-TA-BIRTH-PRIM); the node's Number interval is no
+    /// length (`undefined` beside the Numbers is born with length 0).
     pub ta_birth_input: FxHashMap<TmplId, NodeId>,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=tabirthlen`): that interval is
+    /// taken as the length.
+    pub ta_birth_len_sabotage: bool,
     /// R-TA-VIEW: the views a typed array's method makes over the memory of
     /// its receiver, by the view's template: whether the view keeps the
     /// receiver's kind (`subarray`, 23.2.3.29, default species), and the
     /// receiver tokens it was made from (`typed_array_methods`).
     pub ta_views: FxHashMap<TmplId, (bool, Vec<Tok>)>,
+    /// R-TA-VIEW: the `constructor` and `@@species` loads of each `subarray`
+    /// view template (23.2.4.1 TypedArraySpeciesCreate).
+    pub ta_view_species: FxHashMap<TmplId, Vec<NodeId>>,
+    /// `PERRY_FACTS_SABOTAGE=taproto`: writes onto a kind's own prototype and
+    /// the species of a `subarray` are not seen.
+    pub ta_proto_sabotage: bool,
     /// R-TA-VIEW: templates of typed arrays, Buffers and DataViews a read
     /// that may name `buffer` or `parent` reached (`builtins::loads::
     /// tok_read`; a named `byteOffset` / `offset` read is a Number):
@@ -4215,6 +4237,10 @@ pub struct Model {
     pub cell_watch: crate::pts::FxHashSet<NodeId>,
     pub cell_woken: Vec<NodeId>,
     pub cjs_paths: FxHashMap<Atom, NodeId>,
+    /// Rule CJS-FRESH-KEY (`cjs_fresh_key`): the names of compiled modules
+    /// the runtime never caches a record of its own making under. Set once,
+    /// before generation.
+    pub cjs_compiled: Vec<String>,
     /// `require.cache` / `require.extensions` of [`BuiltinNs::Require`]:
     /// the runtime's own objects, opaque, when no CommonJS support module
     /// installs the program's (`cjs_cache`, `cjs_ext` hold them as well).

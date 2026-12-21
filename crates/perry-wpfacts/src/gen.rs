@@ -211,6 +211,9 @@ pub struct Gen<'a> {
     /// NDISP2: every HIR-specialized member op (`member_ops`).
     pub(crate) member_ops: Vec<crate::member_ops::MemberOp>,
     pub(crate) element_sites: Vec<ElementSite>,
+    /// Every run's copy of each shared body node, for the derive: empty
+    /// until the solve has ended (`copies::Copies`).
+    pub(crate) copies: crate::copies::Copies,
     /// Check mode: every `+`, `-`, `*` operation (`zero_absorbs`).
     pub(crate) binary_sites: Vec<crate::zero_absorbs::BinarySite>,
     /// `(module, element_offset, value node)` of every `IndexGet` copy
@@ -641,6 +644,8 @@ pub struct Gen<'a> {
     /// branch's writes are dropped from the reads after it, also a branch
     /// that falls through to them.
     pub leaving_write_sabotage: bool,
+    /// `PERRY_FACTS_SABOTAGE=narrowelse`: exclusive arms (`narrow_arms_join`) keep only the last arm's writes.
+    pub narrow_else_sabotage: bool,
     /// Negative control (`PERRY_FACTS_SABOTAGE=vardeclwrite`): a loop's
     /// `var` declarators are not writes of the local
     /// (`Gen::narrow_enter_loop`).
@@ -653,6 +658,11 @@ pub struct Gen<'a> {
     /// the walk is inside: where an unlabeled `break`/`continue` lands, and
     /// whether a `throw` or a `finally` stays inside a narrowing's code.
     pub jumps: u32,
+    /// Rule R-SWITCH-TOTAL: the `switch` the body being walked completes
+    /// only by leaving unmatched (`narrow::completes_only_past_switch`, the
+    /// statement's address), and whether its walk made the body's
+    /// `undefined` result the rule's (`Cons::PrimNoneOf`).
+    pub total_switch: Option<(usize, bool)>,
     pub tries: u32,
     /// The `import()` / `require(expr)` specifiers of the bodies walked, by
     /// module (`live_dynamic_imports`): in the activation pass, the sites a
@@ -1032,6 +1042,7 @@ impl<'a> Gen<'a> {
             store_sites: Vec::new(),
             folded_sites: Vec::new(),
             member_ops: Vec::new(),
+            copies: Default::default(),
             element_sites: Vec::new(),
             binary_sites: Vec::new(),
             element_values: Vec::new(),
@@ -1184,9 +1195,11 @@ impl<'a> Gen<'a> {
             last_loop_test: None,
             compound_get: None,
             leaving_write_sabotage: false,
+            narrow_else_sabotage: false,
             var_decl_write_sabotage: false,
             arg_write_sabotage: false,
             jumps: 0,
+            total_switch: None,
             tries: 0,
             dynimport_seen: Default::default(),
             dynamic_only: Default::default(),
