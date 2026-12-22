@@ -572,6 +572,20 @@ pub enum PromiseState {
 /// Closure pointer type for promise handlers (closures, not raw function pointers)
 pub type ClosurePtr = *const crate::closure::ClosureHeader;
 
+/// Claim an internal promise's producer completion if it is still available.
+/// A previous producer can still own the slot across a writer lock change.
+///
+/// # Safety
+/// Both pointers must be live. The closure must accept the settlement value
+/// and a fulfillment flag and be safe to run during settlement.
+pub unsafe fn try_attach_step_completion(promise: *mut Promise, completion: ClosurePtr) -> bool {
+    if (*promise).state != PromiseState::Pending || (*promise).reason.to_bits() != 0 {
+        return false;
+    }
+    step_completion::attach_step_completion(promise, completion);
+    true
+}
+
 /// A Promise represents an eventual completion (or failure) of an async operation
 #[repr(C)]
 pub struct Promise {
@@ -588,8 +602,9 @@ pub struct Promise {
     /// its rejection is never reported as unhandled. It is a bit on the promise
     /// itself, so it moves with the promise when a collection relocates it.
     pub(crate) internally_handled: u8,
-    /// VFPROM1, verify-facts builds only: the payload kind a native
-    /// `promise<T>` result declares while it is pending, or 0. Its settlement
+    /// What the manifest declares of a native `promise<T>` result while it is
+    /// pending, or 0: that its rejection is an `Error` (every build), and in
+    /// verify-facts builds the payload kind (VFPROM1). Its settlement
     /// checks the value (`wpfacts_check::native_promise_settles`); every other
     /// promise pays one load of this byte, on `state`'s cache line. Byte 3,
     /// below the ShapeId word.

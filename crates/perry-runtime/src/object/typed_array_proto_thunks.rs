@@ -988,9 +988,11 @@ pub(crate) unsafe fn dispatch_installed_uint8_method(
             return Some(uint8_slice_body(addr, method, args, uint8_brand, None));
         }
         "set" => {
-            return Some(crate::typedarray_hook_slots::buffer_dispatch()(
-                addr, method, args,
-            ))
+            // The body itself: a lookup of `set` on the receiver would find
+            // this very function when the receiver owns a copy of it.
+            return Some(super::buffer_dispatch::dispatch_builtin_buffer_body(
+                addr, method, args, false,
+            ));
         }
         "entries" | "keys" | "values" => return Some(uint8_iterator(addr, method)),
         _ => {}
@@ -1418,23 +1420,23 @@ macro_rules! ta_thunk {
 ta_thunk!(ta_at_thunk, "at", 1);
 ta_thunk!(ta_copy_within_thunk, "copyWithin", 3);
 ta_thunk!(ta_entries_thunk, "entries", 0);
-ta_thunk!(ta_every_thunk, "every", 1);
+ta_thunk!(ta_every_thunk, "every", 2);
 ta_thunk!(ta_fill_thunk, "fill", 3);
-ta_thunk!(ta_filter_thunk, "filter", 1);
-ta_thunk!(ta_find_thunk, "find", 1);
-ta_thunk!(ta_find_index_thunk, "findIndex", 1);
-ta_thunk!(ta_find_last_thunk, "findLast", 1);
-ta_thunk!(ta_find_last_index_thunk, "findLastIndex", 1);
-ta_thunk!(ta_for_each_thunk, "forEach", 1);
+ta_thunk!(ta_filter_thunk, "filter", 2);
+ta_thunk!(ta_find_thunk, "find", 2);
+ta_thunk!(ta_find_index_thunk, "findIndex", 2);
+ta_thunk!(ta_find_last_thunk, "findLast", 2);
+ta_thunk!(ta_find_last_index_thunk, "findLastIndex", 2);
+ta_thunk!(ta_for_each_thunk, "forEach", 2);
 ta_thunk!(ta_includes_thunk, "includes", 2);
 ta_thunk!(ta_index_of_thunk, "indexOf", 2);
 ta_thunk!(ta_join_thunk, "join", 1);
 ta_thunk!(ta_keys_thunk, "keys", 0);
-ta_thunk!(ta_map_thunk, "map", 1);
+ta_thunk!(ta_map_thunk, "map", 2);
 ta_thunk!(ta_reverse_thunk, "reverse", 0);
 ta_thunk!(ta_set_thunk, "set", 2);
 ta_thunk!(ta_slice_thunk, "slice", 2);
-ta_thunk!(ta_some_thunk, "some", 1);
+ta_thunk!(ta_some_thunk, "some", 2);
 ta_thunk!(ta_sort_thunk, "sort", 1);
 ta_thunk!(ta_subarray_thunk, "subarray", 2);
 ta_thunk!(ta_to_locale_string_thunk, "toLocaleString", 0);
@@ -1576,6 +1578,20 @@ unsafe fn uint8_receiver_or_throw(this: crate::closure::JsThis, method: &str) ->
     }
 }
 
+/// The body of a base64/hex method, on the receiver and arguments rooted at
+/// the entry: reading an option can run program code and collect.
+unsafe fn uint8_codec_body(
+    this: crate::closure::JsThis,
+    method: &'static str,
+    args: &[f64],
+) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    scope.root_nanbox_f64(f64::from_bits(this.bits()));
+    let args = scope.root_args(args);
+    let addr = uint8_receiver_or_throw(this, method);
+    super::buffer_dispatch::dispatch_builtin_buffer_body(addr, method, args, false)
+}
+
 pub(super) extern "C" fn u8_to_base64_thunk(
     _c: *const crate::closure::ClosureHeader,
     this: crate::closure::JsThis,
@@ -1592,11 +1608,7 @@ pub(super) extern "C" fn u8_to_base64_thunk(
         );
     }
 
-    unsafe {
-        let addr = uint8_receiver_or_throw(this, "toBase64");
-        let args = [opts];
-        super::dispatch_buffer_method(addr, "toBase64", args.as_ptr(), args.len())
-    }
+    unsafe { uint8_codec_body(this, "toBase64", &[opts]) }
 }
 
 pub(super) extern "C" fn u8_to_hex_thunk(
@@ -1615,10 +1627,7 @@ pub(super) extern "C" fn u8_to_hex_thunk(
         );
     }
 
-    unsafe {
-        let addr = uint8_receiver_or_throw(this, "toHex");
-        super::dispatch_buffer_method(addr, "toHex", std::ptr::null(), 0)
-    }
+    unsafe { uint8_codec_body(this, "toHex", &[]) }
 }
 
 pub(super) extern "C" fn u8_set_from_base64_thunk(
@@ -1637,11 +1646,7 @@ pub(super) extern "C" fn u8_set_from_base64_thunk(
         );
     }
 
-    unsafe {
-        let addr = uint8_receiver_or_throw(this, "setFromBase64");
-        let args = [str_arg, opts];
-        super::dispatch_buffer_method(addr, "setFromBase64", args.as_ptr(), args.len())
-    }
+    unsafe { uint8_codec_body(this, "setFromBase64", &[str_arg, opts]) }
 }
 
 pub(super) extern "C" fn u8_set_from_hex_thunk(
@@ -1660,11 +1665,7 @@ pub(super) extern "C" fn u8_set_from_hex_thunk(
         );
     }
 
-    unsafe {
-        let addr = uint8_receiver_or_throw(this, "setFromHex");
-        let args = [str_arg];
-        super::dispatch_buffer_method(addr, "setFromHex", args.as_ptr(), args.len())
-    }
+    unsafe { uint8_codec_body(this, "setFromHex", &[str_arg]) }
 }
 
 /// Install the Uint8Array-only base64/hex methods as readable own methods on the
@@ -1673,6 +1674,9 @@ pub(super) extern "C" fn u8_set_from_hex_thunk(
 /// arity is widened to 3 (the uniform native thunk signature) so omitted trailing
 /// arguments are padded with `undefined` instead of reading unset register slots
 /// — the same convention `install_typed_array_proto_methods` uses.
+/// The rows: an option is a [[Get]] (a getter runs) whose value is compared or
+/// tested for truth, never converted; the text argument is a string or a
+/// TypeError.
 /// `fill`: the prototype is born on `UINT8_ARRAY_PROTOTYPE` (R-DECL-FILL), and
 /// each method is filled into its declared slot (`ta_kind_pos`) instead.
 pub(super) fn install_uint8array_base64_hex_proto_methods(
@@ -1685,22 +1689,22 @@ pub(super) fn install_uint8array_base64_hex_proto_methods(
     let methods: &[(&str, *const crate::closure::JsFunctionInfo, u32)] = &[
         (
             "toBase64",
-            fn_info!(#[realm(Uint8Array.prototype.toBase64, spec = {length = 0}, emit = metadata(realm_uint8array_prototype_tobase64_metadata))] export crate::object::typed_array_proto_thunks::u8_to_base64_thunk, 3; with_declared(3), with_flags(FN_BUILTIN)),
+            fn_info!(#[realm(Uint8Array.prototype.toBase64, effects = { reads(field(arg(0), alphabet)); reads(field(arg(0), omitPadding)); returns(prim(str)) }, spec = {length = 0}, emit = metadata(realm_uint8array_prototype_tobase64_metadata))] export crate::object::typed_array_proto_thunks::u8_to_base64_thunk, 3; with_declared(3), with_flags(FN_BUILTIN)),
             realm_uint8array_prototype_tobase64_metadata!(length),
         ),
         (
             "setFromBase64",
-            fn_info!(#[realm(Uint8Array.prototype.setFromBase64, spec = {length = 1}, emit = metadata(realm_uint8array_prototype_setfrombase64_metadata))] export crate::object::typed_array_proto_thunks::u8_set_from_base64_thunk, 3; with_declared(3), with_flags(FN_BUILTIN)),
+            fn_info!(#[realm(Uint8Array.prototype.setFromBase64, effects = { reads(field(arg(1), alphabet)); reads(field(arg(1), lastChunkHandling)); stores_bytes(this); stores(fresh); returns(fresh(Object.prototype, fields = {read: prim(num), written: prim(num)})) }, spec = {length = 1}, emit = metadata(realm_uint8array_prototype_setfrombase64_metadata))] export crate::object::typed_array_proto_thunks::u8_set_from_base64_thunk, 3; with_declared(3), with_flags(FN_BUILTIN)),
             realm_uint8array_prototype_setfrombase64_metadata!(length),
         ),
         (
             "toHex",
-            fn_info!(#[realm(Uint8Array.prototype.toHex, spec = {length = 0}, emit = metadata(realm_uint8array_prototype_tohex_metadata))] export crate::object::typed_array_proto_thunks::u8_to_hex_thunk, 3; with_declared(3), with_flags(FN_BUILTIN)),
+            fn_info!(#[realm(Uint8Array.prototype.toHex, effects = { returns(prim(str)) }, spec = {length = 0}, emit = metadata(realm_uint8array_prototype_tohex_metadata))] export crate::object::typed_array_proto_thunks::u8_to_hex_thunk, 3; with_declared(3), with_flags(FN_BUILTIN)),
             realm_uint8array_prototype_tohex_metadata!(length),
         ),
         (
             "setFromHex",
-            fn_info!(#[realm(Uint8Array.prototype.setFromHex, spec = {length = 1}, emit = metadata(realm_uint8array_prototype_setfromhex_metadata))] export crate::object::typed_array_proto_thunks::u8_set_from_hex_thunk, 3; with_declared(3), with_flags(FN_BUILTIN)),
+            fn_info!(#[realm(Uint8Array.prototype.setFromHex, effects = { stores_bytes(this); stores(fresh); returns(fresh(Object.prototype, fields = {read: prim(num), written: prim(num)})) }, spec = {length = 1}, emit = metadata(realm_uint8array_prototype_setfromhex_metadata))] export crate::object::typed_array_proto_thunks::u8_set_from_hex_thunk, 3; with_declared(3), with_flags(FN_BUILTIN)),
             realm_uint8array_prototype_setfromhex_metadata!(length),
         ),
     ];

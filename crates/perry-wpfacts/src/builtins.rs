@@ -25,6 +25,7 @@ pub(crate) use global_copy::{global_copy_declared, global_own_copy, global_token
 mod builtin_resolver;
 mod intrinsic;
 mod loads;
+pub(crate) use loads::typed_array_chain_absent;
 pub(crate) mod members;
 mod methods;
 mod namespace_calls;
@@ -64,8 +65,8 @@ pub use call_effects::dynamic_code::{
     async_hook_may_run, async_resource, interpreted_code_runs, set_dyn_eval,
 };
 pub(crate) use call_effects::dynamic_code::{
-    drain_ns_pair_replay, dynamic_function, function_ctor_runs_code, indirect_eval,
-    interp_replaced_pair_call,
+    drain_ns_pair_replay, dynamic_function, dynamic_function_ctor, function_ctor_call,
+    function_ctor_runs_code, indirect_eval, interp_replaced_pair_call,
 };
 pub(crate) use call_effects::host_events::{
     host_report_readers, is_worker_constructor, worker_construct, worker_filename, worker_host,
@@ -225,7 +226,8 @@ pub(crate) use proto_chain::own_props::{
 };
 use proto_chain::seeds::seed_family;
 pub(crate) use proto_chain::seeds::{
-    born_with_function_proto, declared_proto, intrinsic_proto_seeds, stand_in_proto_value,
+    born_with_function_proto, declared_proto, fn_kind_proto, intrinsic_proto_seeds,
+    stand_in_proto_value,
 };
 pub use undeclared::{
     builtin_function, declared_data_global, global_object, global_store_escapes, native_may_be,

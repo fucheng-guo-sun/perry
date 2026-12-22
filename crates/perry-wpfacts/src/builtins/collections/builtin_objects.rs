@@ -127,17 +127,38 @@ pub(in crate::builtins) fn bobj_method(
             }
             ret_tok(m, call, t);
         }
+        ("Collection", Some(n @ ("getOrInsert" | "getOrInsertComputed")))
+            if matches!(kind, "Map" | "WeakMap") =>
+        {
+            use crate::builtins::object_statics::arg_or_undef;
+            let key = arg_or_undef(m, call, 0);
+            let key = maybe_absent(m, &c, key);
+            m.identity(key, IdentityRoute::Collection);
+            let arg = arg_or_undef(m, call, 1);
+            let value = if n == "getOrInsertComputed" {
+                cb_call(m, call, arg, ThisArg::Undef, vec![key], ArgList::Complete)
+            } else {
+                maybe_absent(m, &c, arg)
+            };
+            // Only the result of the callback enters the map on a miss.
+            // A hit can return any existing value, including undefined.
+            m.edge(key, elems);
+            m.edge(value, elems);
+            m.map_set(t, &[key, value], false);
+            let vals = m.map_vals(t);
+            m.edge(vals, c.ret);
+        }
         ("Collection", Some("get")) => {
             if let Some(&k) = c.arg(0) {
                 m.identity(k, IdentityRoute::Collection);
             }
             // A Map's or WeakMap's values, not its keys (24.1.3.6, 24.3.3.3;
-            // `solve/map_vals.rs`).
-            let vals = match kind {
-                "Map" | "WeakMap" => m.map_vals(t),
-                _ => elems,
-            };
-            m.edge(vals, c.ret);
+            // `solve/map_vals.rs`), per String constant key of a closed Map
+            // (R-MAP-GET-KEY).
+            match kind {
+                "Map" | "WeakMap" => m.map_get(t, c.arg(0).copied(), c.ret),
+                _ => m.edge(elems, c.ret),
+            }
             ret_prim(m, call, prim::UNDEF);
         }
         ("Collection", Some("has" | "delete")) => {
@@ -348,7 +369,6 @@ pub(in crate::builtins) fn bobj_method(
                     site: nested,
                     region: m.calls[call as usize].region,
                     fwd_of: None,
-                    top_recv: false,
                 },
                 move |m, tg, nested| {
                     m.cons(
@@ -525,6 +545,17 @@ pub(in crate::builtins) fn bobj_method(
             let e = effects::declared_at("Buffer.prototype", n).expect("declared");
             effects::run_native(m, e, t, call);
         }
+        // A method only `Uint8Array.prototype` holds (`toBase64`, `toHex`,
+        // `setFromBase64`, `setFromHex`), on a typed array or a Buffer: its
+        // declaration runs. A typed array's template does not keep its kind;
+        // on another kind the lookup is `undefined` and the call throws
+        // before any of it: the declaration is a superset.
+        ("TypedArray" | "Buffer", Some(n))
+            if effects::declared_at("Uint8Array.prototype", n).is_some() =>
+        {
+            let e = effects::declared_at("Uint8Array.prototype", n).expect("declared");
+            effects::run_native(m, e, t, call);
+        }
         // A key no object of the Buffer's chain holds: [[Get]] is
         // `undefined`, the call throws before its arguments are used
         // (10.1.8.1, 13.3.6.2 EvaluateCall, 7.3.14 Call), unless the
@@ -589,14 +620,20 @@ pub(in crate::builtins) fn bobj_method(
             // whatever the bytes and the byte order. Float and BigInt kinds
             // have none. A call that throws (offset out of range, detached
             // buffer) returns nothing.
-            let kind = dataview_int_range(n).filter(|_| get && !big).map(|(lo, hi)| {
-                let hi = if m.dv_kind_sabotage && n == "getUint8" { 127 } else { hi };
-                crate::model::Rg {
-                    num: crate::model::Iv::int(lo, hi),
-                    chr: crate::model::range::CHAR_ANY,
-                    frac: false,
-                }
-            });
+            let kind = dataview_int_range(n)
+                .filter(|_| get && !big)
+                .map(|(lo, hi)| {
+                    let hi = if m.dv_kind_sabotage && n == "getUint8" {
+                        127
+                    } else {
+                        hi
+                    };
+                    crate::model::Rg {
+                        num: crate::model::Iv::int(lo, hi),
+                        chr: crate::model::range::CHAR_ANY,
+                        frac: false,
+                    }
+                });
             let saved = match kind {
                 Some(rg) => m.cur_range.replace(rg),
                 None => m.cur_range,

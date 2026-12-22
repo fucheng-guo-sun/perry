@@ -7,6 +7,7 @@
 
 mod all_pointer_arrays;
 pub(crate) mod anon_key_adds;
+pub(crate) mod bigint64_locals;
 mod byte_read_key;
 #[cfg(test)]
 mod byte_read_key_tests;
@@ -128,7 +129,7 @@ pub(crate) use literal_method_home::literal_method_home_classes;
 pub(crate) use local_refs::{expr_contains_local_get, mark_all_candidate_refs_in_expr};
 pub(crate) use loop_pushed_arrays::{loop_pushed_arrays, PushedArrays};
 pub(crate) use mutation::{
-    body_contains_closure, flat_const_array_uses_are_read_only, has_any_mutation,
+    body_contains_closure, declares_local, flat_const_array_uses_are_read_only, has_any_mutation,
 };
 pub(crate) use number_by_construction::collect_number_by_construction_locals;
 pub(crate) use object_create_proto::{object_create_protos, ObjectCreateProtos};

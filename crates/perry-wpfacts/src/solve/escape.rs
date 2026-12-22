@@ -200,8 +200,7 @@ impl Model {
         // escape hands over nothing; reaching unknown program code (any
         // reason but a hand to foreign code), ⊤ may be it from then on.
         if self.is_native_value(t) {
-            if self.foreign_reason != Some(reason) && !self.foreign_call_reasons.contains(&reason)
-            {
+            if self.foreign_reason != Some(reason) && !self.foreign_call_reasons.contains(&reason) {
                 self.native_value_escapes();
             }
             return;
@@ -310,8 +309,8 @@ impl Model {
         // unit's code may call it; an unseen module is outside the closed
         // world. (R-GLOBAL, owner 2026-11-18: only program stores write a
         // global; interpreted code that runs writes any program global.)
-        if matches!(self.toks[t as usize], TokKind::Builtin(BuiltinNs::Function))
-            && (self.unit_mode || self.unseen_module_runs)
+        if (self.unit_mode || self.unseen_module_runs)
+            && crate::builtins::dynamic_function_ctor(self, t)
         {
             crate::builtins::interpreted_code_runs(self);
         }
@@ -1197,7 +1196,6 @@ impl Model {
             site: 0,
             region: self.esc_raise,
             fwd_of: None,
-            top_recv: false,
         });
         self.contract_new.insert(call);
         self.why_mint(call, None, u32::MAX);
@@ -1264,7 +1262,6 @@ impl Model {
             site: 0,
             region: self.esc_raise,
             fwd_of: None,
-            top_recv: false,
         });
         self.why_mint(call, Some(t), reason);
         self.construct(call, t);
@@ -1654,7 +1651,6 @@ impl Model {
                     site: 0,
                     region: self.esc_raise,
                     fwd_of: None,
-                    top_recv: false,
                 });
                 self.why_mint(call, Some(t), reason);
                 self.construct(call, t);
@@ -1713,7 +1709,6 @@ impl Model {
                     site: 0,
                     region: self.esc_raise,
                     fwd_of: None,
-                    top_recv: false,
                 });
                 self.why_mint(call, Some(t), reason);
                 self.call_tok(call, t, None);

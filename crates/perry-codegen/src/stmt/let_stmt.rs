@@ -40,6 +40,20 @@ pub(crate) fn lower_let(
             }
         }
     }
+    // R-U32-LANE: a `const` of an exact integer wider than int32 keeps the
+    // integer in an i64 slot beside its own.
+    if immutable {
+        if let Some(init) = init {
+            if crate::expr::exact_local::lower_let(ctx, id, name, init, ty, mutable)? {
+                return Ok(());
+            }
+        }
+    }
+    // R-INT-OR-MISS: a binding whose every write is an integer-or-miss node
+    // keeps the pair beside its own slot.
+    if crate::expr::int_or_miss::lower_let(ctx, id, name, init, ty, mutable)? {
+        return Ok(());
+    }
     // DYNP E13: a for-in desugar's keys binding; its begin call then takes a
     // bound slot, read by the desugar's `let __n = __keys.length`.
     if let Some(perry_hir::Expr::ForInKeys(recv)) = init {
@@ -135,7 +149,8 @@ pub(crate) fn lower_let(
             };
             if let Some(props) = bound {
                 let stable = ctx.option_stable_bindings.contains(&id);
-                ctx.option_object_locals.insert(id, props.filter(|_| stable));
+                ctx.option_object_locals
+                    .insert(id, props.filter(|_| stable));
             }
             // Structural allocation provenance, independent of annotations.
             // Do not recognize factories by a parameter name or first argument:
@@ -485,8 +500,7 @@ pub(crate) fn lower_let(
     // `LocalSet` would heap-allocate into the dummy while the reads kept
     // loading the field slots, which only the first copy wrote, so they read
     // `undefined`. The scalar paths below reuse the existing slots.
-    if local_is_bound(ctx, id) && !scalar_rebind(ctx, id, init)
-    {
+    if local_is_bound(ctx, id) && !scalar_rebind(ctx, id, init) {
         // A birth table already bore this declaration's closure and stored it
         // in the binding's scope slot (`closure_births`). Record what the
         // store records; the binding is a preallocated cell, so its type

@@ -432,6 +432,7 @@ fn a_proven_owner_binding_selects_the_inline_element_arm_without_owner_tests() {
                 exact_len: None,
                 fixed_len: None,
                 allocations: vec!["birth:a".into()],
+                named: false,
             },
         );
         let ir = binding_ir(Type::Any, facts);
@@ -483,6 +484,9 @@ mod ta_hold;
 
 #[path = "u8_miss_arm_tests.rs"]
 mod u8_miss_arm;
+
+#[path = "int_or_miss_tests.rs"]
+mod int_or_miss;
 
 #[path = "ta_store_lane_tests.rs"]
 mod ta_store_lane;

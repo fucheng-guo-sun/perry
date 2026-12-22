@@ -389,24 +389,9 @@ impl Model {
                     // via 13.3.3; 7.1.19): a String or a Symbol is itself,
                     // any other value (a Number, an object whose
                     // ToPrimitive runs) some String or Symbol, never the
-                    // Number the program wrote (rule R-NUM-KEY).
-                    let k = self.node_l("proxy-delete-key");
-                    self.cons(
-                        idx,
-                        Cons::TypeIs {
-                            mask: prim::STR | prim::SYMBOL,
-                            dst: k,
-                        },
-                    );
-                    let other = self.proxy_key_arg(Key::any(), idx);
-                    self.cons(
-                        idx,
-                        Cons::Guard {
-                            test: crate::model::guard::NOT_STR,
-                            from: other,
-                            dst: k,
-                        },
-                    );
+                    // Number the program wrote (rule R-NUM-KEY; a Number's
+                    // text, rule PX-KEY-NUM: `proxy_key_arg`).
+                    let k = self.proxy_key_arg(Key::any(), idx);
                     self.proxy_trap(p, "deleteProperty", Some(Key::any()), vec![t, k], ret);
                     self.proxy_inv(p, Some((Key::any(), idx)), true);
                     self.cons(t, Cons::DeleteIdx { idx, reason });
@@ -979,6 +964,11 @@ impl Model {
                 let target = self.proxies[p as usize].target;
                 self.cons(target, *c);
             }
+            // The merged descriptor reads the Proxy (`OwnDescriptor` above).
+            Cons::OwnDescs { .. } => {
+                let t = self.tok(TokKind::Proxy(p));
+                self.apply_inner(n, c, Tokens::Slice(&[t]), 0);
+            }
             // Rule PXOWN: CopyDataProperties( target, p, excluded ) (7.3.25:
             // `{ ...p }`, object rest; Object.assign 20.1.2.1 the same reads):
             // p.[[OwnPropertyKeys]]() (`ownKeys`), p.[[GetOwnProperty]]( k )
@@ -1116,13 +1106,22 @@ impl Model {
                     },
                 );
             }
-            // IterSelf (R-ITER-SELF): GetIterator of a Proxy reads
-            // `@@iterator` through its get trap; the Proxy is kept as its
-            // own iterator whatever the trap gives (no Proxy is excluded
-            // from the self-step).
+            // IterSelf: rule PX-ITER-SELF. GetIterator never steps a Proxy
+            // as its own iterator. ECMA-262 7.4.3 / 7.4.2 make the record's
+            // [[Iterator]] the result of Call( GetMethod( p, @@iterator ), p )
+            // and read `next` off that result (7.4.2 step 3), never off the
+            // Proxy; a missing or non-callable method throws a TypeError. The
+            // runtime does the same (`js_get_iterator` sends a Proxy past the
+            // array arm to `get_iterator_from_method` and throws when it finds
+            // no method). The method's [[Get]] (the get trap and the forward)
+            // and its call with `this` = p are the iteration's own model
+            // (`iterate_with`), so this arm adds nothing. The array arm of a
+            // record never sees a Proxy either (`array_arm_may_see`).
             Cons::IterSelf { dst } => {
-                let t = self.tok(TokKind::Proxy(p));
-                self.add_tok(dst, t);
+                if self.px_iter_self_sabotage {
+                    let t = self.tok(TokKind::Proxy(p));
+                    self.add_tok(dst, t);
+                }
             }
             // ProtoKey: `E.prototype.key` with E the Proxy is
             // Get( Get( E, "prototype" ), key ): p.[[Get]]( "prototype", p )
@@ -1308,6 +1307,9 @@ impl Model {
             | Cons::SuperCtor { .. }
             | Cons::SuperCtorParent { .. }
             | Cons::ThisFrom { .. }
+            // R-MAP-GET-KEY: a Proxy key is compared by identity
+            // (SameValueZero); no internal method of it runs.
+            | Cons::MapKeyed { .. }
             | Cons::ViewedBuffer { .. } => {
                 let t = self.tok(TokKind::Proxy(p));
                 match c.proxy_operand() {

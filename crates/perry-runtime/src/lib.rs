@@ -126,6 +126,10 @@ macro_rules! cteval_callee {
 // scope for every module below it. See its module docs for #7672.
 #[macro_use]
 pub mod per_test_global;
+/// The realm declaration guard, for this crate's tests and for test crates
+/// that link providers of its hooks.
+#[cfg(any(test, feature = "declaration-guard"))]
+pub mod declaration_guard;
 #[cfg(test)]
 pub(crate) mod test_isolation;
 
@@ -138,6 +142,14 @@ pub mod agent;
 mod agent_dispatch_tests;
 pub mod agent_ptrs;
 pub mod agent_state;
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    feature = "alloc-mimalloc",
+    not(feature = "alloc-census"),
+    not(sanitize = "address")
+))]
+mod alloc_arena_tests;
 #[cfg(feature = "alloc-census")]
 pub mod alloc_census;
 #[cfg(all(
@@ -148,14 +160,6 @@ pub mod alloc_census;
     not(feature = "alloc-census")
 ))]
 mod alloc_tls_tests;
-#[cfg(all(
-    test,
-    target_pointer_width = "64",
-    feature = "alloc-mimalloc",
-    not(feature = "alloc-census"),
-    not(sanitize = "address")
-))]
-mod alloc_arena_tests;
 /// An embedder's dump of the Rust-heap allocation census (`PERRY_ALLOC_CENSUS`):
 /// under an external GC host, Perry's own GC census (which dumps it) never runs.
 /// Returns 1 when the census is compiled in (it then appends one document if
@@ -186,6 +190,7 @@ pub mod async_context;
 pub mod async_hooks;
 pub mod async_local_storage;
 pub mod atomics;
+mod atomics_cell;
 pub mod atomics_futex;
 pub mod bigint;
 mod bigint_coerce;
@@ -481,6 +486,7 @@ pub mod stdlib_stubs;
 pub mod stub_diag;
 pub mod thread;
 pub mod tls;
+pub mod tools;
 /// TTY support (#347 Phase 3): tty.isatty, process.std{in,out,err}.isTTY,
 /// process.stdout.columns/.rows, SIGWINCH 'resize' event handler. Lives
 /// in runtime (not stdlib) because it's a thin libc wrapper with no

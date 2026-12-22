@@ -833,6 +833,21 @@ impl Model {
         v
     }
 
+    /// Rule PX-KEY-NUM: the Strings ToPropertyKey of a Number gives
+    /// (ECMA-262 7.1.19, 6.1.6.1.20 Number::toString), as one set: the
+    /// entries `number_key_atoms`. A computed key holding it reads by the
+    /// entries' shapes (`key_entry_shapes`): the elements and numeric
+    /// names, no member name of an intrinsic prototype; an equality with a
+    /// constant no entry spells is false (`strs_can_spell`). Born at run
+    /// time (`run_born`).
+    pub(crate) fn number_key_strs(&mut self) -> StrSet {
+        let mut v = self.number_key_atoms();
+        v.sort_unstable();
+        v.dedup();
+        let set = self.str_set(&v);
+        self.run_born(set)
+    }
+
     /// Rule EK-ENTRY: the String entries that spell exactly the keys the
     /// computed-key shape `s` admits (`model/key_shape.rs`): an exact name
     /// itself, glob `p*` its prefix entry, `*s` its suffix entry, `*c*` its
@@ -1409,6 +1424,84 @@ impl Model {
         self.text_set(texts)
     }
 
+    /// Rule R-KEY-CONCAT, ECMA-262 13.15.3 step 1.c (a String operand makes
+    /// `+` the concatenation of both ToStrings), 7.1.17 (ToString of a
+    /// String is itself) and 7.1.19 (ToPropertyKey of a String is itself):
+    /// for a sum whose value is a computed member key (`key`, marked at
+    /// generation: `Gen::key_expr`), `c + x` and `x + c` with `c` one String
+    /// program literal and every value of `x` a String constant (literal
+    /// or rule-made; no entry, no other type) is exactly `{c + t | t in x}`.
+    /// No M5b bound: a key's value meets ToPropertyKey only, so it never
+    /// feeds a sum again except through key enumeration, where R-CONCAT's
+    /// product limit (`PLUS_PREFIXES_K`, checked here too) ends the solve.
+    /// Any other sum, or operand, takes `plus_strs` (today's path).
+    pub(crate) fn plus_strs_at(
+        &mut self,
+        l: NodeId,
+        r: NodeId,
+        nested: [bool; 2],
+        key: bool,
+    ) -> (StrSet, bool) {
+        if key && !self.finite_fallback {
+            if let Some(s) = self.plus_key_concat(l, r) {
+                if self.key_concat_sabotage && s != STRS_NONE {
+                    let wrong = self.atom("wrong-key");
+                    return (self.str_set(&[wrong]), false);
+                }
+                return (s, false);
+            }
+        }
+        self.plus_strs(l, r, nested)
+    }
+
+    /// `plus_strs_at`'s exact set, `None` when the sum is not `c + x` /
+    /// `x + c` of that form.
+    fn plus_key_concat(&mut self, l: NodeId, r: NodeId) -> Option<StrSet> {
+        let string_only = |m: &Self, n: NodeId| {
+            let x = &m.nodes[n as usize];
+            x.prim == prim::STR && x.pts.is_empty() && x.strs >= STRS_SET0
+        };
+        let literal = |m: &Self, n: NodeId| -> Option<Atom> {
+            if !string_only(m, n) {
+                return None;
+            }
+            match *m.str_atoms(m.nodes[n as usize].strs) {
+                [a] if !m.atom_is_mark(a)
+                    && m.atom_span(a).is_none()
+                    && m.str_literals.contains_key(&a) =>
+                {
+                    Some(a)
+                }
+                _ => None,
+            }
+        };
+        let (c, x, c_left) = match (literal(self, l), literal(self, r)) {
+            (Some(c), _) => (c, r, true),
+            (None, Some(c)) => (c, l, false),
+            (None, None) => return None,
+        };
+        if !string_only(self, x) {
+            return None;
+        }
+        // Every value of `x` a String constant: its texts, no M5b bound.
+        let xt = self.named_texts(x, false)?;
+        if xt.len() > PLUS_PREFIXES_K {
+            return None;
+        }
+        let c = self.atoms[c as usize].clone();
+        let texts: Vec<String> = xt
+            .iter()
+            .map(|(t, _)| {
+                if c_left {
+                    format!("{c}{t}")
+                } else {
+                    format!("{t}{c}")
+                }
+            })
+            .collect();
+        self.text_set(texts)
+    }
+
     /// Rule M3, ECMA-262 13.15.3: the strings `l + r` may be. A String left
     /// operand `c` (a constant) gives strings that start with `c` followed
     /// by ToString of `r`: `c + d` for each constant or known prefix `d` of
@@ -1419,12 +1512,7 @@ impl Model {
     ///
     /// `.1`: the result used a text that holds only while no unknown code
     /// exists (rule M8's builtin-function form, `excl_parts`).
-    pub(crate) fn plus_strs(
-        &mut self,
-        l: NodeId,
-        r: NodeId,
-        nested: [bool; 2],
-    ) -> (StrSet, bool) {
+    pub(crate) fn plus_strs(&mut self, l: NodeId, r: NodeId, nested: [bool; 2]) -> (StrSet, bool) {
         if self.finite_fallback {
             let empty = [l, r].into_iter().any(|n| {
                 let v = &self.nodes[n as usize];
@@ -1432,7 +1520,10 @@ impl Model {
             });
             return (if empty { STRS_NONE } else { STRS_ALL }, false);
         }
-        if let Some(s) = self.plus_const(l, r).or_else(|| self.plus_named(l, r, nested)) {
+        if let Some(s) = self
+            .plus_const(l, r)
+            .or_else(|| self.plus_named(l, r, nested))
+        {
             if self.concat_sabotage && nested.contains(&true) && s != STRS_NONE {
                 let wrong = self.atom("wrong-concat");
                 return (self.str_set(&[wrong]), false);

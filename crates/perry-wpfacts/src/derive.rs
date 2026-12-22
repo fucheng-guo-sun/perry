@@ -27,6 +27,7 @@ use absence::{
     object_proto_unwritten, own_data_or_absent, own_data_or_absent_tok, prim_absent,
 };
 pub(crate) use callee::namespace_callee;
+pub(crate) use callee::ns_binding;
 use callee::{body_name, callee_set, intrinsic_callee, ns_call_binding, ns_export};
 use closed_methods::closed_methods;
 pub use closed_methods::ClassTarget;
@@ -57,7 +58,10 @@ use crate::model::*;
 use crate::pts::{FxHashMap, FxHashSet};
 use crate::r#gen::Gen;
 
-pub(crate) fn derive(g: &mut Gen, laps: &mut crate::laps::Laps) -> (Vec<TemplateFacts>, Vec<SiteFacts>) {
+pub(crate) fn derive(
+    g: &mut Gen,
+    laps: &mut crate::laps::Laps,
+) -> (Vec<TemplateFacts>, Vec<SiteFacts>) {
     let m = &mut g.m;
     // A program-wide kill only for what the compiled program itself does:
     // an accessor it installs on `Object.prototype` (E23, any key). Dynamic

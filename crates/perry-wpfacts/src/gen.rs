@@ -391,8 +391,7 @@ pub struct Gen<'a> {
     pub sum_guard_on: bool,
     /// Rule R-SUM-GUARD: per module, the bindings its top-level body
     /// declares (`Gen::module_bindings`).
-    pub(crate) module_lets:
-        crate::pts::FxHashMap<u32, std::rc::Rc<crate::pts::FxHashSet<u32>>>,
+    pub(crate) module_lets: crate::pts::FxHashMap<u32, std::rc::Rc<crate::pts::FxHashSet<u32>>>,
     /// Negative control (`PERRY_FACTS_SABOTAGE=cellguard`): a cell
     /// narrowing never ends (it narrows past calls).
     pub cell_guard_sabotage: bool,
@@ -524,8 +523,13 @@ pub struct Gen<'a> {
     /// Negative control `nativeexport`: an import of a body-less extern
     /// binds nothing (the pre-NATRET1 empty callee), `link_exports`.
     pub native_export_sabotage: bool,
+    /// `PERRY_FACTS_SABOTAGE=nsvarearly` (negative control): rule
+    /// R-NS-VAR-EARLY (`link_exports`) gives no export its `undefined`.
+    pub ns_var_early_sabotage: bool,
     /// Negative control `extresult` (`Gen::native_call`).
     pub ext_result_sabotage: bool,
+    /// Negative control `extbytes` (`native_call`).
+    pub ext_bytes_sabotage: bool,
     /// Negative control `uirow`: a perry/ui callback is called with no
     /// arguments (R-UI-ROW).
     pub ui_row_sabotage: bool,
@@ -609,6 +613,10 @@ pub struct Gen<'a> {
     /// 13.4 `++`/`--`): its value meets ToPrimitive / ToNumeric only and
     /// is held by nothing after the operator. Taken by `expr`.
     pub conv_operand: bool,
+    /// Rule R-KEY-CONCAT: the address of the `+` (or template part) whose
+    /// value is directly a computed member key (`Gen::key_expr`), or of a
+    /// direct sum operand of one; 0 = none. Taken by the `+` it names.
+    pub(crate) key_sum: usize,
     /// R-DV-READONLY: the `.buffer` read node (and its offset) of the
     /// `new DataView` being generated (`gen_expr/classes/construct.rs`).
     pub(crate) dv_buf_arg: Option<(NodeId, u32)>,
@@ -1161,7 +1169,9 @@ impl<'a> Gen<'a> {
             dynimport_sabotage: false,
             chain_call_sabotage: false,
             native_export_sabotage: false,
+            ns_var_early_sabotage: false,
             ext_result_sabotage: false,
+            ext_bytes_sabotage: false,
             ui_row_sabotage: false,
             ui_stack_sabotage: false,
             ui_shape_sabotage: false,
@@ -1186,6 +1196,7 @@ impl<'a> Gen<'a> {
             trip_caps: Default::default(),
             zs_ok: false,
             conv_operand: false,
+            key_sum: 0,
             dv_buf_arg: None,
             set_checked: false,
             conv_here: false,

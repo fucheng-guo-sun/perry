@@ -557,6 +557,10 @@ pub struct IndexedOwner {
     /// `exact_len`: that is the birth length, which a detach drops to 0.
     pub fixed_len: Option<u32>,
     pub allocations: Vec<String>,
+    /// Rule R-SEAL-NAME: a value was written under a name no object on its
+    /// chain declares (`Model::seal_named`). The seal holds, but a store
+    /// under a primitive key may run a setter of that name: no quiet store.
+    pub named: bool,
 }
 
 /// Only real stores revoke the metadata contract. Native reads may seed
@@ -565,6 +569,12 @@ pub(crate) fn owner_metadata_written(m: &Model, tm: u32) -> bool {
     let numeric_key = |site: &u32| {
         // A fill push (`push_fills`) stores an element, nothing else.
         m.push_fill_sites.contains_key(site)
+            // Rule R-SEAL-NAME: every application of the site on the
+            // template was under a number-only key (rule NUMAPP,
+            // `any_writer_objs` bit 8 clear). The `undefined`, `null` and
+            // Boolean members of its key are named stores of their own
+            // (`apply_indexed`), judged by name (`Model::seal_name`).
+            || m.any_writer_objs.get(&(tm, *site)).is_some_and(|&b| b & 8 == 0)
             || m.stores[*site as usize].key_value.is_some_and(|n| {
                 let n = &m.nodes[n as usize];
                 n.prim == crate::model::prim::NUM
@@ -604,7 +614,7 @@ pub(crate) fn sealed_owner(m: &Model, t: u32) -> Option<(u32, u8)> {
     let TokKind::Obj(tm, _) = m.toks[t as usize] else {
         return None;
     };
-    if m.hard.contains_key(&t) || m.escaped.contains_key(&t) {
+    if (m.hard.contains_key(&t) || m.escaped.contains_key(&t)) && !m.seal_setter_sabotage(t) {
         return None;
     }
     if let Some(n) = m.ta_birth_input.get(&tm) {
@@ -764,8 +774,10 @@ fn indexed_owner(g: &Gen, nodes: &[NodeId]) -> Option<IndexedOwner> {
             (len, exact_len, fixed_len) = (k, Some(k), Some(k));
         }
         let d = m.tmpls[tm as usize].display.clone();
+        let named = m.seal_named.contains(&tm);
         match &mut out {
             Some(o) if o.kind == kind => {
+                o.named |= named;
                 o.min_len = o.min_len.min(len);
                 if o.exact_len != exact_len {
                     o.exact_len = None;
@@ -784,6 +796,7 @@ fn indexed_owner(g: &Gen, nodes: &[NodeId]) -> Option<IndexedOwner> {
                     exact_len,
                     fixed_len,
                     allocations: vec![d],
+                    named,
                 })
             }
         }
@@ -904,6 +917,11 @@ pub struct ModuleBindings {
     /// Sorted.
     pub method_sites: Vec<(perry_hir::folded_call::Site, String, u16)>,
     pub quiet_elements: Vec<u32>,
+    /// Every possible key at this element write is primitive and cannot
+    /// dispatch a setter or trap on the typed receiver. RHS coercion is separate.
+    pub quiet_ta_store_keys: Vec<u32>,
+    /// Canonical numeric keys only. A quiet expando still stores the original RHS.
+    pub numeric_ta_store_keys: Vec<u32>,
     /// Typed-array element sites (`ta_elements`, R-TA-SITE): by
     /// `element_offset`, the one owner kind every receiver value has at
     /// every copy, with bit `ta_elements::NULLISH` when the receiver may
@@ -1506,7 +1524,8 @@ pub(crate) fn rep_probe(g: &Gen) -> Vec<String> {
             // R-KEY-INTEGRAL: a Number binding the solve leaves a double
             // whose interval still says "an integer, finite".
             if b.rep == Rep::F64
-                && b.int_range.is_some_and(|(lo, hi)| lo < -(1 << 53) || hi > 1 << 53)
+                && b.int_range
+                    .is_some_and(|(lo, hi)| lo < -(1 << 53) || hi > 1 << 53)
             {
                 out.push(format!("# integral module={mi} local={id} range={range}"));
             }

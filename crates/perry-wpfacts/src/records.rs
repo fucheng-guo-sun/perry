@@ -229,6 +229,9 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
     match c {
         // `k in o` (no flow; before PROXY2 it made no constraint at all).
         Cons::HasProp { .. } | Cons::Detached => Allowed,
+        // R-MAP-GET-KEY: a record as a Map key is compared by identity
+        // (`Cons::Identity` decides); its fields are not read.
+        Cons::MapKeyed { .. } => Allowed,
         // FB-WALK-SITE: copies nothing; the site edges it makes are edges.
         Cons::WalkLive => Allowed,
         // The site node of an eval-like source holds the global object only.
@@ -421,6 +424,7 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         | Cons::OwnValues { .. }
         | Cons::OwnKeys { .. }
         | Cons::OwnNames { .. }
+        | Cons::OwnDescs { .. }
         | Cons::OwnDescriptor { .. } => Reject(R5Iterate(c.kind_name().into())),
         // Accessors.
         Cons::Accessor { .. }
@@ -1737,8 +1741,7 @@ impl<'a, 'g> Scan<'a, 'g> {
                 }
                 if why.is_none() {
                     // One body, every instance copy: the same representation.
-                    let sibs = std::iter::once(orig)
-                        .chain(self.g.copies.of(orig).iter().copied());
+                    let sibs = std::iter::once(orig).chain(self.g.copies.of(orig).iter().copied());
                     for s in sibs {
                         let sn = &m.nodes[s as usize];
                         if s == n || (sn.pts.is_empty() && sn.prim == 0) {

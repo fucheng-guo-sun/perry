@@ -32,8 +32,8 @@ mod demand;
 pub mod derive;
 mod diagnostics;
 mod dump;
+mod dv_watch;
 mod element_floors;
-pub mod zero_absorbs;
 mod element_keys;
 pub mod family_reach;
 pub mod field_read_calls;
@@ -52,8 +52,8 @@ mod hold_ledger;
 pub mod host;
 mod imported_consts;
 mod k3_census;
-mod ledger;
 mod laps;
+mod ledger;
 pub mod list_caps;
 mod member_ops;
 mod method_sites;
@@ -71,20 +71,20 @@ mod rest_fields;
 mod rooted;
 mod shadow_writes;
 mod site_reps;
-mod dv_watch;
 mod ta_elements;
-mod typeof_kinds;
 mod ta_protos;
 mod ta_slice;
+mod typeof_kinds;
+pub mod zero_absorbs;
 pub use shadow_writes::{ShadowLists, ShadowWrites};
+mod int_webs;
 pub mod signatures;
 mod solve;
 mod summary;
 #[cfg(test)]
 mod tests;
-pub mod topstop;
 mod toint_uses;
-mod int_webs;
+pub mod topstop;
 pub use int_webs::IntCosts;
 mod trunc_locals;
 mod units;
@@ -101,8 +101,8 @@ pub use derive::native_calls::{
     url_getter_reads_of,
 };
 pub use derive::{
-    Access, ClassTarget, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts, KindFact,
-    ReceiverValue, SiteFacts, TemplateFacts, Verdict,
+    Access, ClassTarget, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts,
+    KindFact, ReceiverValue, SiteFacts, TemplateFacts, Verdict,
 };
 pub use family_reach::{FamilyReach, FamilyVerdict, NativeDispatch};
 pub use field_read_calls::{FieldReadCall, FieldReadDefault};
@@ -123,7 +123,9 @@ pub(crate) const PROGRAM_GLOBAL_KEY: &str = "\u{1}prog";
 
 mod native_abi;
 pub use native_abi::NativeExterns;
-pub use perry_api_manifest::{NativeParam, NativePayload, NativeResult, NativeSignature};
+pub use perry_api_manifest::{
+    NativeParam, NativePayload, NativeRejection, NativeResult, NativeSignature,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct FactsConfig {
@@ -652,12 +654,16 @@ fn generate<'a>(
     g.dynimport_sabotage = cfg.sabotage.as_deref() == Some("dynimport");
     g.chain_call_sabotage = cfg.sabotage.as_deref() == Some("chaincall");
     g.native_export_sabotage = cfg.sabotage.as_deref() == Some("nativeexport");
+    g.ns_var_early_sabotage = cfg.sabotage.as_deref() == Some("nsvarearly");
     g.ext_result_sabotage = cfg.sabotage.as_deref() == Some("extresult");
+    g.ext_bytes_sabotage = cfg.sabotage.as_deref() == Some("extbytes");
     g.ui_row_sabotage = cfg.sabotage.as_deref() == Some("uirow");
     g.ui_stack_sabotage = cfg.sabotage.as_deref() == Some("uistack");
     g.ui_shape_sabotage = cfg.sabotage.as_deref() == Some("uishape");
     g.m.ext_callee_sabotage = cfg.sabotage.as_deref() == Some("extcallee");
     g.m.nb_truthy_sabotage = cfg.sabotage.as_deref() == Some("nbtruthy");
+    g.m.px_iter_self_sabotage = cfg.sabotage.as_deref() == Some("px_iter_self");
+    g.m.px_key_num_sabotage = cfg.sabotage.as_deref() == Some("px_key_num");
     g.sitew_sabotage = cfg.sabotage.as_deref() == Some("sitew-accessor");
     g.exportskey_sabotage = cfg.sabotage.as_deref() == Some("exportskey-guard");
     if let Some(s) = g.m.stop_top.as_mut() {
@@ -670,6 +676,7 @@ fn generate<'a>(
     g.m.range_sabotage = cfg.sabotage.as_deref() == Some("range");
     g.m.rerun_sabotage = cfg.sabotage.as_deref() == Some("rerunlists");
     g.m.eq_presence_sabotage = cfg.sabotage.as_deref() == Some("eqpresence");
+    g.m.absent_key_sabotage = cfg.sabotage.as_deref() == Some("absentkey");
     g.m.prim_eq_sabotage = cfg.sabotage.as_deref() == Some("primeq");
     g.m.switch_total_sabotage = cfg.sabotage.as_deref() == Some("switchtotal");
     g.m.switch_total_off = std::env::var("PERRY_FACTS_SWITCH_TOTAL").as_deref() == Ok("0");
@@ -677,6 +684,7 @@ fn generate<'a>(
     g.m.process_ipc_sabotage = cfg.sabotage.as_deref() == Some("processipc");
     g.m.wl_order = cfg.wl_order.unwrap_or_else(crate::model::WlOrder::from_env);
     g.m.arr_len_sabotage = cfg.sabotage.as_deref() == Some("arrlen");
+    g.m.seal_name_sabotage = cfg.sabotage.as_deref() == Some("sealname");
     g.m.work_sabotage = cfg.sabotage.as_deref() == Some("work");
     g.m.assign_pairs_sabotage = cfg.sabotage.as_deref() == Some("assignpairs");
     g.m.elem_undef = !cfg.no_elem_undef;
@@ -691,13 +699,17 @@ fn generate<'a>(
     g.m.del_definite_sabotage = cfg.sabotage.as_deref() == Some("delkeydefinite");
     g.m.numkey_wrong = cfg.sabotage.as_deref() == Some("numkey-wrong");
     g.m.mapkeys_sabotage = cfg.sabotage.as_deref() == Some("mapkeys");
+    g.m.desckey_sabotage = cfg.sabotage.as_deref() == Some("desckey");
+    g.m.desckey_wrong = cfg.sabotage.as_deref() == Some("desckey-wrong");
     g.m.accrecv_sabotage = cfg.sabotage.as_deref() == Some("accrecv");
     g.m.thiscallable_sabotage = cfg.sabotage.as_deref() == Some("thiscallable");
     g.m.effectread_sabotage = cfg.sabotage.as_deref() == Some("effectread");
     g.m.concat_sabotage = cfg.sabotage.as_deref() == Some("concat");
+    g.m.key_concat_sabotage = cfg.sabotage.as_deref() == Some("keyconcat");
     g.m.mapkeys_wrong = cfg.sabotage.as_deref() == Some("mapkeys-wrong");
     g.m.dv_kind_sabotage = cfg.sabotage.as_deref() == Some("dvkind");
     g.m.symfor_sabotage = cfg.sabotage.as_deref() == Some("symfor");
+    g.m.fn_kind_sabotage = cfg.sabotage.as_deref() == Some("fnkindproto");
     g.m.ns_prim_call_sabotage = cfg.sabotage.as_deref() == Some("nsprimcall");
     g.m.ns_prim_call_wrong = cfg.sabotage.as_deref() == Some("nsprimcall-wrong");
     g.m.spread_key_sabotage = cfg.sabotage.as_deref() == Some("spreadkey");
@@ -725,16 +737,16 @@ fn generate<'a>(
         || std::env::var("PERRY_FACTS_CONSTSRC").is_ok_and(|v| v == "0");
     g.m.lazydst_off = cfg.sabotage.as_deref() == Some("lazydst")
         || std::env::var("PERRY_FACTS_LAZYDST").is_ok_and(|v| v == "0");
-    g.m.topcallee_off = cfg.sabotage.as_deref() == Some("topcallee")
-        || std::env::var("PERRY_FACTS_TOPCALLEE").is_ok_and(|v| v == "0");
     g.m.litpos_off = cfg.sabotage.as_deref() == Some("litpos")
         || std::env::var("PERRY_FACTS_LITPOS").is_ok_and(|v| v == "0");
     g.m.symdef_off = cfg.sabotage.as_deref() == Some("symdef")
         || std::env::var("PERRY_FACTS_SYMDEF").is_ok_and(|v| v == "0");
     g.m.obsbirth_off = matches!(cfg.sabotage.as_deref(), Some("obsbirth" | "sharedalone"))
         || std::env::var("PERRY_FACTS_OBS_BIRTH").is_ok_and(|v| v == "0");
-    g.m.obsall_off = matches!(cfg.sabotage.as_deref(), Some("obsall" | "obsbirth" | "sharedalone"))
-        || std::env::var("PERRY_FACTS_OBS_ALL").is_ok_and(|v| v == "0");
+    g.m.obsall_off = matches!(
+        cfg.sabotage.as_deref(),
+        Some("obsall" | "obsbirth" | "sharedalone")
+    ) || std::env::var("PERRY_FACTS_OBS_ALL").is_ok_and(|v| v == "0");
     g.m.mixed_key_sabotage = cfg.sabotage.as_deref() == Some("mixedkey");
     g.m.acc_bfn_sabotage = cfg.sabotage.as_deref() == Some("accbfn");
     g.m.groups_arg_sabotage = cfg.sabotage.as_deref() == Some("groupsarg");
@@ -792,6 +804,7 @@ fn generate<'a>(
     g.m.named_delete_sabotage = cfg.verify_facts && cfg.sabotage.as_deref() == Some("nameddelete");
     g.m.path_copy_sabotage = cfg.sabotage.as_deref() == Some("pathcopy");
     g.m.iter_record_sabotage = cfg.sabotage.as_deref() == Some("iterrecord");
+    g.m.using_dispose_sabotage = cfg.sabotage.as_deref() == Some("usingdispose");
     g.m.declined_sabotage = cfg.sabotage.as_deref() == Some("declined");
     g.m.feed_core_error_own(cfg.sabotage.as_deref() == Some("ceown"));
     g.m.chan_sabotage = cfg.sabotage.as_deref() == Some("nochan");
@@ -803,6 +816,7 @@ fn generate<'a>(
     g.m.named_lengths = named_lengths::enabled() && !cfg.unit;
     g.m.map_values = solve::map_vals::enabled();
     g.m.map_values_sabotage = cfg.sabotage.as_deref() == Some("mapvals");
+    g.m.map_get_key_sabotage = cfg.sabotage.as_deref() == Some("mapgetkey");
     booleans::configure(&mut g.m, cfg.sabotage.as_deref());
     g.m.rest_lane_sabotage = cfg.sabotage.as_deref() == Some("restlane");
     g.m.exact_rules = !cfg.no_exact_rules;
@@ -825,10 +839,10 @@ fn generate<'a>(
     g.arg_write_sabotage = cfg.sabotage.as_deref() == Some("assertw");
     g.cell_guard_on = std::env::var("PERRY_FACTS_CELL_GUARD").as_deref() != Ok("0");
     g.cell_guard_sabotage = cfg.sabotage.as_deref() == Some("cellguard");
-    g.sum_guard_on = g.cell_guard_on && std::env::var("PERRY_FACTS_SUM_GUARD").as_deref() != Ok("0");
+    g.sum_guard_on =
+        g.cell_guard_on && std::env::var("PERRY_FACTS_SUM_GUARD").as_deref() != Ok("0");
     g.int_ranges = !cfg.no_int_ranges;
-    g.m.len_u32 =
-        !cfg.no_int_ranges && std::env::var("PERRY_FACTS_LEN_U32").as_deref() != Ok("0");
+    g.m.len_u32 = !cfg.no_int_ranges && std::env::var("PERRY_FACTS_LEN_U32").as_deref() != Ok("0");
     g.arr_lengths = g.int_ranges && !cfg.no_array_lengths;
     g.guard_ranges = g.int_ranges && !cfg.no_guard_ranges;
     g.guard_presence = !cfg.no_guard_presence;
@@ -1285,8 +1299,16 @@ fn compute_act<'a>(
     let (mut g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms) = {
         let activation = act.as_ref().map(|a| a.on.len());
         let again = act.clone();
-        let (mut g, mut gen_ms, mut t1) =
-            generate(&sorted, cfg, published, view, act.take(), Hold::Once, t0, spent);
+        let (mut g, mut gen_ms, mut t1) = generate(
+            &sorted,
+            cfg,
+            published,
+            view,
+            act.take(),
+            Hold::Once,
+            t0,
+            spent,
+        );
         crate::diagnostics::keysnap_plan(&mut g);
         let activation =
             activation.map(|n| format!("active={n} functions={} rounds={rounds}", g.m.funcs.len()));
@@ -1299,7 +1321,16 @@ fn compute_act<'a>(
             spent = g.m.phase_work();
             drop(g);
             let t2 = std::time::Instant::now();
-            let (g2, _, t3) = generate(&sorted, cfg, published, view, again, Hold::Seeded(why), t2, spent);
+            let (g2, _, t3) = generate(
+                &sorted,
+                cfg,
+                published,
+                view,
+                again,
+                Hold::Seeded(why),
+                t2,
+                spent,
+            );
             g = g2;
             gen_ms += t3.duration_since(t2).as_secs_f64() * 1000.0;
             t1 = t3;
@@ -1544,12 +1575,11 @@ fn compute_act<'a>(
         zero_sign::solve(&mut g.m, &g.copies, cfg.diagnostics)
     };
     laps.lap("zero-sign");
-    let zero_sign_tolerated_elems = g
-        .m
-        .all_fields
-        .values()
-        .filter(|&&e| g.m.nodes[e as usize].zs_tol())
-        .count() as u32;
+    let zero_sign_tolerated_elems =
+        g.m.all_fields
+            .values()
+            .filter(|&&e| g.m.nodes[e as usize].zs_tol())
+            .count() as u32;
     let demand_first = demand::at_rest_demand();
     if demand_first && !g.m.aborted && g.int_ranges && demand::enabled() {
         demand::solve(&mut g.m, &g.copies);

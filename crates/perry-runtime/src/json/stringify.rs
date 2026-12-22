@@ -399,10 +399,11 @@ pub(crate) unsafe fn array_get_to_json(
     {
         Some(method) => method,
         None => {
-            // Keep the common array path allocation-free. The signature probe
-            // directly detects Object.prototype key changes; only a positive
-            // verdict pays for the full prototype lookup and key allocation.
-            if !super::stringify_tojson_probe::object_proto_may_have_to_json() {
+            // Keep the common array path allocation-free: only a chain that
+            // may hold `toJSON` pays for the full lookup and key allocation.
+            if !super::stringify_tojson_probe::array_chain_may_have_to_json(live(&recv_handle))
+                && !super::stringify_tojson_probe::object_proto_may_have_to_json()
+            {
                 return ToJson::Absent(live(&recv_handle));
             }
             match crate::object::array_prototype_property_value(
@@ -415,11 +416,9 @@ pub(crate) unsafe fn array_get_to_json(
         }
     };
     let method_bits = method.to_bits();
-    if (method_bits & 0xFFFF_0000_0000_0000) != POINTER_TAG {
-        return ToJson::Absent(live(&recv_handle));
-    }
-    let method_ptr = (method_bits & POINTER_MASK) as usize;
-    if !crate::closure::is_closure_ptr(method_ptr) {
+    if (method_bits & 0xFFFF_0000_0000_0000) != POINTER_TAG
+        || !crate::proxy::is_callable_function(method)
+    {
         return ToJson::Absent(live(&recv_handle));
     }
     // `toJSON(key)` receives the property key of this array value (#5909).
@@ -452,9 +451,10 @@ fn live_receiver(handle: &crate::gc::RuntimeHandle<'_>) -> *const u8 {
 /// Serialize the RESULT of a `toJSON` call. Per ECMA-262 §25.5.2.2, `toJSON`
 /// runs at most once per value: the returned value is then serialized as an
 /// ordinary object/array WITHOUT re-invoking `toJSON` on it (only its child
-/// properties get their own `toJSON` applied). When the result is an OBJECT
-/// *or* ARRAY we arm the one-shot `SUPPRESS_NEXT_TO_JSON` guard so the
-/// result's own probe (`object_get_to_json` / `array_get_to_json`) is
+/// properties get their own `toJSON` applied). When the result is an OBJECT,
+/// ARRAY or Error we arm the one-shot `SUPPRESS_NEXT_TO_JSON` guard so the
+/// result's own probe (`object_get_to_json` / `array_get_to_json`, or the
+/// Error walk's lookup) is
 /// skipped, then always disarm it afterward so a result that never reaches
 /// either probe (a plain `class_id == 0` literal with no own `toJSON` field)
 /// can't leak the flag onto an unrelated later object/array.
@@ -466,7 +466,9 @@ pub(crate) unsafe fn arm_to_json_result_guard(result: f64) {
     }
     if let Some(res_ptr) = extract_pointer(result.to_bits()) {
         let ty = gc_obj_type(res_ptr);
-        if (crate::gc_type_is_object!(ty) || crate::gc_type_is_array!(ty))
+        if (crate::gc_type_is_object!(ty)
+            || crate::gc_type_is_array!(ty)
+            || ty == crate::gc::GC_TYPE_ERROR)
             && !crate::buffer::is_registered_buffer(res_ptr as usize)
         {
             SUPPRESS_NEXT_TO_JSON.with(|c| c.set(true));

@@ -955,11 +955,6 @@ pub struct CallSite {
     /// root program call of a chain of forwards, so a forward that reaches a
     /// Proxy of the chain again joins that call's operation class.
     pub fwd_of: Option<CallId>,
-    /// Rule R-TOP-ARM (owner 2026-12-08 R-TOP-CALLEE, at every call path):
-    /// the receiver of this method call held ⊤, so the call's implicit
-    /// callee (`⊤.k` is ⊤) holds ⊤: from then on no site of the call runs a
-    /// builtin's native model (`Model::top_arm_skips`). Set by `Cons::MCall`.
-    pub top_recv: bool,
 }
 
 impl CallSite {
@@ -2186,8 +2181,8 @@ pub struct Model {
     /// −0 tolerance: spread argument arrays of calls whose callee observes
     /// its arguments: every element of every token they hold is observed.
     pub zs_spread: Vec<NodeId>,
-    /// Negative control (`PERRY_FACTS_SABOTAGE=zerosign`): a division's
-    /// operands are no sign-observing uses, a wrong classification the
+    /// Negative control (`PERRY_FACTS_SABOTAGE=zerosign`): the
+    /// operands of a division and of `Math.min`/`max` are no sign-observing uses, a wrong classification the
     /// sign witness must catch.
     pub zero_sign_sabotage: bool,
     /// Negative control (`PERRY_FACTS_SABOTAGE=zerosign-top`): an integer
@@ -2214,6 +2209,15 @@ pub struct Model {
     /// rule results, a sum is the hull of its operands instead of their
     /// sum, a claim too narrow that the witnesses must catch.
     pub exact_rule_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=sealname`): rule R-SEAL-NAME
+    /// keeps the owner seal under every named key (`seal_name`), `length`,
+    /// `__proto__` and a unit's stores included, and over HARD and escapes
+    /// (`seal_setter_sabotage`): the seal kept although a setter exists.
+    pub seal_name_sabotage: bool,
+    /// Rule R-SEAL-NAME (TASEAL1): the typed array templates a named store
+    /// wrote under a kept name (`Model::seal_name`). Their owner entry says
+    /// so (`IndexedOwner::named`): an inherited setter of that name may run.
+    pub seal_named: crate::pts::FxHashSet<TmplId>,
     /// Negative control (`PERRY_FACTS_SABOTAGE=arrlen`): every index store
     /// counts as one inside its array's birth length (`arr_len_index`).
     pub arr_len_sabotage: bool,
@@ -2550,6 +2554,10 @@ pub struct Model {
     /// exports itself (those shadow every `export *`).
     pub star_from: FxHashMap<Tok, Vec<Tok>>,
     pub ns_own: crate::pts::FxHashSet<(Tok, Atom)>,
+    /// The names of `ns_own` a module exports to its other units only
+    /// (`DeclUnitView::unit_exports`, §12.3): no namespace key, so no
+    /// namespace read resolves them (`derive::callee::resolve_export`).
+    pub ns_unit_only: crate::pts::FxHashSet<(Tok, Atom)>,
     pub all_fields: FxHashMap<Tok, NodeId>,
     /// `Model::hole`: what an Array's iteration reads at a hole.
     pub holes: FxHashMap<Tok, NodeId>,
@@ -2683,6 +2691,13 @@ pub struct Model {
     /// a descriptor map that gained a key after birth defines under a
     /// computed key, as before the rule.
     pub mapkeys_sabotage: bool,
+    /// Negative control of rule R-DESCS-KEYED (`PERRY_FACTS_SABOTAGE=desckey`):
+    /// every value is described by the merged descriptor.
+    pub desckey_sabotage: bool,
+    /// Wrong-fact control of rule R-DESCS-KEYED
+    /// (`PERRY_FACTS_SABOTAGE=desckey-wrong`, verify-facts must stop): a map
+    /// lacks the accessor names of its object.
+    pub desckey_wrong: bool,
     /// Negative control `PERRY_FACTS_SABOTAGE=accrecv` (`acc_result`).
     pub accrecv_sabotage: bool,
     /// Negative control `PERRY_FACTS_SABOTAGE=thiscallable`: the `this`
@@ -2701,10 +2716,17 @@ pub struct Model {
     pub dv_kind_sabotage: bool,
     /// Wrong-fact control: a nested concatenation names a different key.
     pub concat_sabotage: bool,
+    /// Wrong-fact control of rule R-KEY-CONCAT (`PERRY_FACTS_SABOTAGE=keyconcat`,
+    /// verify-facts must stop): a key sum names only the key `"wrong-key"`.
+    pub key_concat_sabotage: bool,
     /// Negative control of rule SYMFOR-CALL (`PERRY_FACTS_SABOTAGE=symfor`):
     /// a call of the native `Symbol.for` returns any String, `undefined` or a
     /// Symbol of unknown identity, as every Symbol static did before.
     pub symfor_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=fnkindproto`): an async,
+    /// generator or async-generator function is claimed to be born with
+    /// `%Function.prototype%` (rule FN-KIND-PROTO off, and wrong).
+    pub fn_kind_sabotage: bool,
     /// Negative control of rule R-NS-PRIM-CALL
     /// (`PERRY_FACTS_SABOTAGE=nsprimcall`): a method call of a namespace member
     /// declared as a primitive is the generic unknown static again.
@@ -2789,10 +2811,6 @@ pub struct Model {
     /// nodes) is made up front again, whether or not a value ever reaches
     /// it.
     pub lazydst_off: bool,
-    /// Rule R-TOP-ARM off (`PERRY_FACTS_TOPCALLEE=0`, negative control
-    /// `PERRY_FACTS_SABOTAGE=topcallee`): a builtin beside ⊤ at a callee
-    /// runs its native model per site again (`top_arm_skips`).
-    pub topcallee_off: bool,
     /// Rule LIT-POS off (`PERRY_FACTS_LITPOS=0`,
     /// `PERRY_FACTS_SABOTAGE=litpos`): an array literal is born without
     /// its index slots, and a read under a canonical index name reads the
@@ -2863,6 +2881,20 @@ pub struct Model {
     /// Maps whose every content write is a modelled `set`
     /// (`Model::map_born`, `Model::map_open`).
     pub map_closed: crate::pts::FxHashSet<Tok>,
+    /// Rule R-MAP-GET-KEY: the common value node of a closed Map: what a
+    /// `set` under a key that is no String constant stored, and what its
+    /// constructor stored (`Model::map_common`).
+    pub map_common: FxHashMap<Tok, NodeId>,
+    /// Rule R-MAP-GET-KEY: the value node of a closed Map per String
+    /// constant key (`Model::map_key_vals`); the common node flows in.
+    pub map_key_vals: FxHashMap<(Tok, Atom), NodeId>,
+    /// The edges `Cons::MapKeyed` made: (key node, Map, value or result
+    /// node, key atom or `Atom::MAX` for the any-key edge).
+    pub map_keyed_done: crate::pts::FxHashSet<(NodeId, Tok, NodeId, Atom)>,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=mapgetkey`): a key's value
+    /// node misses the common node, so `get` under a constant key reads
+    /// only the values `set` stored under that constant.
+    pub map_get_key_sabotage: bool,
     /// Store sites of `a[i] = v` whose element stores `Cons::LenIndex`
     /// judges against the birth length (`Model::arr_len_store`).
     pub indexed_store_sites: crate::pts::FxHashSet<SiteId>,
@@ -2915,6 +2947,9 @@ pub struct Model {
     pub path_copy_sabotage: bool,
     /// Negative control: skip the iterator protocol call.
     pub iter_record_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=usingdispose`): a `using`
+    /// disposal calls only the method HIR names, not the symbol-keyed one.
+    pub using_dispose_sabotage: bool,
     /// Negative control (`PERRY_FACTS_SABOTAGE=declined`): a settled
     /// resume's result is the settled value alone, without the decline
     /// sentinel (`prim::DECLINED`), the false rule before AWAITSENT1.
@@ -3093,6 +3128,9 @@ pub struct Model {
     pub switch_totals: Vec<(u32, FnIdx, NodeId)>,
     /// Negative control for the paired strict comparison gates.
     pub eq_presence_sabotage: bool,
+    /// The negative control `absentkey`: a key only stores after birth add
+    /// is claimed absent (`FieldFacts::absent`).
+    pub absent_key_sabotage: bool,
     /// Negative control (`FactsConfig::sabotage` = `typeofstr`): rule
     /// R-TYPEOF-STR never gives "function" (`typeof_value`).
     pub typeof_str_sabotage: bool,
@@ -4126,6 +4164,21 @@ pub struct Model {
     /// `settle_for_in`; the set dedups.
     pub own_names_on: Vec<(Tok, NodeId)>,
     pub own_names_seen: crate::pts::FxHashSet<(Tok, NodeId)>,
+    /// Rule R-DESCS-KEYED (`solve/own_descs.rs`): the objects described key
+    /// by key, checked again in `settle_own_descs`; the set dedups.
+    pub own_descs_on: Vec<crate::solve::own_descs::DescsUse>,
+    pub own_descs_seen: crate::pts::FxHashSet<crate::solve::own_descs::DescsUse>,
+    /// The template of the map of an object born at a template (no key), or
+    /// of its descriptor of a key.
+    pub descs_tmpls: crate::pts::FxHashMap<(TmplId, Tok, Option<Atom>), TmplId>,
+    /// Map -> the object it describes.
+    pub descs_maps: crate::pts::FxHashMap<Tok, Tok>,
+    /// (map, result node) given.
+    pub descs_given: crate::pts::FxHashSet<(Tok, NodeId)>,
+    /// (map, key) whose field holds its descriptor.
+    pub descs_done: crate::pts::FxHashSet<(Tok, Atom)>,
+    /// The value, getter and setter nodes of (object, key).
+    pub descs_read: crate::pts::FxHashMap<(Tok, Atom), [NodeId; 3]>,
     /// FORIN1: (key node, stored value, constant) of a for-in keyed store
     /// made per String constant of its key (`Cons::StoreKeyed`).
     pub keyed_named: crate::pts::FxHashSet<(NodeId, NodeId, Atom)>,
@@ -4464,6 +4517,13 @@ pub struct Model {
     pub ext_callee_sabotage: bool,
     /// Negative control `nbtruthy` (`Model::native_value_apply`).
     pub nb_truthy_sabotage: bool,
+    /// Negative control `px_iter_self` (rule PX-ITER-SELF): GetIterator
+    /// keeps a Proxy as its own iterator again (`Cons::IterSelf` on a Proxy).
+    pub px_iter_self_sabotage: bool,
+    /// Negative control `px_key_num` (rule PX-KEY-NUM): a Number-keyed
+    /// access passes a Proxy trap any String or Symbol again
+    /// (`Model::proxy_key_arg`).
+    pub px_key_num_sabotage: bool,
     /// Per module: a Worker of the program may run it (`Gen::worker_side`):
     /// it is reachable from a Worker entry module, or some Worker's entry
     /// is not named. A module past the end counts as one (unknown).

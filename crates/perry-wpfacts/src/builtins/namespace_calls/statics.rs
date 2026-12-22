@@ -8,7 +8,7 @@ mod json;
 mod promise_combinators;
 mod timers;
 mod typed_array_from;
-use array_from::array_from;
+use array_from::{array_from, array_from_async};
 use json::{json_parse, json_stringify};
 use promise_combinators::promise_combinator;
 use timers::{clear_timer, timer_call};
@@ -88,7 +88,6 @@ fn promise_capability_this(
             site: c.site,
             region: m.calls[call as usize].region,
             fwd_of: None,
-            top_recv: false,
         },
     ) {
         m.promise_cap_calls.insert(mc);
@@ -812,6 +811,9 @@ pub(in crate::builtins) fn ns_method_inner(
         }
         (BuiltinNs::Array, "isArray") => ret_prim(m, call, prim::BOOL),
         (BuiltinNs::Array, "from" | "of") => array_from(m, call, name),
+        // `Array.fromAsync(..)` lowers to a call on the global sentinel
+        // (`sentinel_user_global`).
+        (BuiltinNs::Array | BuiltinNs::Other, "fromAsync") => array_from_async(m, call),
         (BuiltinNs::Json, "stringify") => json_stringify(m, call),
         (BuiltinNs::Json, "parse") => json_parse(m, call),
         // Every Math function returns a Number (ECMA-262 Math).

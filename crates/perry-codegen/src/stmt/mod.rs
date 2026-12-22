@@ -62,6 +62,7 @@ pub(crate) use crate::expr::index_get::descriptor_read::scoped as cold_scoped;
 pub(crate) use loops::bounded_poll;
 pub(crate) use loops::create_poll_refreshed_receiver_cache;
 pub(crate) use loops::this_field_fast_off;
+pub(crate) use loops::NopollPrivate;
 mod masked_window_region;
 mod number_local_loop;
 pub(crate) use number_local_loop::numeric_callbacks;
@@ -232,7 +233,9 @@ fn lower_stmts_from(
     ctx.numeric_order_ready.push_list();
     crate::verify_facts::life::list_begin(ctx, stmts);
     crate::verify_facts::life_measure::list_begin(ctx, stmts);
+    let iom = crate::expr::int_or_miss::list_enter(ctx, stmts);
     let lowered = lower_stmts_list(ctx, stmts, emit_shadow_clears, version_tails);
+    crate::expr::int_or_miss::list_exit(ctx, iom);
     crate::verify_facts::life::list_end(ctx, stmts, lowered.is_ok());
     crate::verify_facts::life_measure::list_end(ctx, stmts, lowered.is_ok());
     // N2: a function-level base installed in this lowering of the list ends
@@ -259,6 +262,7 @@ fn lower_stmts_list(
     let mut born_until = 0;
     // The declarations of this list that may hold a lane pair (R-U8-ARITH).
     let mut lane_lets = Vec::new();
+    let mut exact_lets = Vec::new();
     while i < stmts.len() {
         // N2: the held suffix of a method body starts here.
         fn_base::at_stmt(ctx, stmts, i)?;
@@ -278,6 +282,7 @@ fn lower_stmts_list(
             && class_first_loop::try_lower_versioned_tail(ctx, &stmts[i..], i, emit_shadow_clears)?
         {
             crate::expr::u8_arith::end_lets(ctx, &lane_lets);
+            crate::expr::exact_local::end_lets(ctx, &exact_lets);
             return Ok(());
         }
         // Channel-reduction fusion: detect a length-3-or-4 sequence of
@@ -378,6 +383,11 @@ fn lower_stmts_list(
         let lowered = lower_stmt(ctx, &stmts[i]);
         ctx.u8_lane_let = None;
         lane_lets.extend(lane_let);
+        if let Stmt::Let { id, .. } = &stmts[i] {
+            if ctx.exact_lane_locals.contains_key(id) && !exact_lets.contains(id) {
+                exact_lets.push(*id);
+            }
+        }
         crate::layout_desc::create_families::after_stmt(ctx);
         crate::expr::class_guard_memo::after_stmt(ctx);
         crate::expr::map_entry_fusion::after_stmt(ctx, stmts, i);
@@ -424,6 +434,7 @@ fn lower_stmts_list(
         i += 1;
     }
     crate::expr::u8_arith::end_lets(ctx, &lane_lets);
+    crate::expr::exact_local::end_lets(ctx, &exact_lets);
     Ok(())
 }
 
@@ -458,8 +469,10 @@ pub(crate) fn lower_stmt(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
     if !straight {
         crate::expr::layout_read::end_run(ctx);
     }
-    let held = matches!(stmt, Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. })
-        && crate::expr::ta_hold::enter_loop(ctx, stmt);
+    let held = matches!(
+        stmt,
+        Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+    ) && crate::expr::ta_hold::enter_loop(ctx, stmt);
     let lowered = lower_stmt_family(ctx, stmt);
     if held {
         crate::expr::ta_hold::exit_loop(ctx);
@@ -721,7 +734,9 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
                 0
             };
             let snap_frame = crate::expr::snap_env_site::enter_let(ctx, *id, init.as_ref());
+            crate::expr::int_twin::enter_let(ctx, *id, init.as_ref());
             let lowered = lower_let(ctx, *id, name, init.as_ref(), ty, *mutable);
+            crate::expr::int_twin::exit_let(ctx, *id);
             ctx.snap_lowering = snap_frame;
             ctx.pushed_array_birth = 0;
             lowered?;

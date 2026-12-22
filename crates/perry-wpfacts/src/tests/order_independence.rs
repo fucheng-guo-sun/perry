@@ -299,6 +299,65 @@ for (let k = 0; k < 3; k++) s = s + "b";
 console.log(arr.at(i), Number.isInteger(i), Object.is(i, 3), arr.indexOf(i), arr.slice(i), s.padStart(i, s), [s].includes(s));
 "#,
     ),
+    (
+        // R-MAP-GET-KEY (`Cons::MapKeyed` carries the key's Strings): the
+        // key of `put` gains its constants one call at a time and turns any
+        // String last; each `get` reads the values of its key.
+        "map_get_key",
+        r#"const m = new Map<any, any>();
+const put = (k: any, v: any) => { m.set(k, v); };
+put("a", () => "a");
+const read = (k: string) => m.get(k);
+const r1 = read("a")();
+put(["a", "b"][process.argv.length > 99 ? 1 : 0] + "", () => "late");
+put(String.fromCharCode(98), () => "any");
+put(1, () => "one");
+console.log(r1, read("a")(), m.get("b")(), m.get(1)(), m.get("c"));
+"#,
+    ),
+    // The `thisArg` of a builtin's callback (`tests::callback_this_arg`).
+    (
+        "this_arg_literal",
+        r#"const V: any = { m: "wrong", n: 2 };
+const more = process.argv.length > 9;
+function g(this: any) { this.zq = V; }
+[1].forEach(g, Array.prototype);
+const a: any = [3];
+const o: any = more ? { n: 1 } : (a.zq || { n: 1 });
+console.log(o.n);
+"#,
+    ),
+    (
+        "this_arg_from_value",
+        r#"const V: any = { m: "wrong", n: 2 };
+const more = process.argv.length > 9;
+function g(this: any) { this.zq = V; return 1; }
+const b: any = { f: Array.from }; b.f.call(Array, [1], g, Array.prototype);
+const a: any = [3];
+const o: any = more ? { n: 1 } : (a.zq || { n: 1 });
+console.log(o.n);
+"#,
+    ),
+    (
+        "this_arg_typed_from_call",
+        r#"const V: any = { m: "wrong", n: 2 };
+const more = process.argv.length > 9;
+function g(this: any) { this.zq = V; return 1; }
+const U: any = { p: 1 };
+const show = (h: any) => { const o: any = more ? { n: 1 } : (h.zq || { n: 1 }); console.log(o.n); };
+(Uint8Array.from as any).call(Uint8Array, [1], g, Array.prototype); show([3]);
+"#,
+    ),
+    (
+        "this_arg_from_async",
+        r#"const V: any = { m: "wrong", n: 2 };
+const more = process.argv.length > 9;
+function g(this: any) { this.zq = V; return 1; }
+const U: any = { p: 1 };
+const show = (h: any) => { const o: any = more ? { n: 1 } : (h.zq || { n: 1 }); console.log(o.n); };
+(async () => { await (Array as any).fromAsync([1], g, Array.prototype); show([3]); })();
+"#,
+    ),
 ];
 
 fn solve_in(src: &str, order: WlOrder, sabotage: Option<&str>) -> String {
@@ -463,9 +522,7 @@ fn facts_do_not_depend_on_the_worklist_order() {
 /// not definite (the argument literal `{ a: {} }` is born with its `a`).
 fn dst_a(dump: &str) -> String {
     dump.lines()
-        .find(|l| {
-            l.starts_with("F@") && l.contains(" F a slot=") && l.contains(" definite=0 ")
-        })
+        .find(|l| l.starts_with("F@") && l.contains(" F a slot=") && l.contains(" definite=0 "))
         .unwrap_or("")
         .to_string()
 }

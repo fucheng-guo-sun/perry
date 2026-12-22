@@ -786,6 +786,31 @@ pub(super) fn compile_closure(
             .entry(*id)
             .or_insert(perry_hir::types::Type::Number);
     }
+    // R-CLOSURE-LETS: the closure's own `let`s take the facts' Number and
+    // int32 proofs exactly as a function body's do (`codegen/function.rs`).
+    // wpfacts' node for a binding takes every write through the declaring
+    // body and every closure capturing it, so a plain local of this body is
+    // the same object as a function's. Boxed bindings and the bindings this
+    // closure captures keep their cells (R-NUM-CELL); `collect_let_ids`
+    // stops at expressions, so a nested closure's `let`s are its own. A
+    // versioned-loop clone, a resume frame, a generator wrapper and an async
+    // body keep their locals generic (resumable or scratch state).
+    let closure_lets_proven = !(versioned_loop_callback
+        || private_resume_frame
+        || private_async_resume_frame
+        || is_async
+        || is_generator
+        || cross_module.local_generator_funcs.contains(&func_id)
+        || cross_module.async_step_closures.contains(&func_id));
+    // The Number parameters the body also writes are proven `let`s of it,
+    // under the same condition.
+    let facts_number_written_params = super::facts_number_locals::facts_number_written_params(
+        &cross_module.wpfacts,
+        params,
+        body,
+        &closure_boxed_vars,
+        !closure_lets_proven,
+    );
 
     // Allocate slots for the closure's own params (captures don't get
     // alloca slots — they're accessed via the runtime).
@@ -814,11 +839,9 @@ pub(super) fn compile_closure(
                 &cross_module.scope_map,
                 &arg_name,
             );
-            if let Some(slot_idx) = shadow_slot_map
-                .get(&p.id)
-                .copied()
-                .filter(|_| !number_params.contains(&p.id))
-            {
+            if let Some(slot_idx) = shadow_slot_map.get(&p.id).copied().filter(|_| {
+                !number_params.contains(&p.id) && !facts_number_written_params.contains(&p.id)
+            }) {
                 blk.call_void(
                     "js_shadow_slot_bind",
                     &[(I32, &slot_idx.to_string()), (PTR, &slot)],
@@ -1017,23 +1040,8 @@ pub(super) fn compile_closure(
             .return_shape_class(func_id)
             .is_some(),
     );
-    // R-CLOSURE-LETS: the closure's own `let`s take the facts' Number and
-    // int32 proofs exactly as a function body's do (`codegen/function.rs`).
-    // wpfacts' node for a binding takes every write through the declaring
-    // body and every closure capturing it, so a plain local of this body is
-    // the same object as a function's. Boxed bindings and the bindings this
-    // closure captures keep their cells (R-NUM-CELL); `collect_let_ids`
-    // stops at expressions, so a nested closure's `let`s are its own. A
-    // versioned-loop clone, a resume frame, a generator wrapper and an async
-    // body keep their locals generic (resumable or scratch state).
-    let closure_lets_proven = !(versioned_loop_callback
-        || private_resume_frame
-        || private_async_resume_frame
-        || is_async
-        || is_generator
-        || cross_module.local_generator_funcs.contains(&func_id)
-        || cross_module.async_step_closures.contains(&func_id));
-    let (facts_number_lets, facts_int32_lets, number_or_undefined_lets) = if closure_lets_proven {
+    let (mut facts_number_lets, facts_int32_lets, number_or_undefined_lets) = if closure_lets_proven
+    {
         let mut number = super::facts_number_locals::facts_number_lets(
             &cross_module.wpfacts,
             body,
@@ -1060,6 +1068,7 @@ pub(super) fn compile_closure(
     } else {
         (HashSet::new(), HashSet::new(), HashSet::new())
     };
+    facts_number_lets.extend(facts_number_written_params.iter().copied());
     let mut native_facts = crate::collectors::collect_native_region_fact_graph(
         body,
         &[],
@@ -1077,6 +1086,7 @@ pub(super) fn compile_closure(
         &cross_module.module_global_proven_types,
         &facts_int32_lets,
     );
+    crate::collectors::bigint64_locals::refine(&mut native_facts, body, &[], &cross_module.wpfacts);
     if !versioned_loop_callback {
         if let Some(callback_shapes) = cross_module.array_callback_shapes.get(&func_id) {
             native_facts
@@ -1615,6 +1625,9 @@ pub(super) fn compile_closure(
         nopoll_clone_depth: 0,
         leaf_checked_copy_depth: 0,
         nopoll_typed: Default::default(),
+        branch_test: None,
+        nopoll_stride: None,
+        nopoll_private: None,
         ta_held: Default::default(),
         ta_hold_regions: Vec::new(),
         ta_int_cmp_off: false,
@@ -1624,8 +1637,10 @@ pub(super) fn compile_closure(
         deferred_integer_update_accumulators: HashSet::new(),
         i64_local_slots: std::collections::HashMap::new(),
         u8_lane_locals: std::collections::HashMap::new(),
+        iom: Default::default(),
         u8_lane_let: None,
         u8_miss_arm: None,
+        exact_lane_locals: std::collections::HashMap::new(),
         local_slot_reps: HashMap::new(),
         repsel_context_allows_canonical_i32: repsel_allows,
         // #7109 split the FIELD out of `repsel_context_allows_canonical_i32`;
@@ -1763,6 +1778,7 @@ pub(super) fn compile_closure(
         int32_shadows: std::collections::HashMap::new(),
         number_shadow_plan: std::collections::HashSet::new(),
         number_shadows: std::collections::HashMap::new(),
+        int_twins: Default::default(),
         int_range_facts: Vec::new(),
         next_loop_proof_scope_id: 0,
         nonnegative_integer_locals: HashSet::new(),
@@ -1855,8 +1871,12 @@ pub(super) fn compile_closure(
     crate::expr::numeric_order::parameters_ready(&mut ctx, params);
     let stack_guard_site = crate::expr::stack_guard::emit_stack_guard(&mut ctx);
     crate::expr::agent_ptr::begin_activation(&mut ctx);
-    super::facts_number_locals::emit_param_witnesses(&mut ctx, &facts_number_params);
-    super::facts_rep::bind_params(&mut ctx, &facts_number_params);
+    super::facts_number_locals::emit_param_witnesses(
+        &mut ctx,
+        &facts_number_params,
+        &facts_number_written_params,
+    );
+    super::facts_rep::bind_params(&mut ctx, &facts_number_params, &facts_number_written_params);
     crate::expr::resume_locals::enter(&mut ctx, params, body)?;
     // R-TA-HOLD: never in a state-machine closure (a generator wrapper's or
     // an async step's body, a continuation, a resume frame): it is suspended

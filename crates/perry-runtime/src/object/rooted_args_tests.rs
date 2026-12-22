@@ -368,3 +368,202 @@ fn property_is_enumerable_reads_the_receiver_after_the_key_conversion() {
     assert_ne!(receiver.get_nanbox_f64().to_bits(), before, "nothing moved");
     assert_eq!(answer.to_bits(), crate::value::TAG_TRUE);
 }
+
+/// `f()` as built and with the sabotage arm (a raw argument buffer). A raw
+/// read can also abort a debug build on the poisoned address.
+fn sabotaged<T>(f: impl Fn() -> T) -> Option<T> {
+    let _raw = crate::gc::RawArgsSabotage::on();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+}
+
+#[test]
+fn date_utc_reads_every_field_from_its_root() {
+    let _gc = moving_gc();
+    let numbers = [2020.0, 1.0, 3.0, 4.0, 5.0];
+    let want = crate::date::js_date_utc(numbers.as_ptr(), numbers.len() as i32);
+    let utc = || {
+        let scope = RuntimeHandleScope::new();
+        let args: Vec<_> = numbers.iter().map(|n| operand(&scope, *n)).collect();
+        let args: Vec<f64> = args.iter().map(|h| h.get_nanbox_f64()).collect();
+        crate::exception::catch_js_throw(|| {
+            crate::date::js_date_utc(args.as_ptr(), args.len() as i32)
+        })
+        .ok()
+    };
+    assert_eq!(utc(), Some(want));
+    assert_ne!(sabotaged(utc).flatten(), Some(want));
+}
+
+#[test]
+fn date_local_components_read_every_field_from_its_root() {
+    let _gc = moving_gc();
+    let n = [2020.0, 1.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let want = crate::date::date_cell_timestamp(crate::date::js_date_new_local_components(
+        n[0], n[1], n[2], n[3], n[4], n[5], n[6],
+    ));
+    let local = || {
+        let scope = RuntimeHandleScope::new();
+        let a: Vec<_> = n.iter().map(|v| operand(&scope, *v)).collect();
+        let a: Vec<f64> = a.iter().map(|h| h.get_nanbox_f64()).collect();
+        crate::exception::catch_js_throw(|| {
+            crate::date::date_cell_timestamp(crate::date::js_date_new_local_components(
+                a[0], a[1], a[2], a[3], a[4], a[5], a[6],
+            ))
+        })
+        .ok()
+    };
+    assert_eq!(local(), Some(want));
+    assert_ne!(sabotaged(local).flatten(), Some(want));
+}
+
+#[test]
+fn error_cause_is_read_after_the_message_conversion() {
+    let _gc = moving_gc();
+    // `new Error(message, { cause })`: the message's `toString` collects.
+    let build = || {
+        let scope = RuntimeHandleScope::new();
+        let closure = crate::closure::js_closure_alloc(
+            crate::fn_info!(collecting_to_string, 0; with_declared(0)),
+            0,
+        );
+        let to_string = scope.root_nanbox_f64(pointer(closure as usize));
+        let message = scope.root_nanbox_f64(pointer(crate::object::js_object_alloc(0, 0) as usize));
+        let key = crate::string::js_string_from_bytes(b"toString".as_ptr(), 8);
+        crate::object::js_object_set_field_by_name(
+            crate::value::js_nanbox_get_pointer(message.get_nanbox_f64()) as *mut _,
+            key,
+            to_string.get_nanbox_f64(),
+        );
+        let cause = scope.root_nanbox_f64(pointer(crate::object::js_object_alloc(0, 0) as usize));
+        let before = cause.get_nanbox_f64().to_bits();
+        let error = crate::error::js_error_new_with_cause_from_value(
+            message.get_nanbox_f64(),
+            cause.get_nanbox_f64(),
+        );
+        let now = cause.get_nanbox_f64().to_bits();
+        assert_ne!(now, before, "premise: the cause moved");
+        crate::error::js_error_get_cause(error).to_bits() == now
+    };
+    assert!(build(), "the error holds the cause where it is now");
+    assert_eq!(
+        sabotaged(build),
+        Some(false),
+        "the raw value must be stale here"
+    );
+}
+
+#[test]
+fn performance_mark_reads_its_options_after_the_name_conversion() {
+    let _gc = moving_gc();
+    // `new PerformanceMark(name, { detail })`: the name's `toString` collects.
+    let build = || {
+        let scope = RuntimeHandleScope::new();
+        let set = |object: &RuntimeHandle<'_>, name: &[u8], value: f64| {
+            let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+            crate::object::js_object_set_field_by_name(
+                crate::value::js_nanbox_get_pointer(object.get_nanbox_f64()) as *mut _,
+                key,
+                value,
+            );
+        };
+        let closure = crate::closure::js_closure_alloc(
+            crate::fn_info!(collecting_to_string, 0; with_declared(0)),
+            0,
+        );
+        let to_string = scope.root_nanbox_f64(pointer(closure as usize));
+        let name = scope.root_nanbox_f64(pointer(crate::object::js_object_alloc(0, 0) as usize));
+        set(&name, b"toString", to_string.get_nanbox_f64());
+        let options = scope.root_nanbox_f64(pointer(crate::object::js_object_alloc(0, 0) as usize));
+        set(&options, b"detail", 42.0);
+        let before = options.get_nanbox_f64().to_bits();
+        let mark = scope.root_nanbox_f64(crate::perf_hooks::js_perf_mark_constructor(
+            name.get_nanbox_f64(),
+            options.get_nanbox_f64(),
+        ));
+        assert_ne!(
+            options.get_nanbox_f64().to_bits(),
+            before,
+            "premise: the options moved"
+        );
+        let key = crate::string::js_string_from_bytes(b"detail".as_ptr(), 6);
+        crate::object::js_object_get_field_by_name(
+            crate::value::js_nanbox_get_pointer(mark.get_nanbox_f64()) as *const _,
+            key,
+        )
+        .bits()
+            == 42.0f64.to_bits()
+    };
+    assert!(
+        build(),
+        "the mark holds the detail of the options where they are now"
+    );
+    assert_eq!(
+        sabotaged(build),
+        Some(false),
+        "the raw value must be stale here"
+    );
+}
+
+#[test]
+fn performance_options_are_read_from_their_root_after_the_key_allocation() {
+    // The collection is inside the allocation of the first option's key.
+    let _gc = moving_gc();
+    type Entry = fn(f64) -> f64;
+    let mark: Entry = |options| {
+        let name = crate::string::js_string_from_bytes(b"option-mark".as_ptr(), 11);
+        crate::perf_hooks::js_perf_mark_constructor(
+            crate::value::js_nanbox_string(name as i64),
+            options,
+        )
+    };
+    let measure: Entry = |options| {
+        let name = crate::string::js_string_from_bytes(b"option-measure".as_ptr(), 14);
+        let name = crate::value::js_nanbox_string(name as i64);
+        crate::perf_hooks::js_perf_measure(name, options, UNDEFINED)
+    };
+    let fields: [(&[u8], f64); 4] = [
+        (b"startTime", 2.0),
+        (b"start", 2.0),
+        (b"end", 7.0),
+        (b"detail", 42.0),
+    ];
+    for (entry, want) in [(mark, [2.0, 0.0, 42.0]), (measure, [2.0, 5.0, 42.0])] {
+        let build = || {
+            let scope = RuntimeHandleScope::new();
+            let object = |value: &RuntimeHandle<'_>| {
+                crate::value::js_nanbox_get_pointer(value.get_nanbox_f64())
+                    as *mut crate::object::ObjectHeader
+            };
+            let options =
+                scope.root_nanbox_f64(pointer(crate::object::js_object_alloc(0, 0) as usize));
+            for (name, value) in fields {
+                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+                crate::object::js_object_set_field_by_name(object(&options), key, value);
+            }
+            let before = options.get_nanbox_f64().to_bits();
+            crate::gc::arm_collection_point("perf_hooks.option_key.alloc");
+            let made = crate::exception::catch_js_throw(|| entry(options.get_nanbox_f64())).ok()?;
+            let made = scope.root_nanbox_f64(made);
+            assert_ne!(
+                options.get_nanbox_f64().to_bits(),
+                before,
+                "premise: the options moved"
+            );
+            Some([&b"startTime"[..], b"duration", b"detail"].map(|name| {
+                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+                let value = crate::object::js_object_get_field_by_name(object(&made), key);
+                f64::from_bits(value.bits())
+            }))
+        };
+        assert_eq!(
+            build(),
+            Some(want),
+            "every option is read where the object is now"
+        );
+        assert_ne!(
+            sabotaged(build).flatten(),
+            Some(want),
+            "the raw value must be stale here"
+        );
+    }
+}

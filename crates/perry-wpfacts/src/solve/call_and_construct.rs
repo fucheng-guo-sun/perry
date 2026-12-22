@@ -785,7 +785,6 @@ impl Model {
                 site: c.site,
                 region: self.calls[call as usize].region,
                 fwd_of: None,
-                top_recv: false,
             },
         ) else {
             return;
@@ -837,7 +836,6 @@ impl Model {
             site: 0,
             region: self.thrown,
             fwd_of: None,
-            top_recv: false,
         });
         self.bound_merged.insert((b, k), call);
         self.bound_synth.insert(call);
@@ -950,7 +948,6 @@ impl Model {
                 site: c.site,
                 region: c.region,
                 fwd_of: None,
-                top_recv: false,
             },
         );
         self.spread_view_source.insert(v, call);
@@ -1353,6 +1350,14 @@ impl Model {
                 // E12: a constructor function returning an object.
                 self.ctor_ret_objects(call, t, c.ret);
             }
+            // `new` of `%AsyncFunction%` or another kind's constructor:
+            // dynamic code, as `new Function` (`Reflect.construct` and a
+            // `super()` call of a class extending it construct here too).
+            TokKind::BuiltinFn(Native::Member { .. })
+                if builtins::dynamic_function_ctor(self, t) =>
+            {
+                self.with_native(call, |m, call| builtins::function_ctor_call(m, call, true));
+            }
             // A method of an intrinsic prototype is no constructor
             // (TypeError): nothing flows.
             TokKind::BuiltinFn(Native::Member { .. })
@@ -1541,7 +1546,6 @@ impl Model {
                         site: c.site,
                         region: self.calls[call as usize].region,
                         fwd_of: None,
-                        top_recv: false,
                     },
                 ) else {
                     return;
@@ -1641,7 +1645,6 @@ impl Model {
                         site: c.site,
                         region: self.calls[call as usize].region,
                         fwd_of: None,
-                        top_recv: false,
                     },
                 ) else {
                     return;

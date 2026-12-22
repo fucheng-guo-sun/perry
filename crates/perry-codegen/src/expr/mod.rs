@@ -1471,6 +1471,19 @@ pub(crate) struct FnCtx<'a> {
     /// (`nopoll_clone::hoist_typed`): binding id -> length and data address.
     /// Set only while that copy is lowered.
     pub nopoll_typed: std::collections::HashMap<u32, crate::expr::typed_element::HoistedOwner>,
+    /// R-TA-INT-CMP-BRANCH: the `if` test being lowered (by address) and its
+    /// then/else labels. When that very expression lowers as an integer
+    /// element compare, both of its arms branch to the labels and the block
+    /// is left terminated (`stmt/if_stmt.rs`). Taken by the first compare
+    /// that sees it.
+    pub branch_test: Option<(usize, String, String)>,
+    /// R-LOOP-NOPOLL-STRIDE: while a `while` loop's call-free copy is
+    /// lowered, its stride counter slot, the generic copy's label, and the
+    /// blocks that count it down (`safepoint::emit_stride_test`).
+    pub nopoll_stride: Option<(String, String, Vec<usize>)>,
+    /// R-NOPOLL-PRIVATE: while a loop's call-free copy is lowered, where it
+    /// leaves to and the inner clones that hold locals in private storage.
+    pub nopoll_private: Option<crate::stmt::NopollPrivate>,
     /// R-TA-HOLD: binding -> (kind, length slot, base slot).
     pub ta_held: std::collections::HashMap<u32, (u8, crate::block::TaHold)>,
     /// R-TA-HOLD: the live regions lowered so far (`ta_hold::prove_regions`).
@@ -1522,10 +1535,12 @@ pub(crate) struct FnCtx<'a> {
     /// (`int64_local`), its only storage. Its `local_slot_reps` entry is
     /// `SlotRep::I64`; it is never in `i32_counter_slots` or `locals` (a
     /// bound parameter keeps its unwritten entry slot in `locals`).
-    pub i64_local_slots: std::collections::HashMap<u32, String>,
+    pub i64_local_slots: std::collections::HashMap<u32, int64_local::IntSlot>,
     /// R-U8-ARITH lane locals (`u8_arith::lower_let`): a `const` whose
     /// initializer is a lane value, held as the pair beside its own slot.
     pub u8_lane_locals: std::collections::HashMap<u32, crate::expr::u8_arith::LaneLocal>,
+    /// R-INT-OR-MISS (`int_or_miss`): the body's walk and its pair locals.
+    pub iom: crate::expr::int_or_miss::State,
     /// The `const` the statement being lowered declares, when every later
     /// read of it stands in a lane (`u8_arith::lane_only_let`).
     pub u8_lane_let: Option<u32>,
@@ -1533,6 +1548,9 @@ pub(crate) struct FnCtx<'a> {
     /// of a one-statement lane store is lowered; a lane read then ends its
     /// cold arm by finishing the statement instead of merging a miss flag.
     pub u8_miss_arm: Option<crate::expr::u8_arith::MissArm>,
+    /// R-U32-LANE (`exact_local::lower_let`): a `const` whose value is an
+    /// exact integer, held as an `i64` beside its own slot.
+    pub exact_lane_locals: std::collections::HashMap<u32, crate::expr::exact_local::ExactLocal>,
 
     /// Whether this function context permits canonical-i32 storage selection.
     /// False for async / generator / `was_plain_async` bodies — the async-to-
@@ -2101,6 +2119,9 @@ pub(crate) struct FnCtx<'a> {
     pub number_shadow_plan: std::collections::HashSet<u32>,
     /// Local id → the double slot holding its ToNumber (`number_shadow`).
     pub number_shadows: std::collections::HashMap<u32, String>,
+    /// i32 slots of the raw element word a `let` was initialized from
+    /// (`int_twin`).
+    pub int_twins: crate::expr::int_twin::Twins,
     /// Scoped local integer ranges derived from loop/while guards.
     pub int_range_facts: Vec<IntRangeFact>,
     /// Monotonic source for loop-local proof scopes. Loop exit removes only
@@ -3502,6 +3523,7 @@ pub(crate) mod array_pop;
 mod array_push;
 mod array_push_own;
 mod arrays_finds;
+pub(crate) mod bigint64;
 mod bigint_set;
 mod binary;
 #[cfg(test)]
@@ -3536,6 +3558,7 @@ mod await_site;
 pub(crate) mod booleans;
 #[cfg(test)]
 mod const_read_binding_tests;
+pub(crate) mod exact_local;
 pub(crate) mod heal_holder;
 pub(crate) mod held_extent;
 pub(crate) mod held_len;
@@ -3543,10 +3566,12 @@ pub(crate) mod held_len;
 mod index_get_claim_tests;
 pub(crate) mod index_key;
 pub(crate) mod int32_key;
-pub(crate) mod int64_local;
 pub(crate) mod int32_operand;
 pub(crate) mod int32_shadow;
+pub(crate) mod int64_local;
+pub(crate) mod int_or_miss;
 pub(crate) mod int_product;
+pub(crate) mod int_twin;
 #[cfg(test)]
 mod kind_entry_selection_tests;
 pub(crate) mod literal_strings;
@@ -4483,8 +4508,15 @@ fn lower_bitwise_operand_i32_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<O
         if let Some(slot) = ctx.i32_counter_slots.get(id).cloned() {
             return Ok(Some(ctx.block().load(I32, &slot)));
         }
+        // R-U32-LANE: ToInt32 of an exact integer is its low 32 bits.
+        if let Some(low) = exact_local::load_i32(ctx, *id) {
+            return Ok(Some(low));
+        }
         // R-TOINT32-LOCAL: ToInt32 of a lane local is its lane.
-        if let Some(int) = u8_arith::lower_local_toint32(ctx, *id)? {
+        // INT64D / R-U32-LANE: ToInt32 of an integer-slot local is the low
+        // 32 bits of its integer.
+        let lane = u8_arith::lower_local_toint32(ctx, *id)?;
+        if let Some(int) = lane.or_else(|| int64_local::load_low32(ctx, *id)) {
             return Ok(Some(int));
         }
     }
@@ -5295,6 +5327,23 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
             op, left, right, ..
         } => {
             // R-TA-INT-CMP: integer element reads compare as integers.
+            if let Some((_, then_l, else_l)) = ctx
+                .branch_test
+                .take_if(|(at, _, _)| *at == expr as *const Expr as usize)
+            {
+                if typed_element::try_branch_int_compare(
+                    ctx,
+                    *op,
+                    left,
+                    right,
+                    |ctx| compare::lower_unfused(ctx, expr),
+                    &then_l,
+                    &else_l,
+                )? {
+                    // The block is terminated; the `if` emits no branch.
+                    return Ok(Some(LoweredValue::i1("false".to_string())));
+                }
+            }
             if let Some(bit) = typed_element::try_lower_int_compare(ctx, *op, left, right, |ctx| {
                 compare::lower_unfused(ctx, expr)
             })? {

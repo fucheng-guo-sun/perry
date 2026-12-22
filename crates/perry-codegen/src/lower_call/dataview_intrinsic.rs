@@ -61,8 +61,13 @@
 use anyhow::Result;
 use perry_hir::Expr;
 
+use crate::expr::byte_cell::Owners;
 use crate::expr::FnCtx;
 use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8};
+
+/// The offset of a BigInt's first limb (`BigIntHeader::limbs[0]`, after the
+/// limb count word); every BigInt holds it inline.
+const BIGINT_LIMB0: u32 = 8;
 
 /// The DataView view brand (`GC_TYPE_BUFFER_DATA_VIEW`, without the view bit).
 pub(crate) const DATA_VIEW_BRAND: u8 = crate::runtime_abi::GC_TYPE_BUFFER_DATA_VIEW;
@@ -96,17 +101,31 @@ fn classify_data_view_accessor(method: &str) -> Option<(bool, i32)> {
     Some((is_set, kind_code))
 }
 
-/// The byte width of an inline kind; `None` for the kinds that stay on the
-/// runtime entry (BigInt64/BigUint64 box a BigInt or need ToBigInt; Float16
-/// rounds through the runtime's binary16 helpers).
+/// The byte width of an inline kind; `None` for Float16, which rounds
+/// through the runtime's binary16 helpers. BigInt64/BigUint64 are inline
+/// unless [`bigint_inline`] is off: a get boxes the loaded word into a new
+/// BigInt, a set of a BigInt value stores its low 64 bits.
 fn inline_width(kind_code: i32) -> Option<u32> {
     match kind_code {
         0 | 1 => Some(1),
         2 | 3 => Some(2),
         4..=6 => Some(4),
         7 => Some(8),
+        8 | 9 if bigint_inline() => Some(8),
         _ => None,
     }
+}
+
+/// `PERRY_DV_BIGINT=0` keeps `get/setBigInt64` and `get/setBigUint64` on the
+/// runtime entry.
+fn bigint_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("PERRY_DV_BIGINT").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
 }
 
 fn lane_type(width: u32) -> crate::types::LlvmType {
@@ -257,6 +276,7 @@ pub(super) fn try_emit_data_view_accessor(
                 object,
                 &recv,
                 &[DATA_VIEW_BRAND],
+                Owners::Unshared,
             );
             emit_inline(
                 ctx,
@@ -295,8 +315,7 @@ pub(super) fn try_emit_data_view_accessor(
 /// ToNumber) is GetViewValue's / SetViewValue's work after the receiver test.
 fn inert_operand(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     use perry_hir::{BinaryOp, UnaryOp};
-    let numeric =
-        |e: &Expr| inert_operand(ctx, e) && crate::type_analysis::is_numeric_expr(ctx, e);
+    let numeric = |e: &Expr| inert_operand(ctx, e) && crate::type_analysis::is_numeric_expr(ctx, e);
     match e {
         Expr::Undefined
         | Expr::Null
@@ -369,7 +388,15 @@ fn emit_nullish_receiver_throw(
         .block()
         .bitcast_i64_to_double(crate::nanbox::TAG_UNDEFINED_I64);
     let operands = vec![undef; argc];
-    emit_direct_call(ctx, recv, &operands, is_set, kind_code, argc, call_byte_offset);
+    emit_direct_call(
+        ctx,
+        recv,
+        &operands,
+        is_set,
+        kind_code,
+        argc,
+        call_byte_offset,
+    );
     ctx.block().unreachable();
     ctx.current_block = cont;
 }
@@ -498,10 +525,18 @@ fn emit_inline(
             Some(is_true)
         }
     };
-    // Step 5: a plain Number value.
+    // Step 5: a plain Number value, or a BigInt for the BigInt kinds (their
+    // ToBigInt is the value itself, with no side effect).
     if is_set {
         let bits = blk.bitcast_double_to_i64(&lowered[1]);
-        let number = if kind_code <= 5 {
+        let number = if kind_code >= 8 {
+            let tag = blk.and(
+                I64,
+                &bits,
+                &crate::nanbox::i64_literal(crate::nanbox::TAG_MASK),
+            );
+            blk.icmp_eq(I64, &tag, crate::nanbox::BIGINT_TAG_I64)
+        } else if kind_code <= 5 {
             // |v| < 2^63 (biased exponent below 1086): a finite Number whose
             // ToIntN is the low bits of `fptosi i64`. NaN, infinities, huge
             // values and every NaN-boxed value have a larger exponent field.
@@ -553,6 +588,15 @@ fn emit_inline(
                 r
             }
             7 => blk.bitcast_double_to_i64(value),
+            // The BigInt's low 64 bits in two's complement, its first limb:
+            // ToBigInt64 / ToBigUint64 of it share that bit pattern.
+            8 | 9 => {
+                let bits = blk.bitcast_double_to_i64(value);
+                let raw = blk.and(I64, &bits, crate::nanbox::POINTER_MASK_I64);
+                let limb = blk.add(I64, &raw, &BIGINT_LIMB0.to_string());
+                let limb = blk.inttoptr(I64, &limb);
+                blk.load(I64, &limb)
+            }
             _ => {
                 // In range (checked above): truncation, then the low bits,
                 // is ToIntN / ToUintN.
@@ -580,6 +624,15 @@ fn emit_inline(
                 let f = blk.bitcast_i32_to_float(&lane);
                 let f = blk.fpext(F32, &f, DOUBLE);
                 crate::expr::nanbox_inline::canonicalize_lane_f64(blk, &f)
+            }
+            8 | 9 => {
+                let birth = if kind_code == 8 {
+                    "js_bigint_from_i64"
+                } else {
+                    "js_bigint_from_u64"
+                };
+                let big = blk.call(I64, birth, &[(I64, &lane)]);
+                crate::expr::nanbox_inline::nanbox_bigint_inline(blk, &big)
             }
             _ => {
                 let f = blk.bitcast_i64_to_double(&lane);
@@ -641,9 +694,15 @@ fn emit_inline(
             };
         }
         let (wide, number) = if unsigned {
-            (blk.zext(I32, &merged, I64), blk.uitofp(I32, &merged, DOUBLE))
+            (
+                blk.zext(I32, &merged, I64),
+                blk.uitofp(I32, &merged, DOUBLE),
+            )
         } else {
-            (blk.sext(I32, &merged, I64), blk.sitofp(I32, &merged, DOUBLE))
+            (
+                blk.sext(I32, &merged, I64),
+                blk.sitofp(I32, &merged, DOUBLE),
+            )
         };
         blk.note_exact_double(&number, &wide);
         return number;
@@ -684,6 +743,7 @@ pub(crate) fn admit_cell(
             let len = ctx.block().load(I32, &param.length_slot);
             let owner = ctx.block().load(I64, &param.owner_raw_slot);
             let cell = crate::expr::byte_cell::Access {
+                shared: "false".to_string(),
                 raw,
                 word: String::new(),
                 owner,
@@ -693,7 +753,15 @@ pub(crate) fn admit_cell(
             (cell, true)
         }
         None => (
-            crate::expr::byte_cell::resolve(ctx, recv, &[DATA_VIEW_BRAND], slow_l),
+            // A DataView access is unaligned and may be byte-swapped: no single
+            // LLVM atomic expresses it, so shared storage keeps the runtime arm.
+            crate::expr::byte_cell::resolve(
+                ctx,
+                recv,
+                &[DATA_VIEW_BRAND],
+                Owners::Unshared,
+                slow_l,
+            ),
             false,
         ),
     };

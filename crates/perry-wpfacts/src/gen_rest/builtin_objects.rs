@@ -219,7 +219,17 @@ impl<'a> Gen<'a> {
                         // A Symbol key (`Symbol.x`, `Symbol.for("s")`):
                         // never the String "__proto__" (R-SYM-DEFINE).
                         let sym = k.known_symbol().is_some();
-                        self.define_property(fx, on, key, dn, r, accessor, own, Some((kn, sym)), hidden);
+                        self.define_property(
+                            fx,
+                            on,
+                            key,
+                            dn,
+                            r,
+                            accessor,
+                            own,
+                            Some((kn, sym)),
+                            hidden,
+                        );
                     }
                 }
                 on
@@ -267,11 +277,16 @@ impl<'a> Gen<'a> {
             }
             Expr::ObjectGetOwnPropertyDescriptors(o) => {
                 let on = self.expr(fx, o);
-                let d = self.descriptor_of(mi, on, NO_NODE);
-                let (t, n) = self.bobj(mi, "descriptors");
+                // Rule R-DESCS-KEYED (`Cons::OwnDescs`): the merged
+                // descriptor is of the values whose names are not known.
+                let rest = self.tmp("descriptors-rest");
+                let d = self.descriptor_of(mi, rest, NO_NODE);
+                let (t, map) = self.bobj(mi, "descriptors");
                 let fa = self.m.field_any(t);
                 self.m.edge(d, fa);
-                n
+                let dst = self.tmp("descriptors");
+                self.m.cons(on, Cons::OwnDescs { map, rest, dst });
+                dst
             }
             Expr::ObjectCreate(proto, props) => {
                 let p = self.expr(fx, proto);
@@ -466,7 +481,10 @@ impl<'a> Gen<'a> {
                 // call, owning `source` (the primitive's source text) when the
                 // value is a primitive, no own key otherwise.
                 let ctx = self.tmp("reviver-context");
-                for (what, source) in [("JsonReviverContext", false), ("JsonReviverSourceContext", true)] {
+                for (what, source) in [
+                    ("JsonReviverContext", false),
+                    ("JsonReviverSourceContext", true),
+                ] {
                     let t = crate::builtins::anon_tmpl(&mut self.m, what);
                     if source {
                         let a = self.m.atom("source");

@@ -25,6 +25,10 @@
 //! keys take the integer directly (`typed_element`); a compare of two exact
 //! chains is one `icmp`.
 //!
+//! An integer has no -0. Where the facts claim an operation's result is never
+//! -0 although an operand may be one, check mode tests the claim at the
+//! integer operation (`verify_facts::zero_sign::absorb_int`).
+//!
 //! `PERRY_EXACT_SUM=0` restores the double lowering. Negative control
 //! `PERRY_FACTS_SABOTAGE=isum`: the cap is one bit higher (54), so a chain
 //! that passes 2^53 is wrongly taken as exact.
@@ -93,6 +97,12 @@ enum Leaf {
     U32,
     /// INT64D: a local held in an i64 slot (`int64_local`).
     I64(u32),
+    /// R-U32-LANE: a `const` with an i64 slot beside its own
+    /// (`exact_local`).
+    Lane(u32),
+    /// R-U32-LANE: a facts-proven DataView integer read; its lowering
+    /// records the integer it loaded.
+    Read,
     /// `Math.min` / `Math.max` of exact operands: a selection, so it makes
     /// no value its operands did not have.
     Sel,
@@ -127,6 +137,18 @@ fn leaf(ctx: &FnCtx<'_>, e: &Expr) -> Option<(Leaf, u32)> {
         Expr::LocalGet(id) if ctx.i64_local_slots.contains_key(id) => {
             let range = crate::expr::int64_local::range(ctx, *id)?;
             Some((Leaf::I64(*id), range_bits(range)))
+        }
+        Expr::LocalGet(id) if crate::expr::exact_local::bits(ctx, *id).is_some() => {
+            Some((Leaf::Lane(*id), crate::expr::exact_local::bits(ctx, *id)?))
+        }
+        Expr::Call { .. }
+            if crate::expr::exact_local::enabled()
+                && crate::lower_call::dataview_intrinsic::int_read_bits(ctx, e).is_some() =>
+        {
+            Some((
+                Leaf::Read,
+                crate::lower_call::dataview_intrinsic::int_read_bits(ctx, e)?,
+            ))
         }
         _ if super::temps::exact(ctx, e) => Some((
             Leaf::I32,
@@ -198,12 +220,15 @@ fn has_wide(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         Expr::Binary { left, right, .. } if chain_bits(ctx, e).is_some() => {
             has_wide(ctx, left) || has_wide(ctx, right)
         }
-        Expr::LocalGet(id) => ctx.i64_local_slots.contains_key(id),
+        Expr::LocalGet(id) => {
+            ctx.i64_local_slots.contains_key(id) || ctx.exact_lane_locals.contains_key(id)
+        }
         Expr::MathMin(args) | Expr::MathMax(args)
             if matches!(leaf(ctx, e), Some((Leaf::Sel, _))) =>
         {
             args.iter().any(|a| has_wide(ctx, a))
         }
+        Expr::Call { .. } => matches!(leaf(ctx, e), Some((Leaf::Read, _))),
         _ => false,
     }
 }
@@ -257,6 +282,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, e: &Expr, width: Width) -> Result<Strin
         if chain_bits(ctx, e).is_some() {
             let l = lower(ctx, left, width)?;
             let r = lower(ctx, right, width)?;
+            crate::verify_facts::zero_sign::absorb_int(ctx, e, ty, &l, &r);
             let name = match op {
                 BinaryOp::Add => "add",
                 BinaryOp::Sub => "sub",
@@ -282,6 +308,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, e: &Expr, width: Width) -> Result<Strin
         }
         Leaf::U32 => {
             // A uint32 is 32 bits wide, so its chain is i64.
+            if let Some(bits) = super::lower_ushr_u32(ctx, e)? {
+                return Ok(ctx.block().zext(I32, &bits, I64));
+            }
             let d = crate::expr::lower_expr(ctx, e)?;
             Ok(ctx.block().fptosi(DOUBLE, &d, I64))
         }
@@ -295,10 +324,29 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, e: &Expr, width: Width) -> Result<Strin
                 Width::I64 => k,
             })
         }
+        Leaf::Lane(id) => {
+            let Some(k) = crate::expr::exact_local::load(ctx, id) else {
+                anyhow::bail!("exact_sum: lane leaf without a slot");
+            };
+            Ok(match width {
+                Width::I32 => ctx.block().trunc(I64, &k, I32),
+                Width::I64 => k,
+            })
+        }
+        Leaf::Read => {
+            let (k, _) = lower_read(ctx, e)?;
+            Ok(match width {
+                Width::I32 => ctx.block().trunc(I64, &k, I32),
+                Width::I64 => k,
+            })
+        }
         Leaf::Sel => {
             let (Expr::MathMin(args) | Expr::MathMax(args)) = e else {
                 anyhow::bail!("exact_sum: not a selection");
             };
+            // `lower_expr` tests the operands of a selection it lowers; a
+            // nested one is lowered here.
+            crate::verify_facts::zero_sign::witness(ctx, e);
             let f = if matches!(e, Expr::MathMin(_)) {
                 "smin"
             } else {
@@ -313,12 +361,27 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, e: &Expr, width: Width) -> Result<Strin
             for v in &vals[1..] {
                 let blk = ctx.block();
                 let r = blk.fresh_reg();
-                blk.emit_raw(format!("{r} = call {ty} @llvm.{f}.{ty}({ty} {acc}, {ty} {v})"));
+                blk.emit_raw(format!(
+                    "{r} = call {ty} @llvm.{f}.{ty}({ty} {acc}, {ty} {v})"
+                ));
                 acc = r;
             }
             Ok(acc)
         }
     }
+}
+
+/// A [`Leaf::Read`] leaf, lowered once by its own lowering: its integer and
+/// its Number. The integer is the one the read recorded; a read that took
+/// the runtime entry alone recorded none, and its Number, an integer of at
+/// most 32 bits, converts exactly.
+fn lower_read(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, String)> {
+    let d = crate::expr::lower_expr(ctx, e)?;
+    let k = match ctx.block().exact_double_source(&d) {
+        Some(k) => k,
+        None => ctx.block().fptosi(DOUBLE, &d, I64),
+    };
+    Ok((k, d))
 }
 
 /// A [`Leaf::I32`] leaf as its i32.
@@ -363,6 +426,7 @@ fn lower_pair(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, String)> {
         if chain_bits(ctx, e).is_some() {
             let (lk, ld) = lower_pair(ctx, left)?;
             let (rk, rd) = lower_pair(ctx, right)?;
+            crate::verify_facts::zero_sign::absorb_int(ctx, e, I64, &lk, &rk);
             let name = match op {
                 BinaryOp::Add => "add",
                 BinaryOp::Sub => "sub",
@@ -396,7 +460,8 @@ fn lower_pair(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, String)> {
             let k = ctx.block().fptosi(DOUBLE, &d, I64);
             Ok((k, d))
         }
-        Leaf::I64(_) | Leaf::Sel => {
+        Leaf::Read => lower_read(ctx, e),
+        Leaf::I64(_) | Leaf::Lane(_) | Leaf::Sel => {
             let k = lower(ctx, e, Width::I64)?;
             let d = ctx.block().sitofp(I64, &k, DOUBLE);
             Ok((k, d))
@@ -424,7 +489,7 @@ pub(crate) fn try_lower_i64(
 /// the interval tolerates; an i32-slot local reads as `sitofp` of its slot.
 /// `a + b` is -0 only for -0 + -0, `a - b` only for -0 - (+0), `a * k`
 /// (k > 0) only for -0 * k.
-pub(super) fn never_neg_zero(ctx: &FnCtx<'_>, e: &Expr) -> bool {
+pub(crate) fn never_neg_zero(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     match e {
         Expr::Integer(_) => true,
         Expr::LocalGet(id) => {
@@ -432,8 +497,8 @@ pub(super) fn never_neg_zero(ctx: &FnCtx<'_>, e: &Expr) -> bool {
                 ctx.local_slot_reps.get(id),
                 Some(crate::expr::SlotRep::I32 | crate::expr::SlotRep::I64)
             ) || (ctx.i32_counter_slots.contains_key(id)
-                    && !ctx.numeric_accumulator_f64_slots.contains_key(id)
-                    && ctx.receiver_descriptors.rooted_box_slot(*id).is_none())
+                && !ctx.numeric_accumulator_f64_slots.contains_key(id)
+                && ctx.receiver_descriptors.rooted_box_slot(*id).is_none())
         }
         Expr::Binary {
             op, left, right, ..
@@ -453,9 +518,7 @@ pub(super) fn never_neg_zero(ctx: &FnCtx<'_>, e: &Expr) -> bool {
             _ => false,
         },
         // A selection of operands none of which is -0.
-        Expr::MathMin(args) | Expr::MathMax(args) => {
-            args.iter().all(|a| never_neg_zero(ctx, a))
-        }
+        Expr::MathMin(args) | Expr::MathMax(args) => args.iter().all(|a| never_neg_zero(ctx, a)),
         _ => false,
     }
 }
@@ -472,6 +535,8 @@ fn native_leaves(ctx: &FnCtx<'_>, e: &Expr) -> bool {
             native_leaves(ctx, left) && native_leaves(ctx, right)
         }
         Expr::Integer(_) => true,
+        Expr::LocalGet(id) if ctx.exact_lane_locals.contains_key(id) => true,
+        Expr::Call { .. } => matches!(leaf(ctx, e), Some((Leaf::Read, _))),
         Expr::LocalGet(_) => never_neg_zero(ctx, e),
         Expr::MathMin(args) | Expr::MathMax(args)
             if matches!(leaf(ctx, e), Some((Leaf::Sel, _))) =>
@@ -483,6 +548,9 @@ fn native_leaves(ctx: &FnCtx<'_>, e: &Expr) -> bool {
                 BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr,
             ..
         } => super::can_lower_expr_as_i32_in_current_region(ctx, e),
+        // Its own lowering makes the i32 product and widens it: the `fptosi`
+        // of that `sitofp` folds away.
+        Expr::MathImul(..) => matches!(leaf(ctx, e), Some((Leaf::I32, _))),
         _ => false,
     }
 }

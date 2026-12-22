@@ -135,6 +135,10 @@ pub struct FactsIndexedOwner {
     /// value of the binding keeps at least this length for its whole life.
     pub fixed_len: Option<u32>,
     pub allocations: Vec<String>,
+    /// R-SEAL-NAME (wpfacts `IndexedOwner::named`): a value was written under
+    /// a name its chain does not declare; a store under a primitive key may
+    /// run a setter of that name (`quiet::native_view` refuses it).
+    pub named: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -466,6 +470,10 @@ pub struct ElisionFacts {
     /// The interval of each local the facts give `I64` (wpfacts
     /// `BindingFacts::int_range`, inside ±(2^53 - 1)).
     pub int64_ranges: std::collections::BTreeMap<u32, (i64, i64)>,
+    /// The interval of each `number_inputs` binding with an interval proof
+    /// (wpfacts `BindingFacts::int_range`): every value it holds is an
+    /// integer Number in it (`collectors::bigint64_locals`).
+    pub integer_ranges: std::collections::BTreeMap<u32, (i64, i64)>,
     /// R-KEY-INTEGRAL: Number bindings with an interval proof that reaches
     /// past ±2^53 (wpfacts `BindingFacts::int_range`, a bound is ±`BIG`): every
     /// value is an integer Number, finite; never NaN or an infinity. A
@@ -527,6 +535,9 @@ pub struct ElisionFacts {
     /// site's key and the method name (`perry_hir::folded_call::SITE_*` bits).
     pub method_sites: std::collections::BTreeMap<(perry_hir::folded_call::Site, String), u16>,
     pub quiet_elements: std::collections::BTreeSet<u32>,
+    /// Primitive keys that cannot intercept a typed-array store.
+    pub quiet_ta_store_keys: std::collections::BTreeSet<u32>,
+    pub numeric_ta_store_keys: std::collections::BTreeSet<u32>,
     /// Typed-array element sites (wpfacts `ta_elements`, R-TA-SITE): by
     /// `element_offset`, the owner kind every receiver value of the site
     /// has, with bit 0x80 when it may also be `null` or `undefined`

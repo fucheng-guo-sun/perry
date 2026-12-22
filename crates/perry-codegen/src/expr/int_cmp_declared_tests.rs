@@ -174,11 +174,21 @@ export function keyed(a: Uint8Array, b: Uint8Array, p: number, q: number, k: num
             with_rule += 1;
             assert_eq!(dynamic_adds, 0, "a sum that may run user code, twice:\n{f}");
             assert!(!f.contains("@js_number_coerce("), "a coercion, twice:\n{f}");
-            assert_eq!(f.matches(" = fadd double ").count(), 4, "two sums, twice:\n{f}");
-            assert!(!head.contains("$generic"), "only the admitted body:\n{head}");
+            assert_eq!(
+                f.matches(" = fadd double ").count(),
+                4,
+                "two sums, twice:\n{f}"
+            );
+            assert!(
+                !head.contains("$generic"),
+                "only the admitted body:\n{head}"
+            );
         } else if f.contains("ta.read.") {
             without += 1;
-            assert!(head.contains("$generic"), "the body an object reaches:\n{head}");
+            assert!(
+                head.contains("$generic"),
+                "the body an object reaches:\n{head}"
+            );
             assert_eq!(dynamic_adds, 2, "two sums, once:\n{f}");
         }
     }
@@ -253,9 +263,54 @@ fn descent_is_a_byte_compare_and_a_branch_in_the_machine_code() {
         .iter()
         .position(|l| l.starts_with("cmpb\t") && l.contains('(') && !l.contains('$'))
         .unwrap_or_else(|| panic!("one byte compare of two elements:\n{asm}"));
+    // A `mov` keeps the flags: the register allocator may reload a constant
+    // between the compare and its jump.
+    let next = lines[at + 1..]
+        .iter()
+        .find(|l| !l.starts_with("mov"))
+        .expect("the compare's use");
     assert!(
-        lines[at + 1].starts_with('j') && !lines[at + 1].starts_with("jmp"),
-        "the compare decides a conditional jump ({}):\n{asm}",
-        lines[at + 1]
+        next.starts_with('j') && !next.starts_with("jmp"),
+        "the compare decides a conditional jump ({next}):\n{asm}"
+    );
+}
+
+const RANGED: &str = r#"
+export function ranged(a: Int32Array, x: number, i: number): number {
+  const k = (x >>> 4) & 255;
+  if (a[i] < k) return 1;
+  return a[i] === k ? 2 : 0;
+}
+export function unranged(a: Int32Array, x: number, i: number): number {
+  const k = x * 2;
+  return a[i] < k ? 1 : 0;
+}
+"#;
+
+/// A binding whose every value is an integer of a proven range (here
+/// `0..=255`) is an integer operand: the element compares against it as one
+/// signed `icmp`. A binding without a range keeps the double compare.
+#[test]
+fn a_ranged_binding_compares_as_an_integer() {
+    let ir = ir(RANGED);
+    let f = body(&ir, "ranged");
+    assert!(
+        f.contains("icmp slt i64") && f.contains("icmp eq i64"),
+        "ranged:\n{f}"
+    );
+    assert!(f.matches("tael.icmp.done").count() >= 2, "ranged:\n{f}");
+    assert!(
+        !body(&ir, "unranged").contains("tael.icmp."),
+        "unranged:\n{}",
+        body(&ir, "unranged")
+    );
+}
+
+#[test]
+fn ranged_binding_off_switch_goes_red() {
+    rerun_with(
+        "a_ranged_binding_compares_as_an_integer",
+        "PERRY_INT_CMP_RANGED",
+        "0",
     );
 }

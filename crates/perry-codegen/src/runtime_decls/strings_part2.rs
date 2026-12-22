@@ -243,6 +243,7 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
     module.declare_function("js_receiver_may_own_named_method", I32, &[DOUBLE, DOUBLE]);
     module.declare_function("js_array_method_needs_get", I32, &[DOUBLE, DOUBLE]);
     module.declare_function("js_array_member_witness", I32, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_typed_array_member_witness", I32, &[DOUBLE, DOUBLE]);
     // #2891: Object.prototype.propertyIsEnumerable.call(obj, key).
     module.declare_function(
         "js_object_property_is_enumerable",
@@ -1188,7 +1189,7 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
     // headers.delete(headers, name) -> undefined
     module.declare_function("js_headers_delete", DOUBLE, &[DOUBLE, DOUBLE]);
     // headers.forEach(handle_f64, cb_nanbox) -> f64 (undefined-tag)
-    module.declare_function("js_headers_for_each", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_headers_for_each", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
     // headers.keys/values/entries(handle_f64) -> f64 (NaN-boxed POINTER_TAG to ArrayHeader)
     module.declare_function("js_headers_keys", DOUBLE, &[DOUBLE]);
     module.declare_function("js_headers_values", DOUBLE, &[DOUBLE]);
@@ -1269,14 +1270,14 @@ pub(crate) fn declare_phase_b_strings_part2(module: &mut LlModule) {
         DOUBLE,
         &[DOUBLE, DOUBLE, DOUBLE, DOUBLE],
     );
-    module.declare_function("js_form_data_delete", DOUBLE, &[DOUBLE, I64]);
-    module.declare_function("js_form_data_get", DOUBLE, &[DOUBLE, I64]);
-    module.declare_function("js_form_data_get_all", DOUBLE, &[DOUBLE, I64]);
-    module.declare_function("js_form_data_has", DOUBLE, &[DOUBLE, I64]);
+    module.declare_function("js_form_data_delete", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_form_data_get", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_form_data_get_all", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_form_data_has", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_form_data_entries", DOUBLE, &[DOUBLE]);
     module.declare_function("js_form_data_keys", DOUBLE, &[DOUBLE]);
     module.declare_function("js_form_data_values", DOUBLE, &[DOUBLE]);
-    module.declare_function("js_form_data_for_each", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_form_data_for_each", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
     // Blob instance methods (issue #234) — handle is f64 (registry id).
     // arrayBuffer/bytes/text return a Promise pointer (i64); slice returns a
     // new blob handle as f64.

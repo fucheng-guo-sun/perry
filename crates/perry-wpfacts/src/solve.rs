@@ -9,13 +9,13 @@
 //! design section 3.2; `scripts/wpfacts_recompute.py` re-implements them.
 
 mod accessor_lookup;
-mod native_born;
 mod accessors;
 mod copy;
 mod define;
 mod forin_copy;
 mod lookup;
 pub(crate) mod map_vals;
+mod native_born;
 mod not_error;
 mod own_read;
 mod proto_first;
@@ -29,6 +29,7 @@ use crate::builtins;
 
 mod call_and_construct;
 mod native_value;
+pub(crate) mod own_descs;
 mod reflect_construct;
 mod shared;
 mod this_bind;
@@ -43,6 +44,7 @@ pub(crate) mod proxy;
 
 #[path = "solve/store.rs"]
 mod store;
+mod typed_stores;
 
 mod descriptor;
 mod escape;
@@ -1656,7 +1658,7 @@ impl Model {
                 // (`builtins::intrinsic_miss_on`).
                 // An own descriptor observes only the declared holder.
                 TokKind::NativeProto(..)
-                    if matches!(c, Cons::OwnDescriptor { .. })
+                    if matches!(c, Cons::OwnDescriptor { .. } | Cons::OwnDescs { .. })
                         && builtins::descriptor_prototype(self, *t).is_some() => {}
                 TokKind::NativeProto(..) if builtins::realm_proto_of(self, *t).is_some() => {}
                 TokKind::NativeProto(..) => native = true,
