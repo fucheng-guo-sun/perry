@@ -250,5 +250,58 @@ pub(crate) fn ns_native(m: &Model, t: Tok, ns: BuiltinNs, a: Atom, call: bool) -
         Some(Some(Mem::Proto)) => !call && name == "prototype",
         _ => false,
     };
-    own && !native_written(m, t, a)
+    own && !native_written(m, t, a) && ns_chain_unstored(m, ns, a)
+}
+
+/// Does no program store, accessor, definition or relink reach key `a` on
+/// builtin namespace `ns` or on a constructor of its chain (`ns_parent`)
+/// passed before the key's holder? [[Get]] (10.1.8.1) asks each in turn, so
+/// `Error.apply = g` is what `TypeError.apply` reads, and after
+/// `Object.setPrototypeOf(Error, P)` so is `P`'s. A store on a builtin
+/// constructor is in its fields only (`solve::store` records no native write
+/// for a `builtin_function`). A constructor no value names (no token) is
+/// written by nothing. Writes through ⊤ are `native_written`'s.
+///
+/// On a constructor without the key any stored value refuses, under an
+/// unknown key too. On the holder a stored object or function does
+/// (`Array.from = g`); a primitive alone may be a delete of another key
+/// (DELSEED1) or a store the own constant refuses
+/// (`Float32Array.BYTES_PER_ELEMENT`, 23.2.6.1), and does not.
+pub(crate) fn ns_chain_unstored(m: &Model, ns: BuiltinNs, a: Atom) -> bool {
+    let name = m.atoms[a as usize].as_str();
+    let empty = |n: Option<&NodeId>| {
+        n.is_none_or(|&n| {
+            let nd = &m.nodes[n as usize];
+            !nd.dropped() && nd.pts.is_empty() && nd.prim == 0
+        })
+    };
+    let mut at = Some(ns);
+    while let Some(ns) = at {
+        let own = members::ns_own_member(ns, name);
+        if let Some(&t) = m.tok_index.get(&TokKind::Builtin(ns)) {
+            let field = m.fields.get(&(t, a));
+            let stored = if own {
+                field.is_some_and(|&n| !m.nodes[n as usize].pts.is_empty())
+            } else {
+                !empty(field)
+                    || !empty(m.field_any.get(&t))
+                    || m.shaped_of.get(&t).is_some_and(|v| {
+                        v.iter()
+                            .any(|&(k, _, _)| m.shaped_stores.contains_key(&(t, k)))
+                    })
+                    || m.super_relink.contains(&t)
+            };
+            if stored
+                || native_written(m, t, a)
+                || m.accessor_keys.get(&t).is_some_and(|k| k.contains(&a))
+            {
+                return false;
+            }
+        }
+        if own {
+            return true;
+        }
+        at = ns_parent(ns);
+    }
+    true
 }
