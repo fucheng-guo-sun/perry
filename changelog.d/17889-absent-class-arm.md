@@ -1,0 +1,1 @@
+- perf(codegen,wpfacts): a method call whose receiver is one of a few program classes, some of which lack the method (`if (x instanceof A) x.onlyInA(); else ..`), is a switch on the class with a cold `TypeError` arm instead of a call by name. A call with up to 16 distinct bodies (was 8), and a call on a program class named like a builtin (`class Set`), take the same switch.
