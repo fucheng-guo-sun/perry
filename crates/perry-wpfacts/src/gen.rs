@@ -184,7 +184,6 @@ pub struct Gen<'a> {
     pub(crate) mods: Vec<ModInfo>,
     pub path_index: FxHashMap<String, u32>,
     pub exports: FxHashMap<(u32, Atom), NodeId>,
-    pub export_resolving: crate::pts::FxHashSet<(u32, Atom)>,
     /// U8: the key value each `js_object_literal_to_property_key` result
     /// converts (7.1.19 ToPropertyKey: a String key is itself), for the
     /// literal's computed own key (`Cons::OwnComputedKey`).
@@ -395,6 +394,23 @@ pub struct Gen<'a> {
     /// Negative control (`PERRY_FACTS_SABOTAGE=cellguard`): a cell
     /// narrowing never ends (it narrows past calls).
     pub cell_guard_sabotage: bool,
+    /// Negative control of rule AND-JOIN (`gen/narrow.rs`,
+    /// `PERRY_FACTS_SABOTAGE=andjoin`): the right operand's side alone.
+    pub and_join_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=g1true`): a failed
+    /// `x.f === true` is taken for a falsy `x.f`.
+    pub g1_sabotage: bool,
+    /// Negative control of rule R-ELEM-GUARD (`gen/narrow.rs`,
+    /// `PERRY_FACTS_SABOTAGE=elemguard`): every element
+    /// read of a rest array is taken for one no use of the array precedes.
+    pub elem_guard_sabotage: bool,
+    /// Rule R-ELEM-GUARD: the reads `p[c]` of the bodies being walked that
+    /// run before any use of the rest array `p` (`clean_stmts`), by address.
+    pub(crate) elem_clean: crate::pts::FxHashSet<usize>,
+    /// Rule R-ELEM-GUARD: the narrowing id of element `(module, p, c)`.
+    pub(crate) elem_ids: crate::pts::FxHashMap<(u32, u32, u32), u32>,
+    /// Rule R-ELEM-GUARD: the node of the last such read walked.
+    pub(crate) elem_nodes: crate::pts::FxHashMap<(u32, u32, u32), NodeId>,
     /// The parameters of the body being walked that a sloppy mapped
     /// `arguments` aliases (ECMA-262 10.4.4.7): a write of `arguments[i]`
     /// writes one at no write of it in the text (rule FOR-ASSIGN).
@@ -490,13 +506,15 @@ pub struct Gen<'a> {
     /// to that ancestor defines `m`): that ancestor's constructor leaks
     /// `this` for them (`Gen::settle_rule_m`).
     pub m_override_leaks: crate::pts::FxHashSet<TmplId>,
-    pub fn_inst_of: FxHashMap<FnIdx, TmplId>,
     pub field_init_fn: FxHashMap<TmplId, FnIdx>,
     pub static_init_fn: FxHashMap<TmplId, FnIdx>,
     pub prim_const: [NodeId; 9],
     /// One node per integer literal value, holding that Number with its
     /// point interval (`Gen::num_literal`); shared like `prim_const`.
     pub num_lits: FxHashMap<i64, NodeId>,
+    /// The `ClassExprFresh` node (its address) that evaluates each class
+    /// template: rule ONCE holds for a template with one such node only.
+    pub(crate) class_eval_site: FxHashMap<TmplId, usize>,
     pub(crate) shared_closures: shared_closures::SharedClosures<'a>,
     pub walked: crate::pts::FxHashSet<FnIdx>,
     /// DECISIONS 225: the bodies not walked yet because they are not
@@ -566,6 +584,15 @@ pub struct Gen<'a> {
     /// Rule ALIAS-GUARD: the `(v, x)` pairs of `let v = x` right before
     /// the early-exit guard being narrowed (`narrow::guard_aliases`).
     pub(crate) guard_aliases: Vec<(u32, u32)>,
+    /// Rule R-DIFF-CLIP: the `(v, d, x)` of `let v = d - x` in the same
+    /// run (`narrow::guard_aliases`' second list).
+    /// The fourth member are the webs (rule WEB) of the let's reads of `d`
+    /// and `x`: the test need not read them, and nothing writes them in
+    /// between, so a read of either at the test would be of that web.
+    pub(crate) guard_diffs: Vec<(u32, narrow::Bound, u32, Vec<(u32, Option<u32>)>)>,
+    /// The negative control of rule R-DIFF-CLIP in force
+    /// (`PERRY_FACTS_SABOTAGE=diffclip-<kind>`).
+    pub diff_clip_sabotage: narrow::DiffSab,
     /// Rule EXIT-ARM (`Gen::exit_arm_begin`): while the early-exit guard
     /// after an `if` is narrowed, the locals the arm that completes may
     /// write, each with the collector of the writes the `if` made.
@@ -654,6 +681,8 @@ pub struct Gen<'a> {
     pub leaving_write_sabotage: bool,
     /// `PERRY_FACTS_SABOTAGE=narrowelse`: exclusive arms (`narrow_arms_join`) keep only the last arm's writes.
     pub narrow_else_sabotage: bool,
+    /// `PERRY_FACTS_SABOTAGE=loopstep`: a `for` update's write of a narrowed local leaves the narrowing to the update's later reads (rule LOOP-STEP).
+    pub loop_step_sabotage: bool,
     /// Negative control (`PERRY_FACTS_SABOTAGE=vardeclwrite`): a loop's
     /// `var` declarators are not writes of the local
     /// (`Gen::narrow_enter_loop`).
@@ -662,6 +691,14 @@ pub struct Gen<'a> {
     /// predicate call narrows a local its own argument list wrote (rule
     /// ARG-WRITE, `narrow::holds_past_args`).
     pub arg_write_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=boundweb`): a read of
+    /// a split local takes a guard of another web (`Gen::narrowed_read`,
+    /// `Gen::web_read`, `Gen::in_bounds_holds`).
+    pub bound_web_sabotage: bool,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=aliaswrite`): rule
+    /// ALIAS-GUARD carries a fact over from a copy other code can write
+    /// (`narrow::guard_aliases`).
+    pub alias_write_sabotage: bool,
     /// The loops and `switch`es (`jumps`) and `try` statements (`tries`)
     /// the walk is inside: where an unlabeled `break`/`continue` lands, and
     /// whether a `throw` or a `finally` stays inside a narrowing's code.
@@ -759,7 +796,7 @@ pub struct Gen<'a> {
     /// `ForInKeys` it holds; or (E1) the for-of source local (and its
     /// `__forof_lit_arr_` copy) holding `Object.keys(o)` /
     /// `Object.getOwnPropertyNames(o)` of local `o`, with the key list.
-    pub(crate) for_in_keys_of: FxHashMap<(u32, u32), (u32, crate::model::KeyList)>,
+    pub(crate) for_in_keys_of: FxHashMap<(u32, u32), for_in::KeysOf>,
     /// A keys local made by a namespace pair (`namespace_pair`): the node of
     /// its generic arm's result (what a replaced member returns).
     pub(crate) keys_generic: FxHashMap<(u32, u32), NodeId>,
@@ -903,6 +940,7 @@ impl<'a> Gen<'a> {
         }
     }
 
+    #[cfg(test)]
     pub fn new(modules: Vec<(&'a str, &'a Module)>, relations: bool, explain: bool) -> Self {
         Self::new_observed(modules, relations, explain, false, false)
     }
@@ -1038,7 +1076,6 @@ impl<'a> Gen<'a> {
             mods: Vec::new(),
             path_index,
             exports: FxHashMap::default(),
-            export_resolving: Default::default(),
             prop_key_of: FxHashMap::default(),
             thrown,
             step: StepSplits::default(),
@@ -1119,6 +1156,12 @@ impl<'a> Gen<'a> {
             sum_guard_on: false,
             module_lets: Default::default(),
             cell_guard_sabotage: false,
+            and_join_sabotage: false,
+            g1_sabotage: false,
+            elem_guard_sabotage: false,
+            elem_clean: Default::default(),
+            elem_ids: Default::default(),
+            elem_nodes: Default::default(),
             mapped_params: None,
             webs: webs::WebsCount::from_env(),
             narrow_consts: Default::default(),
@@ -1154,11 +1197,11 @@ impl<'a> Gen<'a> {
             stand_ins: FxHashMap::default(),
             ctor_phase: FxHashMap::default(),
             m_override_leaks: crate::pts::FxHashSet::default(),
-            fn_inst_of: FxHashMap::default(),
             field_init_fn: FxHashMap::default(),
             static_init_fn: FxHashMap::default(),
             prim_const,
             num_lits: FxHashMap::default(),
+            class_eval_site: FxHashMap::default(),
             walked: Default::default(),
             pending_walk: Default::default(),
             unwalked: Vec::new(),
@@ -1184,6 +1227,8 @@ impl<'a> Gen<'a> {
             guard_ranges: true,
             guard_presence: true,
             guard_aliases: Vec::new(),
+            guard_diffs: Vec::new(),
+            diff_clip_sabotage: narrow::DiffSab::Off,
             exit_arm_written: Vec::new(),
             exit_arm_cells: None,
             exit_narrow_sabotage: false,
@@ -1207,8 +1252,11 @@ impl<'a> Gen<'a> {
             compound_get: None,
             leaving_write_sabotage: false,
             narrow_else_sabotage: false,
+            loop_step_sabotage: false,
             var_decl_write_sabotage: false,
             arg_write_sabotage: false,
+            bound_web_sabotage: false,
+            alias_write_sabotage: false,
             jumps: 0,
             total_switch: None,
             tries: 0,

@@ -585,7 +585,7 @@ pub(crate) fn run(
         ),
         optimistic_json_key: std::env::var("PERRY_FACTS_OPTIMISTIC_JSON_KEY").as_deref() == Ok("1"),
         computed_proto_writes: perry_codegen::proto_guard_flag::allowed(),
-        json_positions: std::env::var("PERRY_FACTS_JSON_POSITIONS").as_deref() == Ok("1"),
+        no_json_positions: false,
         node_addons,
         host,
         // The STOP diagnostics name a CJS module's position by the file's
@@ -1177,6 +1177,9 @@ fn elision_for(
     if let Some(module) = pf.module_paths.iter().position(|p| p == path) {
         out.native_member_calls =
             perry_wpfacts::native_member_calls_of(pf, module, namespace_pairs_on());
+        // The `.call` / `.apply` sites among them that read `Function.prototype`'s.
+        out.function_member_calls =
+            perry_wpfacts::function_member_calls_of(pf, module, namespace_pairs_on());
         // HASOWN6: the `.call` sites proven to call `hasOwnProperty`.
         out.has_own_calls = perry_wpfacts::has_own_calls_of(pf, module);
         // OHOP: the `o.hasOwnProperty(k)` sites proven to call the intrinsic.
@@ -1479,6 +1482,7 @@ fn elision_for(
             .extend(mb.quiet_ta_store_keys.iter().copied());
         out.numeric_ta_store_keys
             .extend(mb.numeric_ta_store_keys.iter().copied());
+        out.ta_key_miss.extend(mb.ta_key_miss.iter().copied());
         out.primitive_reads
             .extend(mb.primitive_reads.iter().cloned());
         out.primitive_elements
@@ -2333,7 +2337,7 @@ pub(crate) fn activation(
         ),
         optimistic_json_key: std::env::var("PERRY_FACTS_OPTIMISTIC_JSON_KEY").as_deref() == Ok("1"),
         computed_proto_writes: perry_codegen::proto_guard_flag::allowed(),
-        json_positions: std::env::var("PERRY_FACTS_JSON_POSITIONS").as_deref() == Ok("1"),
+        no_json_positions: false,
         node_addons,
         native_externs,
         sabotage: std::env::var("PERRY_FACTS_SABOTAGE")

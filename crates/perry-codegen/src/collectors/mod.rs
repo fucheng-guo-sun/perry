@@ -41,7 +41,7 @@ pub(crate) mod life_claims;
 mod literal_method_home;
 mod local_refs;
 mod loop_bounded_i32;
-pub(crate) use loop_bounded_i32::collect_written_locals;
+pub(crate) use loop_bounded_i32::{collect_written_locals, with_set_fallback_local};
 mod loop_pushed_arrays;
 #[cfg(test)]
 mod loop_pushed_arrays_tests;
@@ -83,6 +83,7 @@ pub(crate) mod suffix_strings;
 mod this_as_value;
 pub(crate) mod typed_locals;
 mod uppercase_strings;
+pub(crate) mod var_proof_scope;
 #[cfg(test)]
 mod walker_coverage_tests;
 

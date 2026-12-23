@@ -147,6 +147,8 @@ mod rest_fields_tests;
 pub(crate) mod stack_guard;
 #[cfg(test)]
 mod stack_guard_leaf_tests;
+#[cfg(test)]
+mod store_order_tests;
 pub(crate) mod tdz_module_check;
 pub(crate) use bitset_test::is_u32_bitset_test;
 pub(crate) mod accessor_literal;
@@ -162,6 +164,9 @@ pub(crate) mod facts_number;
 mod helpers;
 mod i32_fast_path;
 mod index;
+pub(crate) mod loop_carried;
+#[cfg(test)]
+mod loop_carried_tests;
 pub(crate) mod nanbox_inline;
 mod native_memory;
 mod native_record;
@@ -243,11 +248,11 @@ pub(crate) use proven_view_guarded::{
     try_lower_proven_view_guarded_load, try_lower_proven_view_guarded_store,
 };
 pub(crate) use range_facts::{
-    bounds_for_buffer_access_width, effective_alias_state_for_access,
+    bounds_for_buffer_access_width, effective_alias_state_for_access, forget_var_proofs,
     guarded_buffer_indices_for_condition, int_range_expr, invalidate_local_write_facts,
     local_value_alias_root, record_int_facts_for_let, record_int_facts_for_local_set,
-    record_int_facts_for_update, record_local_value_alias_for_write, while_condition_range_fact,
-    IntRange, IntRangeFact,
+    record_int_facts_for_update, record_local_value_alias_for_write, start_nonnegative,
+    starts_nonnegative, while_condition_range_fact, IntRange, IntRangeFact,
 };
 pub(crate) use range_facts::{facts_local_range, facts_local_ranges};
 pub(crate) use strings::emit_string_literal_global;
@@ -263,8 +268,7 @@ pub(crate) use v8_interop::{
 pub(crate) use write_barrier::{
     emit_array_numeric_write_note_on_block, emit_gated_root_nanbox_store,
     emit_jsvalue_slot_store_on_block, emit_jsvalue_slot_store_pointer_tested,
-    emit_jsvalue_slot_store_pointer_tested_known, emit_jsvalue_slot_store_scalar_aware_on_block,
-    emit_jsvalue_slot_store_value_tested, emit_jsvalue_slot_store_with_value_bits_on_block,
+    emit_jsvalue_slot_store_pointer_tested_known, emit_jsvalue_slot_store_value_tested,
     emit_layout_note_slot_on_block, emit_may_carry_heap_pointer_check,
     emit_root_nanbox_store_for_expr, emit_root_nanbox_store_on_block,
     emit_scalar_aware_store_gated_on_pointerness, emit_write_barrier,
@@ -539,6 +543,9 @@ pub(crate) struct FnCtx<'a> {
     /// initializer. Unlike `local_types`, this map never receives a declared
     /// annotation or a type inferred from one.
     pub proven_local_types: std::collections::HashMap<u32, HirType>,
+    /// `var` bindings whose declarator's proofs end before some later read
+    /// (`collectors::var_proof_scope`, applied by `stmt::end_var_proofs`).
+    pub var_proof_scopes: &'a crate::collectors::var_proof_scope::VarProofScopes,
     /// Closed World 5d (`collectors/typed_locals.rs`): body locals whose
     /// every executable write produces this type by construction and whose
     /// every read follows a write. Holds at every read, reassigned or not.
@@ -1484,6 +1491,10 @@ pub(crate) struct FnCtx<'a> {
     /// R-NOPOLL-PRIVATE: while a loop's call-free copy is lowered, where it
     /// leaves to and the inner clones that hold locals in private storage.
     pub nopoll_private: Option<crate::stmt::NopollPrivate>,
+    /// R-NOPOLL-RESUME: while a split loop's generic copy is lowered, the
+    /// address of that loop's init. A cut from the call-free copy enters the
+    /// generic copy mid-loop, where the init's literal is not the counter.
+    pub nopoll_resumed_init: Option<usize>,
     /// R-TA-HOLD: binding -> (kind, length slot, base slot).
     pub ta_held: std::collections::HashMap<u32, (u8, crate::block::TaHold)>,
     /// R-TA-HOLD: the live regions lowered so far (`ta_hold::prove_regions`).
@@ -2122,6 +2133,9 @@ pub(crate) struct FnCtx<'a> {
     /// i32 slots of the raw element word a `let` was initialized from
     /// (`int_twin`).
     pub int_twins: crate::expr::int_twin::Twins,
+    /// R-REGION-VAR: counters whose `for (var j = a; ...)` head was lowered as
+    /// the declaration in front of the loop.
+    pub var_heads: std::collections::HashSet<u32>,
     /// Scoped local integer ranges derived from loop/while guards.
     pub int_range_facts: Vec<IntRangeFact>,
     /// Monotonic source for loop-local proof scopes. Loop exit removes only
@@ -2131,6 +2145,9 @@ pub(crate) struct FnCtx<'a> {
     /// Mutable locals known to be non-negative at the current point. While
     /// guards provide the upper bound; this set supplies the lower bound.
     pub nonnegative_integer_locals: std::collections::HashSet<u32>,
+    /// Those of them that the statement list being lowered made one
+    /// (`range_facts::start_nonnegative`): they end with the list.
+    pub nonnegative_integer_starts: std::collections::HashSet<u32>,
     /// #10509: synthesized `arguments` locals whose slot holds the caller's
     /// raw argument bundle because the prologue proved the Arguments object
     /// unobservable (`codegen::arguments::arguments_elision`). Their
@@ -3154,7 +3171,13 @@ impl<'a> FnCtx<'a> {
     /// narrowing that outlives its branch, which is the wrong-code shape this
     /// module exists to prevent. Inventoried by
     /// `scripts/local_binding_type_audit.py` like the other two accessors.
+    ///
+    /// A `var` whose proofs end with a statement list has none to restore: the
+    /// code in between may have ended it.
     pub(crate) fn snapshot_guarded_proof(&self, id: &u32) -> Option<HirType> {
+        if self.var_proof_scopes.contains_key(id) {
+            return None;
+        }
         self.proven_local_types.get(id).cloned()
     }
 

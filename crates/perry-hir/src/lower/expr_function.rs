@@ -297,7 +297,7 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
             param
         };
         if is_destructuring_pattern(inner_pat) {
-            destructuring_params.push((param_id, inner_pat.clone()));
+            destructuring_params.push((param_id, param.clone()));
         }
     }
 
@@ -454,7 +454,7 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
     // TAG_UNDEFINED, and the body never sees the default. Mirror the
     // identical desugar on `lower_fn_decl` / constructor / class method
     // bodies (lower_decl.rs:406 / :2156 / :2465).
-    let default_stmts = crate::lower_decl::build_default_param_stmts(&params);
+    let default_stmts = crate::lower_decl::build_default_param_stmts(&params, &mut body);
     if !default_stmts.is_empty() {
         let mut new_body = default_stmts;
         new_body.append(&mut body);
@@ -741,7 +741,7 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
             &param.pat
         };
         if is_destructuring_pattern(inner_pat) {
-            destructuring_params.push((param_id, inner_pat.clone()));
+            destructuring_params.push((param_id, param.pat.clone()));
         }
     }
     // #677: synthesize `arguments` for non-arrow function expressions when the
@@ -1249,7 +1249,7 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
                 // shape `(function(e){…class s{…}…})(t)` declares superstruct's
                 // `Struct` = `class s`, which collided with other `class s` in
                 // the bundle and was dedup-skipped). See `class_renames`.
-                ctx.maybe_rename_colliding_class(class_decl.ident.sym.as_str(), block.span.lo.0);
+                ctx.maybe_rename_colliding_class(&class_decl.ident);
                 let cname = class_decl.ident.sym.to_string();
                 ctx.forward_class_decl_depth
                     .entry(cname.clone())
@@ -1293,6 +1293,8 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
             } else {
                 let mut func_decls = Vec::new();
                 let mut exec_stmts = Vec::new();
+                let items = block.stmts.iter().map(super::dead_zone::Item::Stmt);
+                let zone = super::dead_zone::enter(ctx, items);
                 for stmt in &block.stmts {
                     let lowered = crate::lower_decl::lower_body_stmt(ctx, stmt)?;
                     match stmt {
@@ -1300,6 +1302,7 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
                         _ => exec_stmts.extend(lowered),
                     }
                 }
+                super::dead_zone::leave(ctx, zone, &mut exec_stmts);
                 let mut combined: Vec<Stmt> = Vec::with_capacity(
                     nested_var_prologue.len() + func_decls.len() + exec_stmts.len(),
                 );
@@ -1455,7 +1458,7 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
     }
 
     // Refs #486: same default-param desugar as lower_arrow above.
-    let default_stmts = crate::lower_decl::build_default_param_stmts(&params);
+    let default_stmts = crate::lower_decl::build_default_param_stmts(&params, &mut body);
     // Record the param-prologue length for generator function expressions
     // (`async function*([x] = d){}`) so the generator transform runs param
     // binding synchronously at call time (spec FunctionDeclarationInstantiation

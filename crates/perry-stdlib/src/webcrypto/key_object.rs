@@ -4,7 +4,8 @@ use crate::crypto::util::{
     ed25519_private_surrogate, ed25519_public_surrogate, parse_ed25519_private_surrogate,
     parse_ed25519_public_surrogate, parse_p256_signing_key_pem, parse_p256_verifying_key_pem,
     parse_rsa_private_key_pem, parse_rsa_public_key_pem, parse_x25519_private_surrogate,
-    parse_x25519_public_surrogate, x25519_private_surrogate, x25519_public_surrogate, Zeroizing,
+    parse_x25519_public_surrogate, x25519_private_surrogate, x25519_public_surrogate,
+    KeyKind as KeyObjectKind, Zeroizing,
 };
 
 unsafe fn throw_type_error(message: &str) -> ! {
@@ -172,40 +173,59 @@ pub(super) unsafe fn js_webcrypto_key_object_to_crypto_key(
     f64::from_bits(JSValue::pointer(buf as *const u8).bits())
 }
 
-/// `asymmetricKeyObject.export({ format: "jwk" })` for RSA and P-256 keys: the
-/// PEM-backed surrogate is re-encoded as a plain JWK object. A private key throws
-/// when `options` has a `passphrase`, because a JWK cannot be encrypted.
+/// `asymmetricKeyObject.export({ format: "jwk" })`. A private key throws when
+/// `options` has a `passphrase`, because a JWK cannot be encrypted.
 pub(super) unsafe fn js_webcrypto_key_object_export_jwk(key_bits: f64, options: f64) -> f64 {
-    use crate::crypto::util::{
-        ec_p256_private_jwk_object, ec_p256_public_jwk_object, rsa_private_jwk_object,
-        rsa_public_jwk_object,
-    };
-    let (runtime_kind, asym_type) = perry_runtime::string::asymmetric_key_meta(key_bits)
-        .unwrap_or_else(|| throw_type_error("KeyObject.export receiver is not a KeyObject"));
-    let key_string = string_from_jsvalue(key_bits.to_bits())
-        .unwrap_or_else(|| throw_type_error("KeyObject.export receiver is not a KeyObject"));
-    if runtime_kind == 2 {
+    let (text, kind, asym_type) = key_object_text(key_bits);
+    if matches!(kind, KeyObjectKind::Private) {
         crate::crypto::util::refuse_jwk_export_encryption(options.to_bits());
     }
-    let object = match (asym_type, runtime_kind) {
-        (1, 2) => {
-            parse_rsa_private_key_pem(&key_string).and_then(|key| rsa_private_jwk_object(&key))
+    key_object_jwk(&text, kind, asym_type)
+}
+
+/// The text, kind and type id of an asymmetric KeyObject.
+unsafe fn key_object_text(key: f64) -> (Zeroizing<String>, KeyObjectKind, u8) {
+    let (Some((kind, asym_type)), Some(text)) = (
+        perry_runtime::string::asymmetric_key_meta(key),
+        string_from_jsvalue(key.to_bits()),
+    ) else {
+        throw_type_error("KeyObject.export receiver is not a KeyObject");
+    };
+    let kind = if kind == 2 {
+        KeyObjectKind::Private
+    } else {
+        KeyObjectKind::Public
+    };
+    (Zeroizing::new(text), kind, asym_type)
+}
+
+/// The JWK of the key a KeyObject holds as `text`.
+pub(crate) unsafe fn key_object_jwk(text: &str, kind: KeyObjectKind, asym_type: u8) -> f64 {
+    use crate::crypto::ec_sign::{
+        is_ec_asym_type, parse_ec_public_key_pem, parse_ec_signing_key_pem,
+    };
+    use crate::crypto::util::{
+        ec_private_jwk_object, ec_public_jwk_object, rsa_private_jwk_object, rsa_public_jwk_object,
+    };
+    let object = match (asym_type, kind) {
+        (1, KeyObjectKind::Private) => {
+            parse_rsa_private_key_pem(text).and_then(|key| rsa_private_jwk_object(&key))
         }
-        (1, 1) => parse_rsa_public_key_pem(&key_string).and_then(|key| rsa_public_jwk_object(&key)),
-        (2, 2) => match crate::crypto::ec_sign::parse_ec_signing_key_pem(&key_string) {
-            Some(crate::crypto::ec_sign::EcSigningKey::P256(key)) => {
-                ec_p256_private_jwk_object(&key)
-            }
-            _ => None,
-        },
-        (2, 1) => parse_p256_verifying_key_pem(&key_string)
-            .and_then(|key| ec_p256_public_jwk_object(&key.into())),
-        (3, _) => parse_ed25519_public_surrogate(&key_string).map(|public| {
-            let secret = parse_ed25519_private_surrogate(&key_string).map(|key| key.to_bytes());
+        (1, KeyObjectKind::Public) => {
+            parse_rsa_public_key_pem(text).and_then(|key| rsa_public_jwk_object(&key))
+        }
+        (ec, KeyObjectKind::Private) if is_ec_asym_type(ec) => {
+            parse_ec_signing_key_pem(text).and_then(|key| ec_private_jwk_object(&key))
+        }
+        (ec, KeyObjectKind::Public) if is_ec_asym_type(ec) => {
+            parse_ec_public_key_pem(text).and_then(|key| ec_public_jwk_object(&key))
+        }
+        (3, _) => parse_ed25519_public_surrogate(text).and_then(|public| {
+            let secret = parse_ed25519_private_surrogate(text).map(|key| key.to_bytes());
             okp_jwk_object("Ed25519", &public.to_bytes(), secret.as_ref())
         }),
-        (4, _) => parse_x25519_public_surrogate(&key_string).map(|public| {
-            let secret = parse_x25519_private_surrogate(&key_string);
+        (4, _) => parse_x25519_public_surrogate(text).and_then(|public| {
+            let secret = parse_x25519_private_surrogate(text);
             okp_jwk_object("X25519", &public, secret.as_ref())
         }),
         _ => throw_type_error(
@@ -223,37 +243,32 @@ unsafe fn okp_jwk_object(
     crv: &str,
     public: &[u8; 32],
     secret: Option<&[u8; 32]>,
-) -> *mut perry_runtime::ObjectHeader {
+) -> Option<*mut perry_runtime::ObjectHeader> {
     use perry_base64::Engine;
     let b64u = |bytes: &[u8]| perry_base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    let obj = scope.root_raw_mut_ptr(js_object_alloc(0, 4));
-    set_object_string_field(obj.get_raw_mut_ptr(), b"kty", "OKP");
-    set_object_string_field(obj.get_raw_mut_ptr(), b"crv", crv);
-    set_object_string_field(obj.get_raw_mut_ptr(), b"x", &b64u(public));
-    if let Some(secret) = secret {
-        set_object_string_field(obj.get_raw_mut_ptr(), b"d", &b64u(secret));
+    let x = b64u(public);
+    let d = secret.map(|secret| b64u(secret));
+    let mut fields: Vec<(&[u8], &str)> = vec![(b"kty", "OKP"), (b"crv", crv), (b"x", &x)];
+    if let Some(d) = &d {
+        fields.push((b"d", d));
     }
-    obj.get_raw_mut_ptr()
+    string_fields_object(&fields)
 }
 
-/// node's `export({ format: "pem" })` of an asymmetric KeyObject: the PEM it
-/// holds, or the PKCS#8 / SPKI of an Ed25519 / X25519 surrogate, encrypted when
-/// `options` names a cipher for a private key.
+/// `asymmetricKeyObject.export(options)` for every format but `jwk`.
 pub(super) unsafe fn js_webcrypto_key_object_export_pem(key: f64, options: f64) -> f64 {
-    use crate::crypto::util::{curve25519_pem_from_surrogate, private_pem_for_encoding};
-    let (Some((kind, _)), Some(text)) = (
-        perry_runtime::string::asymmetric_key_meta(key),
-        string_from_jsvalue(key.to_bits()),
-    ) else {
-        throw_type_error("KeyObject.export receiver is not a KeyObject");
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let key = scope.root_nanbox_f64(key);
+    perry_runtime::validators::validate_object(options, "options");
+    let (_, kind, asym_type) = key_object_text(key.get_nanbox_f64());
+    let key_type = match asym_type {
+        1 => "rsa",
+        ec if crate::crypto::ec_sign::is_ec_asym_type(ec) => "ec",
+        _ => "",
     };
-    let mut pem = curve25519_pem_from_surrogate(&text).unwrap_or(text);
-    if kind == 2 {
-        pem = private_pem_for_encoding(pem, options.to_bits(), "options");
-    }
-    let ptr = perry_runtime::js_string_from_bytes(pem.as_ptr(), pem.len() as u32);
-    f64::from_bits(JSValue::string_ptr(ptr).bits())
+    let encoding =
+        crate::crypto::key_encoding::parse_key_encoding(options, "options", kind, key_type);
+    encoding.encode(&key_object_text(key.get_nanbox_f64()).0, kind, asym_type)
 }
 
 /// Read a registered CryptoKey's raw material straight out of its BufferHeader.
@@ -273,11 +288,12 @@ unsafe fn crypto_key_bytes(addr: usize) -> Vec<u8> {
 /// Re-encode an asymmetric CryptoKey's WebCrypto key material (SPKI/PKCS#8 DER
 /// for RSA, a SEC1 point / raw scalar for EC, raw 32-byte keys for Ed/X25519)
 /// into the PEM / internal-surrogate string form Perry's KeyObject surrogates
-/// use, plus the `asymmetric_key_meta` type id (1 rsa, 2 ec, 3 ed25519,
+/// use, plus the `asymmetric_key_meta` type id (1 rsa, 2/5/6 ec, 3 ed25519,
 /// 4 x25519, 7-9 ML-KEM, 10-12 ML-DSA). Returns `None` for key types Perry has
 /// no KeyObject surrogate for (Ed448 / X448) — the caller turns that into a throw, never a silent
 /// `undefined`.
 fn asymmetric_key_surrogate(mat: CryptoKeyMaterial, bytes: &[u8]) -> Option<(String, u8)> {
+    use crate::crypto::ec_sign::{ASYM_EC_P384, ASYM_EC_P521};
     let ed_key: Option<[u8; 32]> = bytes.try_into().ok();
     match (mat.algo, mat.kind) {
         (KeyAlgo::RsassaPkcs1 | KeyAlgo::RsaPss | KeyAlgo::RsaOaep, KeyKind::Public) => {
@@ -298,19 +314,31 @@ fn asymmetric_key_surrogate(mat: CryptoKeyMaterial, bytes: &[u8]) -> Option<(Str
         }
         (KeyAlgo::EcdsaP384 | KeyAlgo::EcdhP384, KeyKind::Public) => {
             let key = P384PublicKey::from_sec1_bytes(bytes).ok()?;
-            Some((key.to_public_key_pem(Default::default()).ok()?, 2))
+            Some((
+                key.to_public_key_pem(Default::default()).ok()?,
+                ASYM_EC_P384,
+            ))
         }
         (KeyAlgo::EcdsaP384 | KeyAlgo::EcdhP384, KeyKind::Private) => {
             let key = P384SecretKey::from_slice(bytes).ok()?;
-            Some((key.to_pkcs8_pem(Default::default()).ok()?.to_string(), 2))
+            Some((
+                key.to_pkcs8_pem(Default::default()).ok()?.to_string(),
+                ASYM_EC_P384,
+            ))
         }
         (KeyAlgo::EcdsaP521 | KeyAlgo::EcdhP521, KeyKind::Public) => {
             let key = P521PublicKey::from_sec1_bytes(bytes).ok()?;
-            Some((key.to_public_key_pem(Default::default()).ok()?, 2))
+            Some((
+                key.to_public_key_pem(Default::default()).ok()?,
+                ASYM_EC_P521,
+            ))
         }
         (KeyAlgo::EcdsaP521 | KeyAlgo::EcdhP521, KeyKind::Private) => {
             let key = P521SecretKey::from_slice(bytes).ok()?;
-            Some((key.to_pkcs8_pem(Default::default()).ok()?.to_string(), 2))
+            Some((
+                key.to_pkcs8_pem(Default::default()).ok()?.to_string(),
+                ASYM_EC_P521,
+            ))
         }
         (KeyAlgo::Ed25519, KeyKind::Public) => {
             let key = ed25519_dalek::VerifyingKey::from_bytes(&ed_key?).ok()?;
@@ -425,5 +453,26 @@ mod zeroize_tests {
     #[test]
     fn key_material_is_cleared_on_drop() {
         let _: unsafe fn(&str, KeyKind, u8) -> Zeroizing<Vec<u8>> = key_material;
+    }
+}
+
+#[cfg(test)]
+mod rooting_tests {
+    use super::*;
+    use crate::crypto::util::jwk_rooting_tests::members_survive_moving_collections;
+
+    #[test]
+    fn okp_jwk_members_survive_a_moving_collection() {
+        use perry_base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let expected = vec![
+            (&b"kty"[..], "OKP".to_string()),
+            (b"crv", "X25519".into()),
+            (b"x", URL_SAFE_NO_PAD.encode([1u8; 32])),
+            (b"d", URL_SAFE_NO_PAD.encode([2u8; 32])),
+        ];
+        members_survive_moving_collections(
+            || unsafe { okp_jwk_object("X25519", &[1; 32], Some(&[2; 32])) },
+            expected,
+        );
     }
 }

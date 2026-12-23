@@ -53,7 +53,6 @@ use std::sync::Once;
 use perry_ffi::{gc_register_mutable_root_scanner_named, iter_handles_of_mut, GcRootVisitor};
 
 mod bun_server;
-pub(crate) use bun_server::call_catching;
 mod client_error;
 mod cluster_bind;
 mod dispatch_ext;
@@ -86,6 +85,7 @@ pub use http2_server::*;
 pub use https_server::*;
 pub use request::*;
 pub use response::*;
+pub(crate) use server::object::enumerable_method;
 pub use server::*;
 
 // ============================================================================

@@ -548,6 +548,9 @@ pub struct LoweringContext {
     /// Module-level enums bound to their runtime object (`enum_value_binding`):
     /// a later declaration of the same name merges into that local.
     pub(crate) enum_object_locals: HashMap<String, LocalId>,
+    /// Every local that is an enum's own binding, which tells it from a
+    /// parameter or local of the same name (`LoweringContext::enum_in_scope`).
+    pub(crate) enum_locals: HashSet<LocalId>,
     /// Implicit enum-member lexical scope and the start of nested local bindings.
     pub(crate) enum_initializer_scope: Option<(String, usize)>,
     /// Subset of `pre_registered_module_vars` that came from syntactic `var`
@@ -674,6 +677,10 @@ pub struct LoweringContext {
     /// (cleared) at the top of `lower_new` so it scopes to that single
     /// re-dispatched callee and never leaks into argument lowering.
     pub(crate) global_intrinsic_new_once: bool,
+    /// The right-hand side of the destructuring assignment whose value is used
+    /// that is being lowered. Its statement form reads a parameter instead
+    /// (`expr_assign::assignment_iife`), and takes this to name the source.
+    pub(crate) used_assignment_source: Option<crate::destructuring::AssignmentSource>,
     /// Active `with` object environment records. Each frame points at the
     /// synthetic local that stores the object value and the locals length when
     /// the frame was entered, so declarations inside the block/function can
@@ -703,23 +710,15 @@ pub struct LoweringContext {
     /// (one defined inside a function body or expression) counts as defined
     /// at the start.
     pub(crate) class_def_positions: HashMap<String, usize>,
-    /// Names of lexical `let`/`const`/`class` bindings declared in the current
-    /// (or an enclosing, same-function) block scope that are still resolvable as
-    /// forward references — i.e. a bare read of the name before its declarator
-    /// lowers to a throwing get. Used ONLY by the `typeof` lowering (#6062): a
-    /// `typeof <name>` whose operand isn't yet a live local suppresses the throw
-    /// (spec `GetValue`-skips for unresolvable refs → `"undefined"`), but a
-    /// declared-but-uninitialized lexical in its TDZ must throw. Presence here
-    /// distinguishes a forward lexical (→ throw) from a genuinely undeclared
-    /// global name (→ `"undefined"`). Populated per block by
-    /// `lower_stmts_using_aware` (pre-scan of the block's direct lexical decls)
-    /// and cleared across function boundaries in `enter_scope`/`exit_scope`,
-    /// since a `typeof` inside a nested closure is runtime-timing-dependent and
-    /// must not statically throw. A post-declaration `typeof` never consults this
-    /// — by then the name is a live local and never reaches the suppressing arm.
-    pub(crate) forward_lexical_names: HashSet<String>,
-    /// Function-boundary save stack for `forward_lexical_names` (see above).
-    pub(crate) forward_lexical_saves: Vec<HashSet<String>>,
+    /// The visible placeholders of `lower::dead_zone`.
+    pub(crate) dead_bindings: Vec<super::dead_zone::DeadBinding>,
+    /// What each active `enter_scope` hid; `None` for a scope that runs in
+    /// place.
+    pub(crate) dead_binding_saves: Vec<Option<Vec<super::dead_zone::DeadBinding>>>,
+    /// The next `enter_scope` is for code that runs where it stands (a catch
+    /// clause, a synthesized immediately called arrow), so it keeps the
+    /// placeholders visible.
+    pub(crate) next_scope_runs_in_place: bool,
     /// Names bound by an enclosing `catch (e)` parameter that is currently in
     /// scope (a stack, innermost last). Annex B B.3.4: a `var e = init;` whose
     /// name collides with a live catch parameter assigns to that *catch
@@ -877,6 +876,9 @@ pub struct LoweringContext {
     /// `lookup_imported_func` does not answer for them; code that asks what a
     /// receiver's annotation names must consult this set too.
     pub(crate) type_only_import_names: HashSet<String>,
+    /// Local names the module's `import` declarations bind to a value, native
+    /// modules included; see `LoweringContext::import_is_shadowed`.
+    pub(crate) import_declaration_names: HashSet<String>,
     /// #5432: locals initialized from a member-call `.fetch(...)` — the
     /// Fetch-API / WinterCG convention every server framework exposes (Hono
     /// `app.fetch`, itty-router, Cloudflare Workers handlers) returns a native
@@ -1039,13 +1041,11 @@ pub struct LoweringContext {
     /// the body's X is renamed `X$<n>` and `X -> X$<n>` recorded so every
     /// reference in that body binds to the lexically-correct class.
     ///
-    /// The value is `(registration key, scope key)`, where the scope key is the
-    /// source span of the LEXICAL SCOPE that minted the alias. #9466: without
-    /// it there was one alias per NAME — a nested body inherited the enclosing
-    /// body's alias, saw "already renamed", and registered its own `class X`
-    /// under the OUTER body's key, so the two classes shared one ClassId and
-    /// the inner body was silently dropped. With it there is one alias per
-    /// (name, scope), which is what a lexical declaration actually is.
+    /// The value is `(registration key, offset of the declared identifier)`.
+    /// #9466: the offset gives one alias per DECLARATION. With one per NAME, a
+    /// nested body's `class X` would take the enclosing body's key, and the
+    /// two classes would share one ClassId. It also keys
+    /// `lexical_forward_decls`, which holds the declaration's forward cell.
     ///
     /// Bracketed at every scope that can declare a class: the function-body
     /// Phase-1.5 scans in `lower_fn_body_block_stmt` / `lower_fn_expr`

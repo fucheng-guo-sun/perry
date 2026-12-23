@@ -58,6 +58,7 @@ pub(super) fn settle(
                     cached_headers: 0,
                     cached_body_stream: None,
                     body_stream: None,
+                    file_error: None,
                 },
             );
             queue_promise_resolution(promise_ptr, true, handle_to_f64(id).to_bits());
@@ -258,7 +259,7 @@ fn data(url: &url::Url, method: &str) -> Result<Local, Rejection> {
     let (mime_type, body) =
         process_data_url(url).ok_or_else(|| network_error("failed to fetch the data URL"))?;
     let mut headers = HeadersStore::default();
-    headers.append("content-type", &mime_type);
+    headers.append("Content-Type", &mime_type);
     // Any method is served; a HEAD response's body is null.
     let head = method.eq_ignore_ascii_case("HEAD");
     Ok(Local {

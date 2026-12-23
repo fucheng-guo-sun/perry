@@ -1438,6 +1438,8 @@ pub(super) fn ns_statics(ns: BuiltinNs) -> NsStatics {
                 ("prototype", Mem::Proto),
                 ("from", Mem::Fn),
                 ("concat", Mem::Fn),
+                ("zip", Mem::Fn),
+                ("zipKeyed", Mem::Fn),
             ]),
         ),
         // `console` is one native namespace object (native_module.rs
@@ -1910,6 +1912,14 @@ pub(super) fn realm_confirms_absent(ns: BuiltinNs, name: &str, chain: bool) -> b
         })
 }
 
+/// Does declaration `e` state none of its object's own members? Its only
+/// own property is then `__module__`, the field that names the runtime's
+/// member table (`fs.constants`, `os.constants`: perry-runtime
+/// native_module/constants.rs), which answers a member by name.
+pub(crate) fn members_unstated(e: &RealmEntry) -> bool {
+    matches!(e.own, [p] if p.key == "__module__")
+}
+
 /// Does the realm declare `name` on namespace `ns` (MATHB1)?
 pub(crate) fn ns_declares(ns: BuiltinNs, name: &str) -> bool {
     matches!(ns_member(ns, name), Some(Some(_)))
@@ -1957,7 +1967,7 @@ fn described_member(description: NsStatics, name: &str) -> Option<Option<Mem>> {
 /// constructor on its chain (`NsProto::Constructor`: `TypeError`, then
 /// `Error`) hold it? A host or undescribed namespace, or a chain that ends
 /// elsewhere: false.
-pub(super) fn ns_ctor_lacks(ns: BuiltinNs, name: &str) -> bool {
+pub(crate) fn ns_ctor_lacks(ns: BuiltinNs, name: &str) -> bool {
     let mut at = ns;
     loop {
         if is_host(at) {
