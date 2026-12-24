@@ -224,6 +224,7 @@ fn lower_index_i32(ctx: &mut FnCtx<'_>, index: &Expr) -> Result<String> {
         ctx.clamp_u8_functions,
         ctx.integer_returning_functions,
         ctx.i32_identity_functions,
+        ctx.unsigned_i32_locals,
     ) {
         lower_expr_as_i32(ctx, index)
     } else {
@@ -1238,6 +1239,7 @@ pub(crate) fn lower(
                 ctx.clamp_u8_functions,
                 ctx.integer_returning_functions,
                 ctx.i32_identity_functions,
+                ctx.unsigned_i32_locals,
             );
             let val_is_i32 = can_lower_expr_as_i32(
                 value,
@@ -1250,6 +1252,7 @@ pub(crate) fn lower(
                 ctx.clamp_u8_functions,
                 ctx.integer_returning_functions,
                 ctx.i32_identity_functions,
+                ctx.unsigned_i32_locals,
             );
             // `idx_d` / `val_d`: the key and value as Numbers, for an
             // unproven receiver's dynamic miss.
@@ -1264,6 +1267,10 @@ pub(crate) fn lower(
             // `raw_value`: the assignment's result when the value is no exact
             // int32 (`(u8[i] = 1.5)` is 1.5, not the stored 1).
             let mut raw_value = None;
+            // A used result is the right-hand side itself, not the byte's
+            // chain (ECMA-262 13.15.2): the chain gives only ToInt32 of it.
+            let val_is_i32 = val_is_i32
+                && (value_discarded || super::misc_methods::chain_value_is_int32(ctx, value));
             let (val_i32, val_d) = if val_is_i32 {
                 let i32v = lower_expr_as_i32(ctx, value)?;
                 let d = (!proven).then(|| ctx.block().sitofp(I32, &i32v, DOUBLE));
@@ -1417,6 +1424,7 @@ pub(crate) fn lower(
                 ctx.clamp_u8_functions,
                 ctx.integer_returning_functions,
                 ctx.i32_identity_functions,
+                ctx.unsigned_i32_locals,
             );
             let val_is_i32 = can_lower_expr_as_i32(
                 value,
@@ -1429,6 +1437,7 @@ pub(crate) fn lower(
                 ctx.clamp_u8_functions,
                 ctx.integer_returning_functions,
                 ctx.i32_identity_functions,
+                ctx.unsigned_i32_locals,
             );
             // `idx_d` / `val_d`: the key and value as Numbers, for an
             // unproven receiver's dynamic miss.
@@ -1443,6 +1452,10 @@ pub(crate) fn lower(
             // `raw_value`: the assignment's result when the value is no exact
             // int32 (`(u8[i] = 1.5)` is 1.5, not the stored 1).
             let mut raw_value = None;
+            // A used result is the right-hand side itself, not the byte's
+            // chain (ECMA-262 13.15.2): the chain gives only ToInt32 of it.
+            let val_is_i32 = val_is_i32
+                && (value_discarded || super::misc_methods::chain_value_is_int32(ctx, value));
             let (val_i32, val_d) = if val_is_i32 {
                 let i32v = lower_expr_as_i32(ctx, value)?;
                 let d = (!proven).then(|| ctx.block().sitofp(I32, &i32v, DOUBLE));

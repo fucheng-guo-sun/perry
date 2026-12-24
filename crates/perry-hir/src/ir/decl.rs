@@ -651,6 +651,11 @@ pub enum ClassFieldOrigin {
     /// [`ClassFieldOrigin::is_definition`]); this origin is the one place that
     /// says "compiler capture field": no reader looks at the name.
     Capture,
+    /// In an imported class's stub only: a private or computed-key field of
+    /// the class, at its place among the named ones. It says that
+    /// construction makes an entry there; the defining module's constructor
+    /// makes it, never the importer.
+    ImportedEntry,
 }
 
 impl ClassFieldOrigin {
@@ -697,6 +702,16 @@ pub struct ClassField {
     /// Source offset of the field's declaration (0: built by the compiler
     /// with no source member).
     pub byte_offset: u32,
+}
+
+impl ClassField {
+    /// Can this field's computed key be a string? Then it can define any
+    /// named member; a key known to be a symbol never does.
+    pub fn may_define_any_name(&self) -> bool {
+        self.key_expr
+            .as_ref()
+            .is_some_and(|key| key.known_symbol().is_none())
+    }
 }
 
 /// A global variable

@@ -115,7 +115,7 @@ pub(super) fn installed_export_value(module_name: &str, property_name: &str) -> 
     // binary). The one runtime-internal path that reaches a `module` export
     // without an import, `MODULE_CJS` instance `.constructor`, is armed by the
     // instance constructor (`process::node_module::js_module_module_new`).
-    let key = format!("{callable_module_name}\0{property_name}");
+    let key = [callable_module_name, property_name].join("\0");
     if let Some(bits) = NATIVE_CALLABLE_EXPORTS.with(|c| c.borrow().get(&key).copied()) {
         return f64::from_bits(bits);
     }
@@ -1152,7 +1152,7 @@ pub(crate) fn util_inspect_default_options_value() -> f64 {
     })
 }
 
-fn util_inspect_styles() -> f64 {
+pub(crate) fn util_inspect_styles() -> f64 {
     UTIL_INSPECT_STYLES.with(|slot| {
         let bits = slot.get();
         if bits != 0 {
@@ -1227,7 +1227,7 @@ extern "C" fn util_inspect_highlight_regexp(
     source
 }
 
-fn util_inspect_colors() -> f64 {
+pub(crate) fn util_inspect_colors() -> f64 {
     UTIL_INSPECT_COLORS.with(|slot| {
         let bits = slot.get();
         if bits != 0 {
@@ -1353,12 +1353,51 @@ extern "C" fn tls_prototype_method_thunk(
     rest: f64,
 ) -> f64 {
     unsafe {
-        let name_ptr = crate::closure::js_closure_get_capture_ptr(closure, 0) as *const i8;
+        let name_ptr = crate::closure::js_closure_get_capture_ptr(closure, 0) as *const u8;
         let name_len = crate::closure::js_closure_get_capture_ptr(closure, 1) as usize;
-        let receiver = this.as_f64();
-        let args_array = crate::value::js_nanbox_get_pointer(rest);
-        crate::object::js_native_call_method_apply(receiver, name_ptr, name_len, args_array)
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver = scope.root_nanbox_f64(this.as_f64());
+        let rest = scope.root_nanbox_f64(rest);
+        if !is_tls_socket(receiver.get_nanbox_f64()) {
+            // Node's methods ask the socket's `_handle` and do without one.
+            let proxy = std::slice::from_raw_parts(name_ptr, name_len) == b"getSharedSigalgs";
+            return f64::from_bits(if proxy {
+                crate::value::TAG_NULL
+            } else {
+                crate::value::TAG_UNDEFINED
+            });
+        }
+        // The handle dispatch, not a lookup by name: that finds this method on
+        // the prototype of a client socket again.
+        let Some(dispatch) = crate::object::class_handles::handle_method_dispatch_primary() else {
+            return f64::from_bits(crate::value::TAG_UNDEFINED);
+        };
+        let args = crate::value::js_nanbox_get_pointer(rest.get_nanbox_f64())
+            as *const crate::array::ArrayHeader;
+        let args: Vec<f64> = (0..crate::array::js_array_length(args))
+            .map(|i| crate::array::js_array_get_f64(args, i))
+            .collect();
+        let cells = crate::object::arg_cells::ArgCells::copy(args.as_ptr(), args.len());
+        drop(args);
+        let _args = scope.root_arg_cells(cells.cells());
+        let handle = crate::value::js_nanbox_get_pointer(receiver.get_nanbox_f64());
+        dispatch(handle, name_ptr, name_len, cells.as_ptr(), cells.len())
     }
+}
+
+/// Whether the handle dispatch knows `value` as a TLSSocket: a server's by its
+/// id, a client's by the address of the object.
+unsafe fn is_tls_socket(value: f64) -> bool {
+    if !JSValue::from_bits(value.to_bits()).is_reference() {
+        return false;
+    }
+    let handle = crate::value::js_nanbox_get_pointer(value);
+    if crate::value::addr_class::is_small_handle(handle as usize) {
+        return crate::object::tls_handle_kind_probe().is_some_and(|kind| kind(handle) == 2);
+    }
+    crate::native_payload::attached_family_class_id(value)
+        == Some(crate::native_class_ids::NET_SOCKET)
+        && crate::tls::is_tls_client_handle(handle)
 }
 
 fn attach_tls_constructor_prototype(constructor_value: f64, constructor_name: &str) -> f64 {
@@ -1783,14 +1822,15 @@ pub(crate) unsafe fn nm_attach_process(property_name: &str, value: f64, _addr: u
 /// (`hrtime.bigint = hrtimeBigInt`: writable, enumerable, configurable), so a
 /// `process.hrtime` read as a value (`const p = process; p.hrtime.bigint()`)
 /// holds what the direct `process.hrtime.bigint()` lowering calls. Decorated
-/// where the one `hrtime` callable is minted ([`nm_attach_process`]).
+/// where the one `hrtime` callable is minted ([`nm_attach_process`]). A program
+/// reaches that without the `process` dispatch bucket, so `bigint` is a static
+/// export, which needs none.
 fn attach_process_hrtime_bigint(value: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let hrtime = scope.root_nanbox_f64(value);
-    let bigint = scope.root_nanbox_f64(bound_native_callable_export_value(
-        "process",
-        "hrtime.bigint",
-    ));
+    let bigint = scope.root_nanbox_f64(
+        super::static_exports::js_native_export_70726f63657373_687274696d652e626967696e74(0),
+    );
     crate::closure::closure_define_data_with_attrs(
         crate::value::js_nanbox_get_pointer(hrtime.get_nanbox_f64()) as usize,
         "bigint",

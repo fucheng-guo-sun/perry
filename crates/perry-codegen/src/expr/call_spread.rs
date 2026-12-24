@@ -251,6 +251,12 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 }
             }
 
+            if let Some(value) =
+                crate::lower_array_method::try_lower_proven_spread_push(ctx, callee, args)?
+            {
+                return Ok(value);
+            }
+
             if let Expr::ObjectSuperPropertyGet { receiver, .. } = callee.as_ref() {
                 return rooting::with_rooted_group(ctx, 2, |ctx, group| {
                     let recv = group.lower(ctx, receiver, true)?;
@@ -574,8 +580,8 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     Args::Spread(args),
                     |ctx, p| {
                         let key = p.key.as_deref().expect("computed key");
-                        ctx.block().call(
-                            DOUBLE,
+                        crate::lower_call::call_naming_callee(
+                            ctx,
                             "js_native_call_method_value_apply",
                             &[(DOUBLE, &p.recv), (DOUBLE, key), (I64, &p.array)],
                         )

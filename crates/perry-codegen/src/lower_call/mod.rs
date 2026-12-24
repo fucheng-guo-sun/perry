@@ -51,6 +51,7 @@ mod closure_analysis;
 mod closure_call_arity_tests;
 mod console_promise;
 pub(crate) mod field_read_call;
+pub(crate) mod member_call;
 #[cfg(test)]
 mod nested_new_this_tests;
 pub(crate) mod unborn_site;
@@ -133,7 +134,7 @@ mod new_builtin_shadow_tests;
 mod new_ctor_args;
 mod new_error_init;
 mod new_helpers;
-pub(crate) use new_helpers::emit_ctor_return_override;
+pub(crate) use new_helpers::{builtin_parent_name, emit_ctor_return_override};
 #[cfg(test)]
 mod class_birth_rep_tests;
 mod omitted_native_params;
@@ -195,7 +196,7 @@ pub(super) use native_module_dispatch::{lower_native_module_dispatch, native_mod
 // `super::` for the perry/thread thread-safety check.
 pub(super) use closure_analysis::{
     collect_closure_introduced_ids, find_outer_writes_stmt, find_thread_hazard_in_body,
-    hazardous_module_global_ids, ThreadClosureHazard,
+    hazardous_module_global_ids, is_thread_transferable_global_type, ThreadClosureHazard,
 };
 
 // Re-export pub(crate) so callers outside this module (e.g.
@@ -211,7 +212,8 @@ pub(crate) use new::{
     emit_class_capture_writeback, lower_new, lower_new_checked, lower_new_member_captured,
 };
 pub(crate) use new_ctor_args::{
-    bind_inline_constructor_params, restore_inline_constructor_scope, CaptureFill,
+    bind_inline_constructor_params, box_inline_constructor_params, call_imported_parent_ctor,
+    restore_inline_constructor_scope, store_inline_constructor_param, CaptureFill,
 };
 // The derived-ctor no-super static-throw predicates (shared with the
 // standalone-ctor-symbol path in `codegen/method.rs`, which is the default
@@ -282,12 +284,24 @@ pub(crate) fn lower_call_args_rooted<'a>(
     ctx: &mut FnCtx<'_>,
     args: &'a [Expr],
 ) -> Result<(Vec<String>, crate::rooting::RootedGroup<'a>)> {
+    lower_call_args_rooted_across(ctx, args, false)
+}
+
+/// [`lower_call_args_rooted`] for a caller that may collect between the last
+/// argument and the call (`marshal`: it packs arguments into arrays). Every
+/// argument is then rooted, and the caller re-reads each one from the group.
+pub(crate) fn lower_call_args_rooted_across<'a>(
+    ctx: &mut FnCtx<'_>,
+    args: &'a [Expr],
+    marshal: bool,
+) -> Result<(Vec<String>, crate::rooting::RootedGroup<'a>)> {
     let mut group = crate::rooting::open_rooted_group(args.len());
     for (i, arg) in args.iter().enumerate() {
         // The window is "can anything between this argument and the consuming
         // call collect?", which for a plain direct call is the arguments that
         // follow it.
-        let collects = crate::rooting::any_operand_may_collect(ctx, args[i + 1..].iter());
+        let collects =
+            marshal || crate::rooting::any_operand_may_collect(ctx, args[i + 1..].iter());
         // R-HEAL-ARG: a holder of a moved Array passes the live head and
         // keeps it (`heal_holder::heal_argument`). The value is the same
         // Array, and an argument expression is never re-lowered (only a
@@ -863,31 +877,8 @@ fn lower_call_ordinary(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Res
     {
         return Ok(value);
     }
-    if let Expr::PropertyGet {
-        object,
-        property,
-        byte_offset,
-        ..
-    } = callee
-    {
-        use perry_hir::folded_call::{
-            direct_array_call, Site, SITE_ARRAY_MEMBER, SITE_DIRECT_ARRAY,
-        };
-        if !ctx.wpfacts_off
-            && direct_array_call(callee, args.len())
-            && ctx
-                .wpfacts
-                .method_sites
-                .get(&(Site::Callee(*byte_offset), property.clone()))
-                .is_some_and(|flags| flags & SITE_DIRECT_ARRAY != 0)
-        {
-            debug_assert!(
-                ctx.wpfacts.method_sites[&(Site::Callee(*byte_offset), property.clone())]
-                    & SITE_ARRAY_MEMBER
-                    != 0
-            );
-            return crate::lower_array_method::lower_array_method(ctx, object, property, args);
-        }
+    if let Some(value) = member_call::try_lower(ctx, callee, args)? {
+        return Ok(value);
     }
     // b1: a call the facts prove a field element read is that read.
     if let Some(value) = field_read_call::try_lower(ctx, callee, args)? {

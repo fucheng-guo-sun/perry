@@ -2,6 +2,7 @@
 mod alloc;
 mod append;
 pub use append::js_array_append_set;
+pub(crate) use append::{try_append, try_fill_hole};
 #[cfg(test)]
 mod append_tests;
 mod buffer_receiver;
@@ -46,6 +47,8 @@ mod indexing;
 /// 2000-line cap.
 #[cfg(test)]
 mod keys_len_cap_tests;
+#[cfg(test)]
+mod large_dense_tests;
 /// #9371: lazy dense growth for large pre-sized holey arrays.
 #[cfg(test)]
 mod large_presized_tests;
@@ -322,10 +325,10 @@ pub(crate) use self::prototype_addr::{
     note_realm_instance_layout, note_realm_intrinsic, note_realm_namespace,
     note_realm_restricted_callee_pair, object_prototype_addr, object_prototype_addr_if_resolved,
     object_prototype_addr_matches, object_prototype_cell, prime_prototype_addr_cache,
-    primitive_wrapper_prototype_addr, realm_array_to_string_addr, realm_array_values_addr,
-    realm_array_values_addr_inline, realm_array_values_unbuilt, realm_function_value,
-    realm_instance_layout, realm_namespace_value, realm_restricted_callee_pair_addr,
-    RealmBirthScope, RealmIntrinsics,
+    primitive_wrapper_prototype_addr, primitive_wrapper_prototype_addr_if_resolved,
+    realm_array_to_string_addr, realm_array_values_addr, realm_array_values_addr_inline,
+    realm_array_values_unbuilt, realm_function_value, realm_instance_layout, realm_namespace_value,
+    realm_restricted_callee_pair_addr, RealmBirthScope, RealmIntrinsics,
 };
 #[cfg(feature = "native-host-objects")]
 pub(crate) use self::prototype_addr::{
@@ -378,9 +381,9 @@ pub(crate) use self::push_pop::GrowInPlaceTestGuard;
 pub use self::push_pop::{
     js_array_delete, js_array_grow, js_array_grow_for_push, js_array_numeric_push_f64_unboxed,
     js_array_pop_f64, js_array_push_f64, js_array_push_f64_spec, js_array_push_hole,
-    js_array_push_spread_f64, js_array_push_u31_with_length, js_array_set_length,
-    js_array_set_length_strict, js_array_shift_f64, js_array_unshift_f64, js_array_unshift_jsvalue,
-    js_array_unshift_variadic,
+    js_array_push_list, js_array_push_spread_f64, js_array_push_u31_with_length,
+    js_array_push_variadic, js_array_set_length, js_array_set_length_strict, js_array_shift_f64,
+    js_array_unshift_f64, js_array_unshift_jsvalue, js_array_unshift_variadic,
 };
 pub(crate) use self::push_pop::{push_spec_declined, push_spec_if_plain};
 pub use self::reduce_right::js_array_reduce_right;
@@ -408,7 +411,8 @@ pub(crate) use self::alloc::{
     arraylike_has_no_indexed_properties, js_array_from_arraylike, js_array_from_string_codepoints,
 };
 pub(crate) use self::flat_clone::{
-    dense_spread_copy, dense_spread_source, flattenable_array_ptr, plain_call_spread_source,
+    dense_number_prefix, dense_spread_copy, dense_spread_source, flattenable_array_ptr,
+    plain_call_spread_source,
 };
 pub(crate) use self::header::{
     array_byte_size, array_byte_size_within_ceiling, array_gc_header,

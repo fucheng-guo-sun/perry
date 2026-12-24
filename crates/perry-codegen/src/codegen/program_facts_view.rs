@@ -399,6 +399,22 @@ pub struct FactsResume {
     pub zero_tol: bool,
 }
 
+/// A call whose every receiver class names its method body, or lacks the method
+/// (`ElisionFacts::class_method_calls`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClassMethodCall {
+    /// What else may reach the receiver beside those instances:
+    /// `Some(false)` nothing, `Some(true)` `null` or `undefined`, `None`
+    /// another value (the record then answers per class only).
+    pub nullish: Option<bool>,
+    /// Class id -> the holder's method symbol and its ABI, by class id.
+    pub targets: Vec<(u32, String, DirectAbi)>,
+    /// R-ABSENT-ARM: the receiver classes whose instances never have the
+    /// method (`SiteFacts::class_absent`), sorted: the call throws a TypeError
+    /// there once its arguments ran.
+    pub absent: Vec<u32>,
+}
+
 /// The slice-2 elision inputs of one module.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ElisionFacts {
@@ -420,11 +436,19 @@ pub struct ElisionFacts {
     /// object its callee holds at every copy, nothing else (wpfacts
     /// `ModuleBindings::new_classes`): the construct is that class's.
     pub new_classes: std::collections::BTreeMap<u32, u32>,
+    /// HIR function ids of this module some `new f(..)` of the program, in
+    /// any module, may construct (wpfacts `ModuleBindings::constructed`). It
+    /// chooses which bodies arm a function constructor's run
+    /// (`layout_desc::function_families`), whose run-time check is the proof.
+    pub constructed: std::collections::BTreeSet<u32>,
     pub indexed_owners: std::collections::BTreeMap<u32, FactsIndexedOwner>,
     pub number_inputs: std::collections::BTreeSet<u32>,
     /// Locals that hold only Numbers and `undefined` (at least a Number):
     /// their ToInt32 runs no user code (`expr::int32_shadow`).
     pub undef_number_inputs: std::collections::BTreeSet<u32>,
+    /// The interval of such a binding that also holds `undefined`: every
+    /// Number it holds is an integer in it, never `-0` (`BindingFacts::int_range`).
+    pub undef_integer_ranges: std::collections::BTreeMap<u32, (i64, i64)>,
     /// Number bindings whose every value is an int32 (the wpfacts interval
     /// proof, `BindingFacts::int_range`), never an observable `-0`.
     pub int32_inputs: std::collections::BTreeSet<u32>,
@@ -525,6 +549,10 @@ pub struct ElisionFacts {
     /// `BindingFacts::generator_source`): the loop steps resume the
     /// generator body directly (`array_record_stack`).
     pub generator_sources: std::collections::BTreeSet<u32>,
+    /// What each located read or call may evaluate to (wpfacts
+    /// `value_kinds`, `perry_hir::ValueKinds`), by position and site key. Only
+    /// `PERRY_VERIFY_FACTS=1` reads it (`verify_facts::value_kinds`).
+    pub value_kinds: std::collections::BTreeMap<(u32, String), u16>,
     /// Quiet sites (wpfacts `quiet_sites`; `crate::quiet`): the named reads
     /// (byte offset, key) and element sites (`element_offset`) that run no
     /// program code, the named reads and element reads whose value is a
@@ -836,7 +864,9 @@ pub struct ElisionFacts {
     /// instance, with the body each receiver class resolves the key to
     /// (`SiteFacts::class_targets`): class id -> the holder's method symbol,
     /// sorted by class id. A proven class-id switch calls these directly.
-    pub class_method_calls: std::collections::BTreeMap<(u32, String), Vec<(u32, String)>>,
+    /// Also the calls where some receiver classes lack the method
+    /// (`ClassMethodCall::absent`), which are not in `closed_methods`.
+    pub class_method_calls: std::collections::BTreeMap<(u32, String), ClassMethodCall>,
     /// FRAMECL: this module's closure literals passed as a call argument,
     /// by HIR id: `frame` (every target drops the argument, the literal has
     /// none of the exclusions) or `heap:<why>`, and the call's targets
@@ -844,6 +874,10 @@ pub struct ElisionFacts {
     /// `expr::closure::frame_s1`), the check builds claim its death, the
     /// census reports it.
     pub frame_closures: std::collections::BTreeMap<u32, (String, String)>,
+    /// This module's capture-free literal methods whose function object the
+    /// program never reads, by HIR id (wpfacts `method_identity`): their
+    /// evaluations share one (`expr::closure`).
+    pub unread_methods: std::collections::BTreeSet<u32>,
 }
 
 impl ElisionFacts {
@@ -880,6 +914,7 @@ impl ElisionFacts {
             && self.local_bodies.is_empty()
             && self.local_classes.is_empty()
             && self.new_classes.is_empty()
+            && self.constructed.is_empty()
             && self.class_statics.is_empty()
             && self.native_member_calls.is_empty()
             && self.function_member_calls.is_empty()
@@ -893,6 +928,7 @@ impl ElisionFacts {
             && self.closed_methods.is_empty()
             && self.class_method_calls.is_empty()
             && self.frame_closures.is_empty()
+            && self.unread_methods.is_empty()
             && self.record_locals.is_empty()
             && !self.has_record_arrays()
     }

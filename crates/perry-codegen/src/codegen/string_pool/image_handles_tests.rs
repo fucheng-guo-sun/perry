@@ -35,6 +35,7 @@ fn emitted_for_output(target: &str, agent_strings_tls: bool, output: &str) -> St
         &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
+        &HashMap::new(),
         &HashSet::new(),
         &HashMap::new(),
         &HashSet::new(),
@@ -49,6 +50,13 @@ fn emitted_for_output(target: &str, agent_strings_tls: bool, output: &str) -> St
         &[],
         &[],
         &HashSet::new(),
+        &super::ModuleRoots::new(
+            "probe",
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        ),
     );
     module.to_ir()
 }
@@ -85,7 +93,7 @@ fn executable_image_handles_are_boxed_at_runtime_for_relocation_limited_targets(
             "{target}"
         );
         assert!(
-            ir.contains("call void @__perry_agent_strings_probe_literal_chunk0()"),
+            ir.contains("call void @__perry_agent_strings_probe_chunk0()"),
             "{target}"
         );
         assert!(
@@ -134,7 +142,7 @@ fn native_managed_pool_handles_register_boxed_roots_before_the_next_allocation()
     for tls in [false, true] {
         let ir = emitted_for_output("x86_64-pc-windows-msvc", tls, output);
         let start = ir
-            .find("define void @__perry_agent_strings_probe_literal_chunk0(")
+            .find("define void @__perry_agent_strings_probe_chunk0(")
             .unwrap();
         let body = &ir[start..];
         let body = &body[..body.find("\n}").unwrap()];

@@ -231,6 +231,23 @@ fn emit_with_key(ctx: &mut FnCtx<'_>, property: &str) -> (String, String) {
     (key_box, key_raw)
 }
 
+/// `value`, re-read after a dead-zone check of `id` when `id` is the seeded
+/// cell of a `let` or `const` that code before its declaration can reach: a
+/// read of such a cell throws while the declaration has not run.
+fn after_dead_zone_check(ctx: &mut FnCtx<'_>, id: u32, value: &str) -> Result<String> {
+    if !ctx.strings.tdz_seeded.contains(&id)
+        || !(ctx.closure_captures.contains_key(&id) || ctx.boxed_vars.contains(&id))
+    {
+        return Ok(value.to_string());
+    }
+    rooting::with_rooted_group(ctx, 1, |ctx, group| {
+        // The read can collect, on its throwing path.
+        let value = group.adopt_emitted(ctx, rooting::Repr::Boxed, value, true);
+        lower_expr(ctx, &Expr::LocalGet(id))?;
+        Ok(group.reread_emitted(ctx, value))
+    })
+}
+
 fn store_prelowered_local(ctx: &mut FnCtx<'_>, id: u32, value: &str) -> Result<String> {
     super::invalidate_local_write_facts(ctx, id);
     if crate::scope_env::access::write_back_boxed_local(ctx, id, value)? {
@@ -388,7 +405,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // BELOW the re-read; the HasBinding probe still runs after the RHS.
             rooting::with_operands_rooted(ctx, &[object, value], |ctx, vals| {
                 let (obj, value_reg) = (vals[0].clone(), vals[1].clone());
-                let (key_box, key_raw) = emit_with_key(ctx, property);
+                // HasBinding can run a proxy trap or a Symbol.unscopables getter.
+                let mut roots = rooting::open_rooted_group(2);
+                let owner = roots.adopt_emitted(ctx, rooting::Repr::Boxed, &obj, true);
+                let rhs = roots.adopt_emitted(
+                    ctx,
+                    rooting::Repr::Boxed,
+                    &value_reg,
+                    !super::expr_produces_non_pointer_bits_by_construction(ctx, value),
+                );
+                let (_, key_raw) = emit_with_key(ctx, property);
                 // HasBinding probe AFTER the RHS evaluates — matches V8/node
                 // (`with (o) { var x = delete o.x; }` writes the hoisted var,
                 // not o.x — test262 variable/binding-resolution.js judges
@@ -398,6 +424,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     "js_with_has_binding",
                     &[(DOUBLE, &obj), (I64, &key_raw)],
                 );
+                let obj = roots.reread_emitted(ctx, owner);
+                let value_reg = roots.reread_emitted(ctx, rhs);
+                roots.release(ctx);
+                let (key_box, key_raw) = emit_with_key(ctx, property);
                 let had_bool = ctx.block().icmp_ne(I32, &had, "0");
 
                 let hit_idx = ctx.new_block("with.set.hit");
@@ -428,18 +458,23 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 ctx.current_block = miss_idx;
                 let miss = match fallback {
                     WithSetFallback::Local(id) | WithSetFallback::SloppyImplicit(id) => {
-                        store_prelowered_local(ctx, *id, &value_reg)?
+                        let value = after_dead_zone_check(ctx, *id, &value_reg)?;
+                        store_prelowered_local(ctx, *id, &value)?
                     }
                     WithSetFallback::ThrowReferenceError => ctx.block().call(
                         DOUBLE,
                         "js_throw_reference_error_unresolvable_assignment",
                         &[(DOUBLE, &key_box)],
                     ),
-                    WithSetFallback::ThrowConstAssignment => ctx.block().call(
-                        DOUBLE,
-                        "js_throw_type_error_const_assignment",
-                        &[(DOUBLE, &key_box)],
-                    ),
+                    WithSetFallback::ThrowConstAssignment(id) => {
+                        after_dead_zone_check(ctx, *id, &value_reg)?;
+                        let (key_box, _) = emit_with_key(ctx, property);
+                        ctx.block().call(
+                            DOUBLE,
+                            "js_throw_type_error_const_assignment",
+                            &[(DOUBLE, &key_box)],
+                        )
+                    }
                     WithSetFallback::Ignore => value_reg.clone(),
                 };
                 let miss_after = ctx.block().label.clone();
@@ -966,6 +1001,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "js_require_object_coercible",
                             &[(DOUBLE, &obj_box)],
                         );
+                        super::builtin_write_guard::check(ctx, index, &obj_box, &key_box, None);
                         let strict = if ctx.is_strict_fn { "1" } else { "0" };
                         let blk = ctx.block();
                         // SSO-safe key unbox — `js_object_delete_field`
@@ -992,6 +1028,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "js_require_object_coercible",
                             &[(DOUBLE, &obj_box)],
                         );
+                        super::builtin_write_guard::check(ctx, index, &obj_box, &idx_box, None);
                         let strict = if ctx.is_strict_fn { "1" } else { "0" };
                         let blk = ctx.block();
                         // Raw receiver: primitive `delete prim[expr]` no-ops to `true`.

@@ -193,6 +193,23 @@ pub(super) fn detect_for_source(source: &str) -> crate::commands::compile::Compi
     ctx
 }
 
+/// A `createRequire` specifier selects the byte group as its import does: the
+/// module's results are Buffers the program never names.
+#[test]
+fn a_create_require_of_a_byte_module_selects_typed_arrays() {
+    let with = |specifier: &str| {
+        detect_for_source(&format!(
+            "import {{ createRequire }} from \"node:module\";\n\
+             const req = createRequire(import.meta.url);\n\
+             console.log(String(req(\"{specifier}\").execSync(\"true\")));"
+        ))
+        .uses_typedarray
+    };
+    assert!(with("child_process"));
+    assert!(with("node:child_process"));
+    assert!(!with("path"));
+}
+
 #[test]
 fn promise_producers_without_a_promise_token_are_detected() {
     let computed =
@@ -398,6 +415,31 @@ fn diagnostics_follow_process_report_not_a_binding_named_report() {
         "const p: any = process; console.log(typeof p.report);",
     ] {
         assert!(detect_for_source(source).uses_diagnostics, "{source}");
+    }
+}
+
+/// Every spelling through which an `uncaughtException` listener or capture
+/// callback can be registered on `process`, and none for other programs.
+#[test]
+fn a_program_that_may_take_an_uncaught_error_is_detected() {
+    for source in [
+        "process.on(\"uncaughtException\", () => {});",
+        "process.once(\"uncaughtExceptionMonitor\", () => {});",
+        "process.setUncaughtExceptionCaptureCallback(() => {});",
+        "const p: any = process; p.on(\"uncaughtException\", () => {});",
+        "const name = \"uncaught\" + process.argv[2]; process.on(name as any, () => {});",
+        "for (const name of process.argv) { process.addListener(name as any, () => {}); }",
+        "function f(name: any) { return () => process.prependListener(name, () => {}); } f(1)();",
+        "import proc from \"node:process\"; proc.once(proc.argv[2] as any, () => {});",
+    ] {
+        assert!(detect_for_source(source).may_take_uncaught, "{source}");
+    }
+    for source in [
+        "console.log(1);",
+        "process.on(\"exit\", () => console.log(process.argv[2]));",
+        "import { EventEmitter } from \"node:events\"; const e = new EventEmitter(); e.on(process.argv[2], () => {});",
+    ] {
+        assert!(!detect_for_source(source).may_take_uncaught, "{source}");
     }
 }
 

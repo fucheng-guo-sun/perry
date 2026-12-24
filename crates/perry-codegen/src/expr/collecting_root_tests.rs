@@ -557,6 +557,7 @@ fn imported_constructor_ir(
         setter_names: Vec::new(),
         parent_name: None,
         field_names: vec!["v".to_string(), "w".to_string()],
+        unlisted_fields: Vec::new(),
         field_types: vec![Type::Any, Type::Any],
         source_class_id: Some(101),
         return_shape_imports: Vec::new(),
@@ -613,7 +614,7 @@ fn imported_constructor_ir(
 }
 
 #[test]
-fn imported_constructor_receiver_refreshes_after_initializers_and_call_preparation() {
+fn imported_constructor_receiver_refreshes_after_call_preparation() {
     crate::temp_root_coverage::under_both_lowerings(|mode| {
         for (walk_ancestor, backstop) in
             [(false, true), (true, true), (false, false), (true, false)]
@@ -702,7 +703,12 @@ fn imported_constructor_receiver_refreshes_after_initializers_and_call_preparati
                     "root publication follows allocation",
                 );
                 cfg.assert_before(publication, call, "root publication dominates constructor");
-                for helper in ["js_class_value", "js_class_field_add", "js_array_alloc"] {
+                // The defining module's constructor makes the fields.
+                assert!(
+                    !ir.contains("@js_class_field_add("),
+                    "{mode}: the importer defines no field:\n{ir}"
+                );
+                for helper in ["js_class_value", "js_array_alloc"] {
                     let sites: Vec<_> = cfg
                         .sites()
                         .into_iter()

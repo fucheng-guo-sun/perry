@@ -208,7 +208,7 @@ pub(crate) unsafe fn dispatch_stream_method(
     if objects::class_id_of(handle) == perry_runtime::native_class_ids::WEB_RS_BYOB_REQUEST {
         let requested = state::byob_request_stream(handle);
         return match method {
-            "respond" => Some(super::byob::byob_request_respond(requested, arg0)),
+            "respond" => Some(super::byob::byob_request_respond(handle, arg0)),
             "respondWithNewView" => Some(super::byob::byob_request_respond_with_new_view(
                 requested, arg0,
             )),
@@ -302,7 +302,9 @@ pub(crate) unsafe fn dispatch_stream_method(
     if kind != 0 {
         match method {
             "enqueue" => return Some(js_readable_stream_controller_enqueue(handle, arg0)),
-            "close" if kind != 7 => return Some(js_readable_stream_controller_close(handle)),
+            "close" if kind != 7 => {
+                return Some(super::controller::program_controller_close(handle));
+            }
             "terminate" if kind == 7 => {
                 let result = js_readable_stream_controller_close(handle);
                 if let Some(writable_id) = transform_writable_for_readable(controlled) {
@@ -477,7 +479,7 @@ pub unsafe extern "C" fn js_transform_stream_subclass_init(
 
 /// A Fetch body chunk's bytes. Unlike `read_bytes_from_chunk`, a string chunk
 /// (valid in an async-iterable body) is UTF-8 encoded rather than dropped.
-pub(super) unsafe fn body_chunk_bytes(chunk_bits: u64) -> Option<Vec<u8>> {
+pub(crate) unsafe fn body_chunk_bytes(chunk_bits: u64) -> Option<Vec<u8>> {
     if JSValue::from_bits(chunk_bits).is_any_string() {
         let mut scratch = [0u8; perry_runtime::value::SHORT_STRING_MAX_LEN];
         let (ptr, len) = perry_runtime::string::str_bytes_from_jsvalue(

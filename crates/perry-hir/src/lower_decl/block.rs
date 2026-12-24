@@ -9,7 +9,9 @@ use crate::lower::{dead_zone, LoweringContext};
 
 use super::*;
 
+pub(crate) mod block_fns;
 mod closure_ident_scan;
+mod early_reach;
 mod forward_class_bindings;
 mod head_var_capture;
 #[cfg(test)]
@@ -19,10 +21,12 @@ mod var_names;
 
 pub(crate) use closure_ident_scan::cic_function;
 use closure_ident_scan::{cic_expr, cic_pat, cic_stmt, class_binding_reads_stmt, reads_class};
+pub(crate) use early_reach::early_reached_decls;
 pub(crate) use forward_class_bindings::{
     hidden_name, is_hidden_pending_binding, take_forward_class_binding,
     with_pending_forward_class_bindings_hidden,
 };
+use forward_class_bindings::{last_class_declaration, mark_pending, read_before_declared};
 pub(crate) use switch_case_tdz::register_switch_case_tdz_lets;
 pub(crate) use var_names::{
     collect_annexb_block_fn_decl_names, collect_lexical_decl_names,
@@ -30,14 +34,10 @@ pub(crate) use var_names::{
 };
 
 pub fn lower_block_stmt(ctx: &mut LoweringContext, block: &ast::BlockStmt) -> Result<Vec<Stmt>> {
-    lower_block_contents(ctx, block.span, &block.stmts)
+    lower_block_contents(ctx, &block.stmts)
 }
 
-fn lower_block_contents(
-    ctx: &mut LoweringContext,
-    span: swc_common::Span,
-    stmts: &[ast::Stmt],
-) -> Result<Vec<Stmt>> {
+fn lower_block_contents(ctx: &mut LoweringContext, stmts: &[ast::Stmt]) -> Result<Vec<Stmt>> {
     let interfaces = enter_interface_scope(ctx, stmts)?;
     let tdz_boxes = rebind_nested_forward_scope_lets(ctx, stmts);
     // #9466: `class` is block-scoped, so a `class X` here is a DISTINCT class
@@ -47,7 +47,7 @@ fn lower_block_contents(
     // `rebind_nested_forward_scope_lets` documents. Bracketed so the alias dies
     // with the block.
     //
-    // Keyed on the block's span: a FUNCTION body arrives here after
+    // Keyed on each class's own offset: a FUNCTION body arrives here after
     // `lower_fn_body_block_stmt`'s Phase-1.5 scan already aliased this same
     // block, and the matching key makes this call a no-op rather than a second
     // alias — which would strand that function's end-of-body capture
@@ -136,15 +136,19 @@ pub(crate) fn rebind_nested_forward_scope_lets(
 }
 
 fn pre_register_forward_captured_lets_in_scope(ctx: &mut LoweringContext, stmts: &[ast::Stmt]) {
+    ctx.early_reached_decls.extend(early_reached_decls(stmts));
     let mut seen_closure_refs = hoisted_fn_decl_refs(stmts);
     let mut registered_here = std::collections::HashSet::new();
     // What the closures created so far read as a class binding (see
     // `forward_class_bindings`), as in `pre_register_forward_captured_lets`.
     let mut class_binding_refs = std::collections::HashSet::new();
-    for stmt in stmts {
+    // The same with the members of the classes among them.
+    let mut member_refs = std::collections::HashSet::new();
+    let last_class = last_class_declaration(stmts);
+    for (index, stmt) in stmts.iter().enumerate() {
         if let ast::Stmt::Decl(ast::Decl::Class(class_decl)) = stmt {
             let span_lo = class_decl.ident.span.lo.0;
-            if reads_class(&class_binding_refs, class_decl.ident.sym.as_ref())
+            if read_before_declared(ctx, class_decl, &class_binding_refs, &member_refs)
                 && registered_here.insert(class_decl.ident.sym.to_string())
                 && !ctx.lexical_forward_decls.contains_key(&span_lo)
             {
@@ -153,8 +157,7 @@ fn pre_register_forward_captured_lets_in_scope(ctx: &mut LoweringContext, stmts:
                 ctx.tdz_forward_ids.insert(id);
                 ctx.nested_forward_scope_ids.insert(id);
                 ctx.lexical_forward_decls.insert(span_lo, id);
-                ctx.pending_forward_class_bindings
-                    .insert(id, (ctx.current_fn_scope, class_decl.ident.sym.to_string()));
+                mark_pending(ctx, id, class_decl);
             }
         }
         if let ast::Stmt::Decl(ast::Decl::Var(var_decl)) = stmt {
@@ -183,8 +186,7 @@ fn pre_register_forward_captured_lets_in_scope(ctx: &mut LoweringContext, stmts:
                             continue;
                         }
                         let id = ctx.fresh_local();
-                        ctx.var_hoisted_ids.insert(id);
-                        ctx.tdz_forward_ids.insert(id);
+                        ctx.mark_forward_lexical(id, var_decl.kind, span_lo);
                         ctx.nested_forward_scope_ids.insert(id);
                         ctx.lexical_forward_decls.insert(span_lo, id);
                         registered_here.insert(name);
@@ -194,6 +196,9 @@ fn pre_register_forward_captured_lets_in_scope(ctx: &mut LoweringContext, stmts:
         }
         cic_stmt(stmt, false, &mut seen_closure_refs);
         class_binding_reads_stmt(stmt, &mut class_binding_refs);
+        if index < last_class {
+            cic_stmt(stmt, false, &mut member_refs);
+        }
     }
 }
 
@@ -301,6 +306,8 @@ pub(crate) fn pre_register_forward_captured_lets(
         for stmt in scope_stmts {
             push_nested_block_stmt_lists(stmt, &mut fwd_worklist);
         }
+        ctx.early_reached_decls
+            .extend(early_reached_decls(scope_stmts));
         let mut seen_closure_refs: std::collections::HashSet<String> =
             hoisted_fn_decl_refs(scope_stmts);
         // Names already pre-registered in THIS scope (a `let`/`const` name can
@@ -312,13 +319,16 @@ pub(crate) fn pre_register_forward_captured_lets(
         // binding (see `forward_class_bindings`).
         let mut class_binding_refs: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        for stmt in scope_stmts {
+        // The same with the members of the classes among them.
+        let mut member_refs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let last_class = last_class_declaration(scope_stmts);
+        for (index, stmt) in scope_stmts.iter().enumerate() {
             if let ast::Stmt::Decl(ast::Decl::Class(class_decl)) = stmt {
                 let name = class_decl.ident.sym.to_string();
                 // A closure created EARLIER in this scope reads the class
                 // through its binding: pre-register it like a forward
                 // `let` (boxed, TDZ until the declaration runs).
-                if reads_class(&class_binding_refs, &name) {
+                if read_before_declared(ctx, class_decl, &class_binding_refs, &member_refs) {
                     let span_lo = class_decl.ident.span.lo.0;
                     if !registered_here.contains(&name)
                         && !ctx.lexical_forward_decls.contains_key(&span_lo)
@@ -329,8 +339,7 @@ pub(crate) fn pre_register_forward_captured_lets(
                             ctx.tdz_forward_ids.insert(id);
                             ctx.nested_forward_scope_ids.insert(id);
                             ctx.lexical_forward_decls.insert(span_lo, id);
-                            ctx.pending_forward_class_bindings
-                                .insert(id, (ctx.current_fn_scope, name.clone()));
+                            mark_pending(ctx, id, class_decl);
                             registered_here.insert(name);
                         } else if ctx
                             .locals
@@ -342,8 +351,7 @@ pub(crate) fn pre_register_forward_captured_lets(
                             ctx.tdz_forward_ids.insert(id);
                             forward_boxed_ids.push(id);
                             ctx.lexical_forward_decls.insert(span_lo, id);
-                            ctx.pending_forward_class_bindings
-                                .insert(id, (ctx.current_fn_scope, name.clone()));
+                            mark_pending(ctx, id, class_decl);
                             registered_here.insert(name);
                         }
                     }
@@ -399,8 +407,7 @@ pub(crate) fn pre_register_forward_captured_lets(
                                 // Hidden id: name-visibility is scoped to the
                                 // block via `rebind_nested_forward_scope_lets`.
                                 let id = ctx.fresh_local();
-                                ctx.var_hoisted_ids.insert(id);
-                                ctx.tdz_forward_ids.insert(id);
+                                ctx.mark_forward_lexical(id, var_decl.kind, span_lo);
                                 ctx.nested_forward_scope_ids.insert(id);
                                 ctx.lexical_forward_decls.insert(span_lo, id);
                                 registered_here.insert(name);
@@ -411,11 +418,7 @@ pub(crate) fn pre_register_forward_captured_lets(
                                     .is_some();
                                 if !already_in_scope {
                                     let id = ctx.define_local(name.clone(), Type::Any);
-                                    ctx.var_hoisted_ids.insert(id);
-                                    // Lexical let/const forward-decl: mark TDZ-eligible
-                                    // so its box is seeded with the TAG_TDZ sentinel and
-                                    // a read before the declaration throws.
-                                    ctx.tdz_forward_ids.insert(id);
+                                    ctx.mark_forward_lexical(id, var_decl.kind, span_lo);
                                     forward_boxed_ids.push(id);
                                     ctx.lexical_forward_decls.insert(span_lo, id);
                                     registered_here.insert(name);
@@ -458,6 +461,9 @@ pub(crate) fn pre_register_forward_captured_lets(
             // Record closures introduced by THIS statement for subsequent decls.
             cic_stmt(stmt, false, &mut seen_closure_refs);
             class_binding_reads_stmt(stmt, &mut class_binding_refs);
+            if index < last_class {
+                cic_stmt(stmt, false, &mut member_refs);
+            }
         }
     }
     forward_boxed_ids
@@ -802,7 +808,7 @@ fn lower_fn_body_block_stmt_inner(
 
     // Phase 2: lower the body. The inner FnDecl arm in `lower_body_stmt`
     // calls `lookup_local(name)` and reuses our pre-defined id.
-    let mut body = match lower_block_contents(ctx, span, stmts) {
+    let mut body = match lower_block_contents(ctx, stmts) {
         Ok(body) => body,
         Err(err) => {
             ctx.body_class_expr_captures
@@ -1288,85 +1294,21 @@ pub fn lower_block_stmt_scoped(
     Ok(stmts)
 }
 
-/// Block functions are lexical bindings initialized at block entry in both
-/// strict and sloppy code (#10079). Only their closure initializers move:
-/// Annex B's outer-var copies stay at the textual declaration positions.
 fn lower_block_fn_decls(ctx: &mut LoweringContext, block: &ast::BlockStmt) -> Result<Vec<Stmt>> {
-    use std::collections::{HashMap, HashSet};
-
     let tdz_boxes = rebind_nested_forward_scope_lets(ctx, &block.stmts);
-
-    let mut hoisted_ids = HashSet::new();
-    let mut block_ids = HashMap::new();
-    let mut saved_bindings = Vec::new();
-    for stmt in &block.stmts {
-        let ast::Stmt::Decl(ast::Decl::Fn(fn_decl)) = stmt else {
-            continue;
-        };
-        if fn_decl.function.body.is_none() {
-            continue;
-        }
-        let name = fn_decl.ident.sym.to_string();
-        // Always shadow enclosing bindings, including parameters and Annex
-        // B's hoisted var. Duplicate declarations in this block share one id.
-        let id = *block_ids
-            .entry(name.clone())
-            .or_insert_with(|| ctx.define_local(name.clone(), Type::Any));
-        let key = (fn_decl.ident.span.lo.0, name);
-        let previous = ctx.block_fn_decl_bindings.insert(key.clone(), id);
-        saved_bindings.push((key, previous));
-        hoisted_ids.insert(id);
-    }
-    if hoisted_ids.is_empty() {
-        let mut body = lower_stmts_using_aware(ctx, &block.stmts)?;
-        if !tdz_boxes.is_empty() {
-            body.insert(0, Stmt::PreallocateTdzBoxes(tdz_boxes));
-        }
-        return Ok(body);
-    }
-
+    let fns = block_fns::enter(ctx, &block.stmts);
     // Lower in source order first: a declaration body may capture lexical
     // bindings declared earlier in the block. Only its runtime initializer is
     // hoisted after every reference has resolved to the correct LocalId.
     let body = lower_stmts_using_aware(ctx, &block.stmts);
-    for (key, previous) in saved_bindings.into_iter().rev() {
-        if let Some(id) = previous {
-            ctx.block_fn_decl_bindings.insert(key, id);
-        } else {
-            ctx.block_fn_decl_bindings.remove(&key);
-        }
-    }
-    let body = body?;
-    let mut hoisted = Vec::new();
-    let mut other = Vec::new();
-    for stmt in body {
-        let is_hoisted = matches!(
-            &stmt,
-            Stmt::Let { id, init: Some(Expr::Closure { .. } | Expr::FuncRef(_)), .. }
-                if hoisted_ids.contains(id)
-        );
-        if is_hoisted {
-            hoisted.push(stmt);
-        } else {
-            other.push(stmt);
-        }
-    }
-
-    let combined: Vec<_> = hoisted.iter().chain(other.iter()).cloned().collect();
-    let mut prealloc = compute_prealloc_for_hoisted_closures(&combined, &hoisted_ids);
-    // A hoisted closure may capture a forward lexical from this block. Its
-    // TDZ cell is already allocated here; never replace it with an ordinary
-    // undefined-seeded cell or hoist a nested block's cell into this scope.
-    prealloc.retain(|id| !ctx.nested_forward_scope_ids.contains(id));
+    let hoisted = block_fns::leave(ctx, fns);
+    let mut body = body?;
     let mut result = Vec::new();
     if !tdz_boxes.is_empty() {
         result.push(Stmt::PreallocateTdzBoxes(tdz_boxes));
     }
-    if !prealloc.is_empty() {
-        result.push(Stmt::PreallocateBoxes(prealloc));
-    }
-    result.extend(hoisted);
-    result.extend(other);
+    result.extend(block_fns::take_out(ctx, &hoisted, &mut [&mut body]));
+    result.extend(body);
     Ok(result)
 }
 

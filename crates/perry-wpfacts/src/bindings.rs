@@ -495,6 +495,9 @@ pub struct BindingFacts {
     /// Number it holds is an integer, never `-0`, in `[lo, hi]`. `None`: no
     /// such bound. Read beside `prims` and `other`.
     pub int_range: Option<(i64, i64)>,
+    /// Without `int_range`: the interval of its shared node, where only
+    /// instance copies lack one. No proof, a price input (`int_webs`).
+    pub price_range: Option<(i64, i64)>,
     /// It holds only strings and ordinary Array births: its `length` is a
     /// Number (a String's code-unit count, an Array's non-configurable
     /// `length`), whatever its declared type says.
@@ -839,6 +842,10 @@ pub struct ModuleBindings {
     /// at most once): the class id, sorted by offset. The construct is that
     /// class's, with new.target = it.
     pub new_classes: Vec<(u32, u32)>,
+    /// The functions of this module (HIR function ids, sorted) that some
+    /// `new f(..)` of the program, in any module, may construct: a function
+    /// its callee value holds. A site whose callee is unknown adds none.
+    pub constructed: Vec<u32>,
     /// Element reads by `IndexGet::element_offset` whose receiver is proven
     /// (`ElementRead`), joined over every copy of the read the program holds.
     pub element_reads: Vec<(u32, ElementRead)>,
@@ -906,6 +913,10 @@ pub struct ModuleBindings {
     /// integer Number at every copy and may lie past the int32 range, with
     /// the hull of its interval; sorted (`element_keys::collect_wide`).
     pub wide_keys: Vec<(u32, (i64, i64))>,
+    /// Check mode only (`value_kinds`): what each located read or call may
+    /// evaluate to (`perry_hir::ValueKinds`), by position and site key
+    /// (`perry_hir::Expr::value_site`), where that is not everything. Sorted.
+    pub value_kinds: Vec<(u32, String, u16)>,
     /// Quiet sites (`quiet_sites`): the named reads (byte offset, key) and
     /// the element sites (`element_offset`: reads, stores, updates) that run
     /// no program code at any copy, and the named reads and element reads
@@ -1201,6 +1212,12 @@ fn facts_of(g: &Gen, nodes: &[NodeId]) -> BindingFacts {
     out.indexed_owner = indexed_owner(g, nodes);
     if !unbounded {
         out.int_range = Some((range.lo, range.hi));
+    } else if let Some(shared) = nodes
+        .first()
+        .map(|&n| m.nodes[n as usize].range)
+        .filter(|r| !r.is_top() && !r.is_empty())
+    {
+        out.price_range = Some((shared.lo, shared.hi));
     }
     out.const_length = const_length(m, nodes);
     out.bodies = bodies_with_contracts(g, nodes);
@@ -1317,7 +1334,12 @@ pub(crate) fn arr_rep_beside(m: &Model, nodes: &[NodeId], ignored: u16) -> Optio
 ///   the length is ⊤. A token no length rule touched has its birth length
 ///   (`Model::arr_len` is born from it), or none;
 /// - `fixed`: that interval is one value;
-/// - `dense`: born hole-free with `floor > 0` (Invariant D);
+/// - `dense`: born hole-free with `floor > 0` (Invariant D). A `slice`
+///   birth copies the holes of its receiver (ECMA-262 23.1.3.28 step 15.c
+///   skips an absent index), so it is dense only while none reached it: a
+///   receiver's hole is `undefined` in its hole node or, deleted or left by
+///   unknown code, among its elements (`Model::hole`), and both flow to the
+///   copy's;
 /// - `elem`: `rep_of` of its element node (`all_fields`), I32 for int32
 ///   Numbers with int demand, F64 for Numbers, else Boxed;
 /// - `noptr`: that node holds no pointer kind (R-NOPTR-ELEM,
@@ -1380,10 +1402,16 @@ pub(crate) fn tok_arr_rep(m: &Model, t: Tok, tm: u32, hole_free: bool) -> ArrRep
         }
         None => ElemRep::Boxed,
     };
+    let copied_hole = !m.slice_hole_sabotage
+        && m.tmpls[tm as usize].species.is_some()
+        && [m.holes.get(&t), m.all_fields.get(&t)]
+            .into_iter()
+            .flatten()
+            .any(|&n| m.nodes[n as usize].prim & crate::model::prim::UNDEF != 0);
     ArrRep {
         elem,
         floor,
-        dense: hole_free && floor > 0,
+        dense: hole_free && floor > 0 && !copied_hole,
         fixed,
         im: fixed && m.arr_immutable(t),
         at_rest: m.rest_tmpls.contains(&tm),
@@ -1690,7 +1718,25 @@ pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
     }
     let mut news: Vec<Vec<(u32, Option<u32>)>> = vec![Vec::new(); out.len()];
     for &(mi, offset, c) in &g.new_callees_at {
-        news[mi as usize].push((offset, class_object_of(&g.m, &nodes.of(c))));
+        let callee = nodes.of(c);
+        for t in tokens_of(&g.m, &callee) {
+            if t == TOP {
+                continue;
+            }
+            if let TokKind::Func(f, _) = g.m.toks[t as usize] {
+                let f = &g.m.funcs[f as usize];
+                if f.func_id != u32::MAX {
+                    out[f.module as usize].constructed.push(f.func_id);
+                }
+            }
+        }
+        if offset != 0 {
+            news[mi as usize].push((offset, class_object_of(&g.m, &callee)));
+        }
+    }
+    for mb in &mut out {
+        mb.constructed.sort_unstable();
+        mb.constructed.dedup();
     }
     for (mb, mut ns) in out.iter_mut().zip(news) {
         ns.sort_unstable();

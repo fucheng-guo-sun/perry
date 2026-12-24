@@ -304,6 +304,16 @@ pub unsafe fn dispatch_bound_method(
     ) {
         return result;
     }
+    // And for a node module's function (`const orig = fs[m]; fs[m] = wrap`).
+    if let Some(result) = crate::object::try_dispatch_namespace_method_value(
+        namespace_obj,
+        method_name_ptr,
+        method_name_len,
+        args.as_ptr(),
+        args.len(),
+    ) {
+        return result;
+    }
 
     crate::object::js_native_call_method(
         namespace_obj,
@@ -350,6 +360,8 @@ unsafe fn dispatch_symbol_bound_method(
             args.len(),
             param_count,
             has_rest,
+            // Computed symbol methods never synthesize an `arguments` object.
+            0,
         );
         crate::object::static_private_owner_pop();
         result

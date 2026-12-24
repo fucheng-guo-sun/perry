@@ -11,6 +11,7 @@ mod bool_value;
 mod compare;
 mod define_keys;
 mod export;
+mod heritage;
 pub(crate) use export::UNDESCRIBED;
 mod exports_key;
 mod for_in;
@@ -222,6 +223,10 @@ pub struct Gen<'a> {
     /// property read (a `PropertyGet`, a `PropertyUpdate`'s read): the reads
     /// `rest_fields`' use record admits (I32 at rest, PR C).
     pub(crate) field_reads: Vec<NodeId>,
+    /// Check mode only (`Model::verify_values`): each located read or call
+    /// and its value node (`value_kinds`).
+    pub(crate) value_sites: Vec<crate::value_kinds::ValueSite>,
+    pub(crate) verify_values: bool,
     /// VR-4b: each named read with a source offset, `(module, offset, key,
     /// result node)`. A member chain's reads share their offset, so the key
     /// tells them apart.
@@ -428,9 +433,10 @@ pub struct Gen<'a> {
     /// `(module, byte offset, result node)` of each call site with a source
     /// offset (`bindings::ModuleBindings::number_calls`).
     pub(crate) call_results_at: Vec<(u32, u32, NodeId)>,
-    /// R-NEW-CLASS: `(module, byte offset, callee node)` of each `new f(..)`
-    /// whose callee is a value (`Expr::NewDynamic`;
-    /// `bindings::ModuleBindings::new_classes`).
+    /// `(module, byte offset, callee node)` of each `new f(..)` whose callee
+    /// is a value (`bindings::ModuleBindings::constructed`). R-NEW-CLASS
+    /// (`new_classes`) takes the `Expr::NewDynamic` sites, whose offset is
+    /// not 0.
     pub(crate) new_callees_at: Vec<(u32, u32, NodeId)>,
     /// Rule R-OWNER-CV (`gen/owner_cv.rs`), per module, computed on first use.
     pub(crate) owner_facts: FxHashMap<u32, owner_cv::OwnerFacts>,
@@ -531,6 +537,15 @@ pub struct Gen<'a> {
     /// sources (module path → source → module path). A re-export declares
     /// no import of its source, so the module's imports cannot resolve it.
     pub export_sources: crate::ExportSources,
+    /// Sabotage `defaultns`: an `import x from` a module without `default`
+    /// binds the empty export node.
+    pub(crate) default_ns_sabotage: bool,
+    /// Negative control `importparentwritten`: an assigned class declaration
+    /// counts as never assigned (R-IMPORT-PARENT, `gen/heritage.rs`).
+    pub import_parent_written_sabotage: bool,
+    /// Negative control `importparentstar`: the first `export *` source that
+    /// names a class wins, whatever the other sources export under the name.
+    pub import_parent_star_sabotage: bool,
     /// The negative control (`PERRY_FACTS_SABOTAGE=dynimport`): `import()`
     /// sites skip their module mapping (DECISIONS 226).
     pub dynimport_sabotage: bool,
@@ -551,6 +566,9 @@ pub struct Gen<'a> {
     /// Negative control `uirow`: a perry/ui callback is called with no
     /// arguments (R-UI-ROW).
     pub ui_row_sabotage: bool,
+    /// Negative control `stepreason`: a step's value parameter node does
+    /// not take the error carrier (`StepSplits`).
+    pub step_reason_sabotage: bool,
     /// Negative control `uistack`: a stack's children that are no array
     /// literal are not walked (`ArgKind::Widgets`).
     pub ui_stack_sabotage: bool,
@@ -846,20 +864,28 @@ pub struct Gen<'a> {
 /// body with a normal completion (`__step_is_error` false: the awaited value,
 /// 27.7.5.3 Await step 3, `gen.next(v)`) or with a throw completion (true: the
 /// awaited promise's reason, step 5, `gen.throw(e)`). One parameter carries
-/// both at run time; the solve keeps them apart: the value carrier is the
-/// parameter, the error carrier is one node per step, read wherever
-/// `__step_value` is read under `if (__step_is_error)` and written by every
-/// resume with `true` (`AsyncStepChain`'s reason, `__step_self(e, true)`).
+/// both at run time, so the parameter's node holds both; what a read of it
+/// sees the solve keeps apart. The error carrier is one node per step, read
+/// wherever `__step_value` is read under `if (__step_is_error)` and written
+/// by every resume with `true` (`AsyncStepChain`'s reason,
+/// `__step_self(e, true)`). The value carrier is one node per step, read in
+/// the `else` arm of that `if`: what the calls pass (the first call's
+/// `undefined`, a fulfilled value) and what the step itself assigns (the
+/// admitted value of a resume in place). A read under neither arm sees the
+/// parameter's node.
 #[derive(Default)]
 pub(crate) struct StepSplits {
     /// (module, `__step_value`) -> the step's error carrier.
     pub(crate) by_value: FxHashMap<(u32, u32), NodeId>,
+    /// (module, `__step_value`) -> the step's value carrier.
+    pub(crate) value: FxHashMap<(u32, u32), NodeId>,
     /// (module, `__step_is_error`) -> its `__step_value`.
     pub(crate) by_flag: FxHashMap<(u32, u32), u32>,
     /// (module, `__step_self`) -> the step's error carrier.
     pub(crate) by_self: FxHashMap<(u32, u32), NodeId>,
-    /// The error arms being walked, innermost last: (module, `__step_value`).
-    pub(crate) arms: Vec<(u32, u32)>,
+    /// The arms of `if (__step_is_error)` being walked, innermost last:
+    /// (module, `__step_value`, whether it is the error arm).
+    pub(crate) arms: Vec<(u32, u32, bool)>,
 }
 
 /// Per-function walking context.
@@ -1092,6 +1118,8 @@ impl<'a> Gen<'a> {
             binary_sites: Vec::new(),
             element_values: Vec::new(),
             field_reads: Vec::new(),
+            value_sites: Vec::new(),
+            verify_values: false,
             load_sites: Vec::new(),
             direct_arr: None,
             export_class: FxHashMap::default(),
@@ -1193,6 +1221,8 @@ impl<'a> Gen<'a> {
             class_contracts: Vec::new(),
             fn_store_top: Default::default(),
             unit_in: None,
+            import_parent_written_sabotage: false,
+            import_parent_star_sabotage: false,
             view: None,
             stand_ins: FxHashMap::default(),
             ctor_phase: FxHashMap::default(),
@@ -1209,6 +1239,7 @@ impl<'a> Gen<'a> {
             shared_closures: Default::default(),
             class_envs: FxHashMap::default(),
             export_sources: Default::default(),
+            default_ns_sabotage: false,
             dynimport_sabotage: false,
             chain_call_sabotage: false,
             native_export_sabotage: false,
@@ -1216,6 +1247,7 @@ impl<'a> Gen<'a> {
             ext_result_sabotage: false,
             ext_bytes_sabotage: false,
             ui_row_sabotage: false,
+            step_reason_sabotage: false,
             ui_stack_sabotage: false,
             ui_shape_sabotage: false,
             extern_births: Default::default(),
@@ -1341,6 +1373,18 @@ impl<'a> Gen<'a> {
                 ));
                 let fx =
                     self.register_fn(mi, f.id, &f.name, &f.params, &f.body, false, false, kind);
+                // R-FNPROTO-NOENUM: a function declaration, a generator and
+                // an async generator are born with an own `prototype`
+                // (ECMA-262 10.2.5 MakeConstructor, 15.5.x, 15.6.x); an
+                // async function and a method are not (15.8, 15.4).
+                if kind != Some(perry_hir::fn_proto::FnProtoKind::Async)
+                    && !self.modules[mi as usize]
+                        .1
+                        .non_constructor_funcs
+                        .contains(&f.id)
+                {
+                    self.m.born_proto_fns.insert(fx);
+                }
                 let suspends = f.is_async || f.is_generator || f.was_plain_async;
                 self.m.funcs[fx as usize].ret_param =
                     ret_param::ret_param(&f.params, &f.body, suspends);
@@ -1448,6 +1492,18 @@ impl<'a> Gen<'a> {
                             }
                             let a = self.m.atom(imported);
                             (local.clone(), self.export_node(t, a))
+                        }
+                        // No `default` export: the namespace, as the
+                        // compiler binds it (`require` of an ES module).
+                        (ImportSpecifier::Default { local }, Some(t))
+                            if self.default_binds_namespace(t) =>
+                        {
+                            let tok = self.mods[t as usize].ns_tok;
+                            let n = self
+                                .m
+                                .node_named("ns-import", || format!("ns-import({local})"));
+                            self.m.add_tok(n, tok);
+                            (local.clone(), n)
                         }
                         (ImportSpecifier::Default { local }, Some(t)) => {
                             let a = self.m.atom("default");
@@ -1715,6 +1771,7 @@ impl<'a> Gen<'a> {
                     let la = self.m.atom("length");
                     let lf = self.m.field(at, la);
                     self.m.add_prim(lf, prim::NUM);
+                    crate::builtins::arguments_iterator(&mut self.m, at);
                     if !ao.strict {
                         let ca = self.m.atom("callee");
                         let cf = self.m.field(at, ca);
@@ -2605,16 +2662,20 @@ impl<'a> Gen<'a> {
         self.m.atom(field_name)
     }
 
-    /// A class name visible in module `mi`: its own classes, then imported
-    /// bindings that hold exactly one class value.
+    /// A class name visible in module `mi`: its own classes, then an import
+    /// binding that resolves to one class declaration nothing assigns (rule
+    /// R-IMPORT-PARENT, `gen/heritage.rs`).
     pub(crate) fn resolve_class_name(&mut self, mi: u32, name: &str) -> Option<TmplId> {
         if let Some(&tm) = self.mods[mi as usize].classes.get(name) {
             return Some(tm);
         }
-        let imp = self.import_value(mi, name)?;
-        // Import bindings are filled during solving; peek through the
-        // export chain statically: an export of a class name.
-        self.static_class_of_node(imp)
+        if self.m.unit_mode || self.unit_in.is_some() {
+            // A unit sees another unit's export as its contract stand-in:
+            // the class is the one token that binding holds.
+            let imp = self.import_value(mi, name)?;
+            return self.static_class_of_node(imp);
+        }
+        self.binding_class(mi, name)
     }
 
     fn static_class_of_node(&self, n: NodeId) -> Option<TmplId> {

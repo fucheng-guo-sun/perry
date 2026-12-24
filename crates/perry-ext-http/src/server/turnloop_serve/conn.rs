@@ -71,6 +71,9 @@ struct Building {
     /// `Connection: upgrade` naming `websocket`, with a `Sec-WebSocket-Key`.
     /// An attached `WebSocketServer` answers these itself.
     websocket: bool,
+    /// `Bun.serve`: its handler takes a complete body of at most this many
+    /// bytes. `None` hands the request over while its body still arrives.
+    body_limit: Option<usize>,
 }
 
 /// The request currently being answered.
@@ -349,6 +352,27 @@ pub(crate) fn is_busy(id: &RootedSocket) -> bool {
     .unwrap_or(false)
 }
 
+/// Close a connection without a request in flight once the response it still
+/// holds has left. Returns whether there was one, or a close already waits for
+/// it; otherwise nothing changed.
+pub(crate) fn finish_response_then_close(id: &RootedSocket) -> bool {
+    if with_conn(id, |c| c.closing) == Some(true) {
+        return true;
+    }
+    let sending = net::queued_bytes(id.value()) != 0;
+    if sending {
+        finish_and_close(id);
+    }
+    sending
+}
+
+/// A stopped `Bun.serve` server keeps no connection open for a next request.
+fn is_stopped_bun_server(server: ServerOwner) -> bool {
+    matches!(server, ServerOwner::Legacy(id) if with_base_server(id, |server| {
+        server.is_bun_server && !server.listening
+    }) == Some(true))
+}
+
 // ── Completion sink ─────────────────────────────────────────────────────────
 
 pub(crate) extern "C" fn sink(completion: *const tl::NetCompletion) {
@@ -504,7 +528,7 @@ fn initialize_connection(owner: f64, server: ServerOwner, announce: bool) {
         );
     }
     if announce {
-        crate::server::server::emit_connection(server.address(), socket.value());
+        crate::server::server::emit_to_listeners(server.address(), "connection", &[socket.value()]);
     }
     if socket.is_current() {
         refresh_deadline(&socket);
@@ -596,6 +620,8 @@ enum Step {
     Upgrade(Building),
     /// A WebSocket upgrade an attached `WebSocketServer` will answer.
     WebSocket(Building),
+    /// The body is larger than `Bun.serve`'s `maxRequestBodySize`.
+    TooLarge,
     Failed(turnloop_http::Error),
 }
 
@@ -661,6 +687,16 @@ fn decode_step(c: &mut Conn) -> Step {
                     &c.input[..consumed],
                 );
                 let mut building = building_from(head);
+                building.body_limit = body_limit(c.server);
+                let length = last_header(&building.raw_headers, "content-length")
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                if building
+                    .body_limit
+                    .zip(length)
+                    .is_some_and(|(limit, length)| length > limit as u64)
+                {
+                    return Step::TooLarge;
+                }
                 // A client that sent `Expect: 100-continue` withholds the
                 // body until it sees `100 Continue`. A registry server sends
                 // it with the head; a server object decides at dispatch,
@@ -682,6 +718,13 @@ fn decode_step(c: &mut Conn) -> Step {
                     feed.bytes.extend_from_slice(chunk);
                 } else if let Some(b) = c.building.as_mut() {
                     b.body.extend_from_slice(chunk);
+                    if let Some(limit) = b.body_limit {
+                        if b.body.len() > limit {
+                            return Step::TooLarge;
+                        }
+                        // An upload that still moves does not time out.
+                        c.clock = Clock::Receiving(Instant::now());
+                    }
                 }
             }
             Some(http1::Event::Trailers(_)) => outcome = Step::Again,
@@ -751,10 +794,22 @@ fn decode_step(c: &mut Conn) -> Step {
 }
 
 /// Whether `building` is handed to its handler before its body is complete.
+/// `Bun.serve` builds a finished `Request`, so it waits for the end too.
 /// An upgrade or CONNECT waits for its end: what follows it is not a body,
 /// and its routing is decided there.
 fn streams(building: &Building) -> bool {
-    !building.upgrade && !building.websocket && building.method != "CONNECT"
+    !building.upgrade
+        && !building.websocket
+        && building.method != "CONNECT"
+        && building.body_limit.is_none()
+}
+
+/// `Bun.serve`'s `maxRequestBodySize`; `None` for a `node:http` server.
+fn body_limit(server: ServerOwner) -> Option<usize> {
+    match server {
+        ServerOwner::Http(_) => None,
+        ServerOwner::Legacy(id) => with_base_server(id, |s| s.bun_body_limit).flatten(),
+    }
 }
 
 /// Whether the client of an upgrade request waits for the `100 Continue` that
@@ -916,6 +971,14 @@ fn decode_after(id: &RootedSocket, mut initial: Option<Turn>) {
                 on_websocket(id, building);
                 return;
             }
+            Step::TooLarge => {
+                write_raw(
+                    id,
+                    b"HTTP/1.1 413 Request Entity Too Large\r\nConnection: close\r\n\r\n",
+                );
+                finish_and_close(id);
+                return;
+            }
             Step::Failed(error) => {
                 bad_request(id, error);
                 return;
@@ -991,6 +1054,7 @@ fn building_from(head: http1::Head) -> Building {
         connection,
         upgrade,
         websocket: upgrade && websocket_upgrade,
+        body_limit: None,
     }
 }
 
@@ -1051,7 +1115,6 @@ fn finish_request(c: &mut Conn, building: Building) -> (HttpPendingRequest, Pars
             request: f64::from_bits(JsValue::UNDEFINED.bits()),
             response: f64::from_bits(JsValue::UNDEFINED.bits()),
             route: None,
-            skip_default_response: false,
             h2_stream_handle: 0,
             h2_stream_headers: Vec::new(),
             is_check_continue,
@@ -1376,6 +1439,17 @@ pub(crate) fn body_is_chunked(conn_id: &RootedSocket, seq: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether the response `seq` is one that has no body on the wire.
+pub(crate) fn omits_body(conn_id: &RootedSocket, seq: u64) -> bool {
+    with_conn(conn_id, |c| {
+        owns(c, seq)
+            && c.active
+                .as_ref()
+                .is_some_and(|active| matches!(active.framing, Framing::NoBody))
+    })
+    .unwrap_or(false)
+}
+
 /// A streaming `res.write(chunk)`.
 pub(crate) fn send_body(conn_id: &RootedSocket, seq: u64, bytes: &[u8]) -> bool {
     let framed = with_conn(conn_id, |c| {
@@ -1458,7 +1532,11 @@ fn complete_response(conn_id: &RootedSocket, seq: u64, framing: Framing) {
         c.active = None;
         // A close-delimited body ends *by* closing, so the connection cannot
         // be reused whatever the headers said.
-        let reusable = keep_alive && framing != Framing::UntilClose && !c.closing && !c.read_eof;
+        let reusable = keep_alive
+            && framing != Framing::UntilClose
+            && !c.closing
+            && !c.read_eof
+            && !is_stopped_bun_server(c.server);
         if let Some(feed) = c.feed.as_mut() {
             // The request's body is still arriving, or not yet pushed. Node
             // keeps the connection and dumps what nobody reads; the next

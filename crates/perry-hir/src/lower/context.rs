@@ -75,6 +75,46 @@ impl LoweringContext {
         self.immutable_locals.insert(id);
     }
 
+    /// `id` is the cell of a `let` or `const` that code before its declaration
+    /// can reach: seeded with the dead-zone sentinel, and a `const` from the
+    /// start, so a closure lowered before the declaration cannot assign it.
+    pub(crate) fn mark_forward_lexical(
+        &mut self,
+        id: LocalId,
+        kind: swc_ecma_ast::VarDeclKind,
+        span_lo: u32,
+    ) {
+        self.var_hoisted_ids.insert(id);
+        self.tdz_forward_ids.insert(id);
+        if self.early_reached_decls.contains(&span_lo) {
+            self.early_store_ids.insert(id);
+        }
+        if kind == swc_ecma_ast::VarDeclKind::Const {
+            self.mark_local_immutable(id);
+        }
+    }
+
+    /// `value` as a store into `name`'s local `id` receives it: behind a
+    /// dead-zone check when the store can run before the declaration. Code of
+    /// the function that owns the binding stands after the declaration, except
+    /// in a `switch` that entered at a later case.
+    pub(crate) fn guard_store(
+        &self,
+        id: LocalId,
+        name: &str,
+        value: Expr,
+        byte_offset: u32,
+    ) -> Expr {
+        let early = self.switch_case_tdz_ids.contains(&id)
+            || (self.early_store_ids.contains(&id)
+                && self.lookup_local_in_current_scope(name) != Some(id));
+        if early {
+            crate::tdz_check::check_then(id, name, value, byte_offset)
+        } else {
+            value
+        }
+    }
+
     pub(crate) fn is_local_immutable(&self, id: LocalId) -> bool {
         self.immutable_locals.contains(&id)
     }
@@ -978,6 +1018,14 @@ impl LoweringContext {
             || self.imported_functions_index.contains_key(name)
             || self.class_renames.contains_key(name)
             || self.lookup_class(name).is_some()
+    }
+
+    /// Is the local `local` typed as the builtin class `class`? A type holds
+    /// only a name, and a class, import or function that binds the name in the
+    /// program is what the name means.
+    pub(crate) fn local_is_builtin_instance(&self, local: &str, class: &str) -> bool {
+        matches!(self.lookup_local_type(local), Some(Type::Named(name)) if name == class)
+            && !self.shadows_unqualified_global(class)
     }
 
     pub(crate) fn lookup_local_type(&self, name: &str) -> Option<&Type> {
@@ -2021,6 +2069,15 @@ impl LoweringContext {
             }
         }
         self.functions.truncate(mark);
+    }
+
+    /// Whether the code being lowered runs at most once: module code outside
+    /// every function, class, block and loop. `false` says nothing.
+    pub(crate) fn runs_once(&self) -> bool {
+        self.scope_depth == 0
+            && self.inside_block_scope == 0
+            && self.current_class_scope_depth.is_none()
+            && !self.in_module_loop
     }
 
     /// Enter a nested block scope for `{ ... }`, `if`/`else`, loop body, etc.

@@ -190,6 +190,15 @@ pub(crate) fn exotic_builtin_base_in_chain<'c>(
     })
 }
 
+/// The builtin class that `class` extends. A name that the program declares or
+/// imports a class under is that class (#17966).
+pub(crate) fn builtin_parent_name<'c>(ctx: &FnCtx<'_>, class: &'c Class) -> Option<&'c str> {
+    class
+        .extends_name
+        .as_deref()
+        .filter(|name| class.extends.is_none() && !ctx.classes.contains_key(*name))
+}
+
 /// The non-class name the ctor-less `extends_name` walk from `class` ends at,
 /// or `None` when an ancestor owns construction (see
 /// [`native_instance_base_in_chain`]).
@@ -805,33 +814,31 @@ pub(crate) fn ctor_chain_has_value_return(
     false
 }
 
+/// The node:stream base `class` inherits through constructor-less parents. A
+/// parent resolved to a program class (`Class::extends`) is that class,
+/// whatever its name.
 pub(super) fn node_stream_parent_kind(
     ctx: &FnCtx<'_>,
     class: &perry_hir::Class,
 ) -> Option<&'static str> {
-    let mut cur = class.extends_name.as_deref();
-    let mut depth = 0usize;
-    while let Some(name) = cur {
-        match name {
-            "Readable" => return Some("readable"),
-            "Duplex" => return Some("duplex"),
-            "Transform" => return Some("transform"),
-            "PassThrough" => return Some("passthrough"),
-            _ => {}
+    let mut cur = class;
+    for _ in 0..=32 {
+        let name = cur.extends_name.as_deref()?;
+        if cur.extends.is_none() {
+            match name {
+                "Readable" => return Some("readable"),
+                "Duplex" => return Some("duplex"),
+                "Transform" => return Some("transform"),
+                "PassThrough" => return Some("passthrough"),
+                _ => {}
+            }
         }
         if ctx.imported_class_ctors.contains_key(name) {
             return None;
         }
-        let Some(parent) = ctx.classes.get(name).copied() else {
+        cur = ctx.classes.get(name).copied()?;
+        if cur.constructor.is_some() {
             return None;
-        };
-        if parent.constructor.is_some() {
-            return None;
-        }
-        cur = parent.extends_name.as_deref();
-        depth += 1;
-        if depth > 32 {
-            break;
         }
     }
     None

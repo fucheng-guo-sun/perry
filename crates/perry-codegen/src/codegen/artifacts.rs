@@ -492,6 +492,10 @@ pub(super) fn emit_module_artifacts(
             opts.is_entry_module,
             opts.non_entry_module_prefixes.is_empty(),
         ),
+        super::entry::evaluates_under_trap(
+            &cross_module,
+            matches!(opts.output_type, "dylib" | "staticlib") || hir.browser_code_type.is_some(),
+        ),
         &cross_module.module_deferred_readiness,
     );
     let mut namespace_key_globals: Vec<(String, usize)> = Vec::new();
@@ -1127,6 +1131,7 @@ pub(super) fn emit_module_artifacts(
         &hir.class_display_names,
         &class_source_text,
         &ctor_arity_overrides,
+        &cross_module.imported_class_ctors,
         closure_rest_params,
         closure_arities,
         closure_lengths,
@@ -1144,6 +1149,13 @@ pub(super) fn emit_module_artifacts(
         &user_fn_display_names,
         &user_fn_source,
         &super::fresh_class_templates::fresh_class_templates(hir),
+        &super::string_pool::ModuleRoots::new(
+            module_prefix,
+            module_globals,
+            static_field_globals,
+            class_table,
+            class_ids,
+        ),
     );
     #[cfg(feature = "native-frontend-host")]
     {

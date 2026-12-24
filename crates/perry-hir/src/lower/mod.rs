@@ -66,6 +66,8 @@ pub fn native_frontend_host_constructor_name(name: &str) -> bool {
     }
 }
 
+pub(crate) use expr_new::written_global::constructs_written_global;
+
 /// `new <callee>` constructs with the host realm's constructor
 /// ([`native_host::host_constructs`]); never without a native host.
 pub(crate) fn native_host_constructs(ctx: &LoweringContext, callee: &swc_ecma_ast::Expr) -> bool {
@@ -148,6 +150,10 @@ pub(crate) mod fn_ctor_env;
 mod global_eval_hoist;
 mod run_once;
 pub use run_once::class_names as run_once_class_names;
+mod capture_census;
+mod definition_closures;
+mod late_capture_cells;
+mod loop_head_cells;
 pub(crate) mod shared_mutable_capture;
 pub(crate) mod type_widening;
 pub(crate) mod unrebound_params;
@@ -183,10 +189,7 @@ mod typed_parse;
 pub(crate) use typed_parse::{extract_typed_parse_source_order, resolve_typed_parse_ty};
 
 mod array_fold;
-pub(crate) use array_fold::{
-    is_known_array_prototype_method, is_known_namespace_static_function,
-    is_known_object_prototype_method, is_known_string_prototype_method, try_fold_array_method_call,
-};
+pub(crate) use array_fold::{is_known_array_prototype_method, try_fold_array_method_call};
 
 pub mod class_tdz;
 mod lower_module_fn;

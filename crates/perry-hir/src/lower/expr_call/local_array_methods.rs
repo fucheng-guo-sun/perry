@@ -457,7 +457,9 @@ pub(super) fn try_local_array_methods(
                                 return Ok(Ok(Expr::Call {
                                     byte_end: 0,
                                     callee: Box::new(Expr::PropertyGet {
-                                        byte_end: 0,
+                                        // The source callee's span: it names
+                                        // the call to the facts.
+                                        byte_end: member.span.hi.0,
                                         object: Box::new(Expr::LocalGet(array_id)),
                                         property: "push".to_string(),
                                         byte_offset: crate::lower::call_token(call),
@@ -1090,11 +1092,7 @@ pub(super) fn try_local_array_methods(
                         }
 
                         // URLSearchParams methods
-                        let is_url_search_params = ctx
-                            .lookup_local_type(&arr_name)
-                            .map(|ty| matches!(ty, Type::Named(name) if name == "URLSearchParams"))
-                            .unwrap_or(false);
-                        if is_url_search_params {
+                        if ctx.local_is_builtin_instance(&arr_name, "URLSearchParams") {
                             match build_url_search_params_method_call(
                                 Expr::LocalGet(array_id),
                                 method_name,
@@ -1107,10 +1105,7 @@ pub(super) fn try_local_array_methods(
 
                         // TextEncoder methods
                         let is_text_encoder = !cfg!(feature = "native-frontend-host")
-                            && ctx
-                                .lookup_local_type(&arr_name)
-                                .map(|ty| matches!(ty, Type::Named(name) if name == "TextEncoder"))
-                                .unwrap_or(false);
+                            && ctx.local_is_builtin_instance(&arr_name, "TextEncoder");
                         if is_text_encoder && matches!(method_name, "encode" | "encodeInto") {
                             return Ok(Ok(super::textencoder::encoder_call(
                                 Expr::LocalGet(array_id),
@@ -1122,10 +1117,7 @@ pub(super) fn try_local_array_methods(
 
                         // TextDecoder methods
                         let is_text_decoder = !cfg!(feature = "native-frontend-host")
-                            && ctx
-                                .lookup_local_type(&arr_name)
-                                .map(|ty| matches!(ty, Type::Named(name) if name == "TextDecoder"))
-                                .unwrap_or(false);
+                            && ctx.local_is_builtin_instance(&arr_name, "TextDecoder");
                         if is_text_decoder && method_name == "decode" && args.len() <= 1 {
                             let decoder = lower_expr(ctx, &member.obj)?;
                             let input = if !args.is_empty() {

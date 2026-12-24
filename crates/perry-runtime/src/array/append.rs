@@ -17,55 +17,7 @@ pub unsafe extern "C" fn js_array_append_set(
     current: f64,
 ) -> f64 {
     if let Some(arr) = admitted_append(receiver, index) {
-        let length = (*arr).length;
-        let flags = array_object_flags_resolved(arr);
-        let live = if length < (*arr).capacity {
-            let pointer = crate::gc::layout_pointer_bearing_bits(value.to_bits());
-            let layout =
-                flags & (crate::gc::GC_LAYOUT_STATE_MASK | crate::gc::GC_LAYOUT_ALL_POINTERS);
-            let kind_plain = flags
-                & (crate::gc::GC_ARRAY_RAW_F64_LAYOUT
-                    | crate::gc::GC_ARRAY_RAW_F64_HOLES
-                    | crate::gc::GC_ARRAY_ELEMENT_SHAPE)
-                == 0;
-            let note_noop = kind_plain
-                && (layout == 0
-                    || (!pointer && layout == crate::gc::GC_LAYOUT_POINTER_FREE)
-                    || (pointer && layout == 0xA000));
-            if note_noop {
-                let slot = array_elements_ptr(arr).add(length as usize);
-                // GC_STORE_AUDIT(BARRIERED): a shared exact slot barrier below.
-                std::ptr::write(slot, value.to_bits());
-                crate::gc::runtime_write_barrier_resolved_slot(
-                    arr as usize,
-                    slot as usize,
-                    value.to_bits(),
-                );
-            } else {
-                // Kind conversion, homogeneous element proof and layout changes
-                // all stay here, shared across sites, before length is published.
-                store_array_slot_resolved(arr, length as usize, value, flags);
-            }
-            (*arr).length = length + 1;
-            crate::array::ek_note_published(arr, length as usize);
-            arr
-        } else {
-            let scope = crate::gc::RuntimeHandleScope::new();
-            let receiver_root = scope.root_nanbox_f64(receiver);
-            let current_root = scope.root_nanbox_f64(current);
-            let live = grow(arr, length, value);
-            let current = current_root.get_nanbox_f64();
-            return if current.to_bits() == receiver_root.get_nanbox_f64().to_bits() {
-                crate::value::js_nanbox_pointer(live as i64)
-            } else {
-                current
-            };
-        };
-        return if current.to_bits() == receiver.to_bits() {
-            crate::value::js_nanbox_pointer(live as i64)
-        } else {
-            current
-        };
+        return append_admitted(arr, receiver, value, current);
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let current = scope.root_nanbox_f64(current);
@@ -74,8 +26,111 @@ pub unsafe extern "C" fn js_array_append_set(
     current
 }
 
+/// `receiver[index] = value` of a store that does not know its receiver is an
+/// array: `Some(value)`, read again after a growth, when it is a plain append.
+/// `None` leaves the receiver as it was, for the complete `[[Set]]`.
+pub(crate) fn try_append(receiver: f64, index: f64, value: f64) -> Option<f64> {
+    // SAFETY: the admission proves the live plain-array head.
+    unsafe {
+        let arr = admitted_append(receiver, index)?;
+        Some(append_admitted(arr, receiver, value, value))
+    }
+}
+
+/// `receiver[index] = value` where the element is a hole inside the array's
+/// length and its store has the slot (`new Array(n)`, filled in any order).
+/// Nothing on the prototype chain, no descriptor and no integrity level can
+/// see or refuse the new element, so `[[Set]]` only writes the slot. `false`
+/// leaves the receiver as it was. Allocates no managed object and runs no
+/// program code.
+pub(crate) fn try_fill_hole(receiver: f64, index: u32, value: f64) -> bool {
+    // SAFETY: the admission proves the live plain-array head, and nothing
+    // between it and the store allocates a managed object.
+    unsafe {
+        let Some(arr) = admitted_array(receiver) else {
+            return false;
+        };
+        if index >= (*arr).length
+            || index >= (*arr).capacity
+            || std::ptr::read(array_elements_ptr(arr).add(index as usize)) != crate::value::TAG_HOLE
+        {
+            return false;
+        }
+        // GC_STORE_AUDIT(BARRIERED): the resolved store performs the layout
+        // note and write barrier as part of the slot write.
+        store_array_slot_resolved(arr, index as usize, value, array_object_flags_resolved(arr));
+    }
+    true
+}
+
+/// The append of [`js_array_append_set`] to the head [`admitted_append`] gave.
+#[inline]
+unsafe fn append_admitted(arr: *mut ArrayHeader, receiver: f64, value: f64, current: f64) -> f64 {
+    let length = (*arr).length;
+    let flags = array_object_flags_resolved(arr);
+    let live = if length < (*arr).capacity {
+        let pointer = crate::gc::layout_pointer_bearing_bits(value.to_bits());
+        let layout = flags & (crate::gc::GC_LAYOUT_STATE_MASK | crate::gc::GC_LAYOUT_ALL_POINTERS);
+        let kind_plain = flags
+            & (crate::gc::GC_ARRAY_RAW_F64_LAYOUT
+                | crate::gc::GC_ARRAY_RAW_F64_HOLES
+                | crate::gc::GC_ARRAY_ELEMENT_SHAPE)
+            == 0;
+        let note_noop = kind_plain
+            && (layout == 0
+                || (!pointer && layout == crate::gc::GC_LAYOUT_POINTER_FREE)
+                || (pointer && layout == 0xA000));
+        if note_noop {
+            let slot = array_elements_ptr(arr).add(length as usize);
+            // GC_STORE_AUDIT(BARRIERED): a shared exact slot barrier below.
+            std::ptr::write(slot, value.to_bits());
+            crate::gc::runtime_write_barrier_resolved_slot(
+                arr as usize,
+                slot as usize,
+                value.to_bits(),
+            );
+        } else {
+            // Kind conversion, homogeneous element proof and layout changes
+            // all stay here, shared across sites, before length is published.
+            store_array_slot_resolved(arr, length as usize, value, flags);
+        }
+        (*arr).length = length + 1;
+        crate::array::ek_note_published(arr, length as usize);
+        arr
+    } else {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver_root = scope.root_nanbox_f64(receiver);
+        let current_root = scope.root_nanbox_f64(current);
+        let live = grow(arr, length, value);
+        let current = current_root.get_nanbox_f64();
+        return if current.to_bits() == receiver_root.get_nanbox_f64().to_bits() {
+            crate::value::js_nanbox_pointer(live as i64)
+        } else {
+            current
+        };
+    };
+    if current.to_bits() == receiver.to_bits() {
+        crate::value::js_nanbox_pointer(live as i64)
+    } else {
+        current
+    }
+}
+
 #[inline]
 unsafe fn admitted_append(receiver: f64, index: f64) -> Option<*mut ArrayHeader> {
+    let arr = admitted_array(receiver)?;
+    if value_bits_to_number(index.to_bits()) != Some((*arr).length as f64)
+        || (*arr).length > (*arr).capacity
+    {
+        return None;
+    }
+    Some(arr)
+}
+
+/// The live head of a plain array that takes a new element by an ordinary
+/// store: extensible, no element descriptors, no index on its prototypes.
+#[inline]
+unsafe fn admitted_array(receiver: f64) -> Option<*mut ArrayHeader> {
     let bits = receiver.to_bits();
     if bits & crate::value::TAG_MASK != crate::value::POINTER_TAG {
         return None;
@@ -104,8 +159,6 @@ unsafe fn admitted_append(receiver: f64, index: f64) -> Option<*mut ArrayHeader>
         || PERRY_ARRAY_INDEX_FAST_PATH_INVALIDATED.load(std::sync::atomic::Ordering::Relaxed)
             & super::INDEX_INVALIDATED
             != 0
-        || value_bits_to_number(index.to_bits()) != Some((*arr).length as f64)
-        || (*arr).length > (*arr).capacity
     {
         return None;
     }
