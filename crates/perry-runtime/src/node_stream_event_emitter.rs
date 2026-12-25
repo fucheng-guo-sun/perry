@@ -514,36 +514,21 @@ fn set_named(target: f64, name: crate::runtime_state_key::NamedStateKey, value: 
     name.write_value(target, value);
 }
 
-/// `target` when it is a live, unforwarded ordinary object.
-fn live_object(target: f64) -> Option<*const crate::object::ObjectHeader> {
-    let jsval = JSValue::from_bits(target.to_bits());
-    if !jsval.is_pointer() {
-        return None;
-    }
-    let addr = jsval.as_pointer::<u8>() as usize;
-    // SAFETY: the tracked-header read validates the address first.
-    let header = unsafe { crate::value::addr_class::try_read_tracked_gc_header(addr)?.as_ref() };
-    if crate::gc_type_is_not_object!(header.obj_type)
-        || header.gc_flags & crate::gc::GC_FLAG_FORWARDED != 0
-    {
-        return None;
-    }
-    Some(addr as *const crate::object::ObjectHeader)
-}
-
-/// `target`'s OWN data property `name`, from its shape's key list alone (any
-/// class): `Some(Some((object, slot, live inline bound)))` present,
+/// `obj`'s OWN data property `name`, from its shape's key list alone (any
+/// class): `Some(Some((slot, live inline bound)))` present,
 /// `Some(None)` absent, `None` when the shape cannot answer (an exotic or
 /// dictionary receiver, a possible own accessor for the key).
-fn own_data_slot(
-    target: f64,
+///
+/// # Safety
+/// `obj` and `flags` come from `ordinary_object` with no intervening safepoint.
+unsafe fn own_data_slot(
+    obj: *const crate::object::ObjectHeader,
+    flags: u16,
     name: &[u8],
-) -> Option<Option<(*const crate::object::ObjectHeader, u32, u32)>> {
-    let obj = live_object(target)?;
+) -> Option<Option<(u32, u32)>> {
     let addr = obj as usize;
 
     unsafe {
-        let header = crate::value::addr_class::try_read_tracked_gc_header(addr)?.as_ref();
         // On a node instance layout (born on it, or on its keys under a
         // derived chain): its index names the key's slot, its keys are plain
         // data, and a slot holding the hole is an absent key.
@@ -559,7 +544,7 @@ fn own_data_slot(
             return Some(found.and_then(|slot| {
                 (crate::object::field_get_set::object_field_at_with_live(obj, slot, live).bits()
                     != crate::value::TAG_HOLE)
-                    .then_some((obj, slot, live))
+                    .then_some((slot, live))
             }));
         }
         // An overflow holds every present own key with its attributes
@@ -590,12 +575,12 @@ fn own_data_slot(
             return Some(
                 (crate::object::field_get_set::object_field_at_with_live(obj, slot, live).bits()
                     != crate::value::TAG_HOLE)
-                    .then_some((obj, slot, live)),
+                    .then_some((slot, live)),
             );
         }
         // A descriptor for THIS key (an attribute or an accessor) is the
         // descriptor tables' to answer; other keys' descriptors do not matter.
-        if header._reserved & crate::gc::OBJ_FLAG_HAS_DESCRIPTORS != 0
+        if flags & crate::gc::OBJ_FLAG_HAS_DESCRIPTORS != 0
             && !(crate::object::key_attrs::attrs_live_in_keys(addr)
                 && crate::object::key_attrs::object_key_entry(obj, name) == 0)
         {
@@ -627,7 +612,7 @@ fn own_data_slot(
                 )
                 .bits()
                     != crate::value::TAG_HOLE)
-                    .then_some((obj, slot, shape.live_inline_slot_count))
+                    .then_some((slot, shape.live_inline_slot_count))
             }));
         }
         let keys = shape.keys as usize as *const crate::array::ArrayHeader;
@@ -642,7 +627,7 @@ fn own_data_slot(
             return Some(None);
         };
         let slot = crate::object::key_attrs::key_storage_slot(keys, slot);
-        Some(Some((obj, slot, shape.live_inline_slot_count)))
+        Some(Some((slot, shape.live_inline_slot_count)))
     }
 }
 
@@ -1251,7 +1236,7 @@ pub(super) fn new_listener_pair(first: f64, second: f64) -> f64 {
     pair = crate::array::js_array_push_f64(pair, first.get_nanbox_f64());
     pair = crate::array::js_array_push_f64(pair, second.get_nanbox_f64());
     let pair = scope.root_nanbox_f64(super::box_pointer(pair as *const u8));
-    set_key(pair.get_nanbox_f64(), k_emitting(), 0.0);
+    listener_array::start_count(&pair);
     pair.get_nanbox_f64()
 }
 
@@ -1266,7 +1251,7 @@ fn ensure_mutable_listener_array(events: f64, event: f64, handler: f64) -> f64 {
     let events = scope.root_nanbox_f64(events);
     let event = scope.root_nanbox_f64(event);
     let handler = scope.root_nanbox_f64(handler);
-    let emitting = get_key(handler.get_nanbox_f64(), k_emitting());
+    let emitting = listener_array::emitting(handler.get_nanbox_f64());
     if crate::value::js_is_truthy(crate::builtins::js_rel_gt(emitting, 0.0)) == 0 {
         return handler.get_nanbox_f64();
     }
@@ -1381,7 +1366,7 @@ fn is_plain_array_head(value: f64) -> bool {
 /// (a moved array head) at `new`, the same array.
 fn heal_moved_list(events: f64, event: f64, old: f64, new: f64) {
     let _ = with_string_bytes(event, |bytes| {
-        let Some(map) = live_object(events) else {
+        let Some((map, flags)) = ordinary_object(events) else {
             return;
         };
         // An overflow holds every present own key with its attributes
@@ -1404,23 +1389,21 @@ fn heal_moved_list(events: f64, event: f64, old: f64, new: f64) {
                 if crate::object::key_attrs::entry_is_plain_writable_data(attrs)
                     && crate::object::overflow::get_from(table, map, entry) == Some(old.to_bits())
                 {
-                    let _ =
-                        crate::object::overflow::store_index(map as *mut _, entry, new.to_bits());
+                    let _ = crate::object::overflow::store_index(map, entry, new.to_bits());
                 }
                 return;
             }
         }
-        let Some(Some((obj, slot, live))) = own_data_slot(events, bytes) else {
+        // SAFETY: no call since validating the map can collect.
+        let Some(Some((slot, live))) = (unsafe { own_data_slot(map, flags, bytes) }) else {
             return;
         };
         // SAFETY: `own_data_slot` resolved `slot` on the live map.
         let held =
-            unsafe { crate::object::field_get_set::object_field_at_with_live(obj, slot, live) };
+            unsafe { crate::object::field_get_set::object_field_at_with_live(map, slot, live) };
         if held.bits() == old.to_bits() {
             // SAFETY: the same slot; the store funnel runs the barrier.
-            unsafe {
-                crate::object::store_object_field_slot(obj as *mut _, slot as usize, new.to_bits())
-            };
+            unsafe { crate::object::store_object_field_slot(map, slot as usize, new.to_bits()) };
         }
     });
 }
@@ -1444,10 +1427,7 @@ fn check_listener_limit(target: f64, event: f64, list: f64) {
     if crate::value::js_is_truthy(crate::builtins::js_rel_gt(max.get_nanbox_f64(), 0.0)) == 0 {
         return;
     }
-    let len = scope.root_nanbox_f64(get_named(
-        list.get_nanbox_f64(),
-        crate::runtime_state_key!(b"length"),
-    ));
+    let len = scope.root_nanbox_f64(listener_array::length(list.get_nanbox_f64()));
     if crate::value::js_is_truthy(crate::builtins::js_rel_gt(
         len.get_nanbox_f64(),
         max.get_nanbox_f64(),
@@ -1455,7 +1435,7 @@ fn check_listener_limit(target: f64, event: f64, list: f64) {
     {
         return;
     }
-    if crate::value::js_is_truthy(get_named(
+    if crate::value::js_is_truthy(listener_array::extra(
         list.get_nanbox_f64(),
         crate::runtime_state_key!(b"warned"),
     )) != 0
@@ -1668,7 +1648,7 @@ pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64)
     }
     let original = crate::runtime_state_key!(b"listener");
     if list.get_nanbox_u64() == cb.get_nanbox_u64()
-        || get_named(list.get_nanbox_f64(), original).to_bits() == cb.get_nanbox_u64()
+        || listener_array::extra(list.get_nanbox_f64(), original).to_bits() == cb.get_nanbox_u64()
     {
         adjust_events_count(target.get_nanbox_f64(), CountChange::SubtractOne);
         if keeps_removed_keys(target.get_nanbox_f64()) {
@@ -1717,14 +1697,13 @@ pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64)
         event.get_nanbox_f64(),
         list.get_nanbox_f64(),
     ));
-    let length = crate::runtime_state_key!(b"length");
-    let len = get_named(list.get_nanbox_f64(), length);
+    let len = listener_array::length(list.get_nanbox_f64());
     let mut position = unsafe { crate::value::js_dynamic_sub(len, 1.0) };
     loop {
         if !(position >= 0.0) {
             return false;
         }
-        let item = crate::value::js_dyn_index_get(list.get_nanbox_f64(), position);
+        let item = listener_array::item(list.get_nanbox_f64(), position);
         if item.to_bits() == cb.get_nanbox_u64()
             || get_named(item, original).to_bits() == cb.get_nanbox_u64()
         {
@@ -1732,32 +1711,25 @@ pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64)
         }
         position -= 1.0;
     }
-    let method = if position == 0.0 {
-        crate::runtime_state_key!(b"shift")
-    } else {
+    let first = position == 0.0;
+    if !first {
         // Node's spliceOne reads the length on every iteration and calls
         // the receiver's pop after shifting the remaining entries.
-        while crate::builtins::js_rel_lt(position + 1.0, get_named(list.get_nanbox_f64(), length))
-            .to_bits()
+        while crate::builtins::js_rel_lt(
+            position + 1.0,
+            listener_array::length(list.get_nanbox_f64()),
+        )
+        .to_bits()
             == crate::value::TAG_TRUE
         {
-            let next = crate::value::js_dyn_index_get(list.get_nanbox_f64(), position + 1.0);
+            let next = listener_array::item(list.get_nanbox_f64(), position + 1.0);
             crate::value::js_dyn_index_set_strict(list.get_nanbox_f64(), position, next, 1);
             position += 1.0;
         }
-        crate::runtime_state_key!(b"pop")
-    };
-    let method = get_named(list.get_nanbox_f64(), method);
-    unsafe {
-        crate::closure::native_call_value_this(
-            method,
-            crate::closure::JsThis::from_f64(list.get_nanbox_f64()),
-            std::ptr::null(),
-            0,
-        );
     }
-    if get_named(list.get_nanbox_f64(), length) == 1.0 {
-        let survivor = crate::value::js_dyn_index_get(list.get_nanbox_f64(), 0.0);
+    listener_array::remove_end(list.get_nanbox_f64(), first);
+    if listener_array::length(list.get_nanbox_f64()) == 1.0 {
+        let survivor = listener_array::item(list.get_nanbox_f64(), 0.0);
         set_key(events.get_nanbox_f64(), event.get_nanbox_f64(), survivor);
     }
     emit_remove_listener_if_watched(
@@ -1767,6 +1739,14 @@ pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64)
         cb.get_nanbox_f64(),
     );
     true
+}
+
+/// On a Readable's preset map, removing `data` still clears shape mode.
+/// The count cannot prove either lookup: `_events` is public and the
+/// `removeListener` lookup also observes the map's prototype chain.
+pub(super) fn data_removal_only_clears_shape_mode(events: f64) -> bool {
+    lacks_meta_event(events, b"removeListener")
+        && own_get(events, 0, b"data").is_some_and(is_undefined)
 }
 
 /// node's `removeAllListeners([type])`: `all` is `arguments.length === 0`, the

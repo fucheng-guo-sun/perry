@@ -48,6 +48,8 @@ pub(crate) struct SocketFields {
     pub connect_async_id: u64,
     pub shutdown_async_id: u64,
     pub connecting: bool,
+    /// The last `connect()` named a path.
+    pub pipe: bool,
     pub opened: bool,
     pub read_ended: bool,
     pub read_end_emitted: bool,
@@ -104,6 +106,10 @@ pub(crate) struct TlsLayer {
     pub pending: VecDeque<TlsWrite>,
     pub pending_shutdown: Option<u64>,
     pub secure_emitted: bool,
+    /// Data came with the end of the handshake and waits for the `secure`
+    /// listeners. Their writes drive the layer too, and must not report the
+    /// peer's end ahead of it.
+    pub data_waits: bool,
     /// The client's `checkServerIdentity` step is running: nothing encrypted
     /// for the peer leaves until it accepted.
     pub verifying: bool,
@@ -127,6 +133,7 @@ pub(crate) trait TlsSessionOps {
     fn take_output(&mut self) -> Vec<u8>;
     fn take_plaintext(&mut self) -> Vec<u8>;
     fn failure(&self) -> Option<&str>;
+    fn other_host(&self) -> Option<crate::turnloop_tls::OtherHost>;
     fn handshake_facts(
         &self,
         servername: &str,

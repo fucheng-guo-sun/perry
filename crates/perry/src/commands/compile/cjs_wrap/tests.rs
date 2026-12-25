@@ -5,6 +5,7 @@ use super::extract_exports::{
     module_reexport_specs,
 };
 use super::extract_requires::{
+    extract_builtin_name_literals, extract_loader_call_specifiers,
     extract_require_aliases_with_ranges, extract_require_specifiers, function_local_specs,
 };
 use super::hoist_classes::{extract_top_level_class_decls, top_level_class_names};
@@ -236,6 +237,64 @@ fn ignores_require_text_split_across_string_concatenation() {
     let src = r#"console.warn("[HMR] unexpected require(" + request + ") from disposed module " + moduleId);"#;
     assert!(extract_require_specifiers(src).is_empty());
     assert!(function_local_specs(src).is_empty());
+}
+
+#[test]
+fn create_require_calls_name_their_modules_whatever_the_function_is_called() {
+    let src = r#"
+import { createRequire } from "node:module";
+const load = createRequire(import.meta.url);
+load("node:http"); load( 'crypto', );
+createRequire(import.meta.url)("node:net").createServer();
+loaders[0]("zlib");
+createRequire("file:///main.js")("node:dns");
+// load("vm")
+const text = 'load("tls")';
+load(name); load("a", "b"); load("node:http");
+"#;
+    assert_eq!(
+        extract_loader_call_specifiers(src),
+        [
+            "node:http",
+            "crypto",
+            "node:net",
+            "zlib",
+            "file:///main.js",
+            "node:dns"
+        ]
+    );
+    assert!(extract_loader_call_specifiers("load(\"http\")").is_empty());
+}
+
+#[test]
+fn get_builtin_module_calls_name_their_modules_without_a_prefix() {
+    let src = r#"
+const { randomUUID } = process.getBuiltinModule('crypto');
+const gzip = process.getBuiltinModule("zlib").gzipSync;
+const net = process.getBuiltinModule?.("net");
+import { getBuiltinModule as load } from "node:process"; load("tls");
+// process.getBuiltinModule("http")
+process.getBuiltinModule(name);
+"#;
+    assert_eq!(
+        extract_loader_call_specifiers(src),
+        ["crypto", "zlib", "net", "tls"]
+    );
+}
+
+#[test]
+fn a_builtin_name_beside_get_builtin_module_is_found_in_any_expression() {
+    let src = r#"
+const name = "zlib";
+for (const id of ['crypto', `net`]) process.getBuiltinModule(id);
+process.getBuiltinModule("tls" as any);
+const other = ["sqlite", "pg", "Crypto", "node:http", "x crypto"];
+"#;
+    assert_eq!(
+        extract_builtin_name_literals(src),
+        ["zlib", "crypto", "net", "tls"]
+    );
+    assert!(extract_builtin_name_literals("load(\"http\")").is_empty());
 }
 
 #[test]
@@ -522,6 +581,40 @@ fn identifier_is_reassigned_distinguishes_declaration_from_write() {
         "var s = require('./d'); if (s === other) {} obj.s = 1; cb(() => s);",
         "s"
     ));
+}
+
+/// The wrap moves a read-only `require` alias out of the body. One the body
+/// declares again stays: what is left behind would hide the moved one (#17758).
+#[test]
+fn a_require_alias_the_body_declares_again_stays_in_the_body() {
+    let stays = |body: &str| {
+        let source = format!("var util = require('util');\n{body}\nmodule.exports = util;\n");
+        wrap_commonjs(&source, &PathBuf::from("/tmp/again.js")).contains("var util =")
+    };
+    assert!(stays("{ function util() {} }"));
+    assert!(stays("if (x) { for (;;) { function util() {} } }"));
+    assert!(stays("if (!util) { var util = {}; }"));
+    assert!(stays("for (var [util] of []) {}"));
+    assert!(!stays("function f() { function util() {} var util; }"));
+    assert!(!stays("{ let util = 1; }"));
+    assert!(!stays("const o = { m() { var util; } };"));
+}
+
+/// A class that reads such an alias stays with it, also when the alias is
+/// declared in a block.
+#[test]
+fn a_class_stays_with_a_block_alias_the_body_declares_again() {
+    let class = "class C { read() { return util; } }";
+    let hoists = |block: &str| {
+        let source = format!("{{\n  {block}\n}}\n{class}\nexports.C = C;\n");
+        let wrapped = wrap_commonjs(&source, &PathBuf::from("/tmp/block-alias.js"));
+        wrapped.find(class).unwrap() < wrapped.find("const _cjs = (function()").unwrap()
+    };
+    assert!(!hoists("var util = require('util');\n  var util;"));
+    assert!(!hoists(
+        "var util = require('util');\n}\n{\n  function util() {}"
+    ));
+    assert!(hoists("var util = require('util');"));
 }
 
 #[test]

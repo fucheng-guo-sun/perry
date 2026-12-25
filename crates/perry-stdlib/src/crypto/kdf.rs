@@ -36,10 +36,26 @@ pub(super) fn pbkdf2_derive(
         // through as "sha512256".
         "sha512256" => pbkdf2_hmac::<Sha512_256>(password, salt, iterations, &mut out),
         // "sha256", and no digest argument at all (the async callback form's
-        // tolerated case, see `pbkdf2_digest_name`).
+        // tolerated case, see `kdf_digest_name`).
         _ => pbkdf2_hmac::<Sha256>(password, salt, iterations, &mut out),
     }
     out
+}
+
+/// The digests Perry derives keys with, under the spellings node accepts, all
+/// in lower case. node's remaining set (sha3-*, shake*, blake2*, ripemd160,
+/// sha512-224, …) is `None`, so that no caller gets another digest.
+pub(super) fn digest_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "md5" | "rsa-md5" | "ssl3-md5" => "md5",
+        "sha1" | "sha-1" | "rsa-sha1" | "rsa-sha1-2" | "ssl3-sha1" => "sha1",
+        "sha224" | "sha-224" | "sha2-224" | "rsa-sha224" => "sha224",
+        "sha256" | "sha-256" | "sha2-256" | "rsa-sha256" => "sha256",
+        "sha384" | "sha-384" | "sha2-384" | "rsa-sha384" => "sha384",
+        "sha512" | "sha-512" | "sha2-512" | "rsa-sha512" => "sha512",
+        "sha512-256" | "sha2-512/256" | "sha-512/256" | "rsa-sha512/256" => "sha512256",
+        _ => return None,
+    })
 }
 
 /// Normalize and validate the digest-name argument. `undefined` (no argument
@@ -54,28 +70,18 @@ pub(super) fn pbkdf2_derive(
 /// `TypeError [ERR_CRYPTO_INVALID_DIGEST]` instead of deriving a SHA-256 key
 /// the caller never asked for; the message names the value as the caller wrote
 /// it, like `createHmac` does.
-unsafe fn pbkdf2_digest_name(digest: f64) -> String {
+unsafe fn kdf_digest_name(digest: f64) -> String {
     let Some(raw) = name_bytes(digest) else {
         return String::new();
     };
     let raw = String::from_utf8_lossy(&raw).to_string();
-    match raw.to_ascii_lowercase().as_str() {
-        // The seven PBKDF2 digests Perry implements, under the spellings node
-        // accepts. node's remaining set (sha3-*, shake*, blake2*, ripemd160,
-        // sha512-224, …) reports this error rather than a wrong key.
-        "md5" => "md5",
-        "sha1" | "sha-1" => "sha1",
-        "sha224" | "sha-224" | "sha2-224" => "sha224",
-        "sha256" | "sha-256" | "sha2-256" => "sha256",
-        "sha384" | "sha-384" | "sha2-384" => "sha384",
-        "sha512" | "sha-512" | "sha2-512" => "sha512",
-        "sha512-256" | "sha2-512/256" | "sha-512/256" => "sha512256",
-        _ => perry_runtime::fs::validate::throw_type_error_with_code(
+    match digest_name(&raw.to_ascii_lowercase()) {
+        Some(name) => name.to_string(),
+        None => perry_runtime::fs::validate::throw_type_error_with_code(
             &format!("Invalid digest: {raw}"),
             "ERR_CRYPTO_INVALID_DIGEST",
         ),
     }
-    .to_string()
 }
 
 /// node's checks of the arguments after the digest. They copy nothing, so a
@@ -101,7 +107,7 @@ pub unsafe extern "C" fn js_crypto_pbkdf2_bytes(
 ) -> *mut perry_runtime::buffer::BufferHeader {
     perry_runtime::validators::validate_string(digest, "digest");
     let (iterations, keylen) = pbkdf2_lengths(password, salt, iterations, keylen);
-    let digest = pbkdf2_digest_name(digest);
+    let digest = kdf_digest_name(digest);
     let password = Zeroizing::new(argument_bytes(password));
     let salt = argument_bytes(salt);
     let out = pbkdf2_derive(&password, &salt, iterations, keylen, &digest);
@@ -131,7 +137,7 @@ pub unsafe extern "C" fn js_crypto_pbkdf2_async_alg(
         perry_runtime::validators::validate_string(digest, "digest");
     }
     let (iterations, keylen) = pbkdf2_lengths(password, salt, iterations, keylen);
-    let digest = pbkdf2_digest_name(digest);
+    let digest = kdf_digest_name(digest);
     let password = Zeroizing::new(argument_bytes(password));
     let salt = argument_bytes(salt);
     submit_with_callback(
@@ -215,10 +221,9 @@ unsafe fn deliver_kdf_callback(
 unsafe fn check_hkdf_inputs(ikm: f64, salt: f64, info: f64) {
     use perry_runtime::validators::{is_key, throw_invalid_arg_type};
     const BYTES: &str = "ArrayBuffer, TypedArray, DataView, or Buffer";
-    let ikm_addr = perry_runtime::js_nanbox_get_pointer(ikm) as usize;
-    if perry_runtime::string::asymmetric_key_meta(ikm).is_some() {
+    if perry_runtime::key_object::asymmetric_key_meta(ikm).is_some() {
         perry_runtime::validators::js_runtime_validate_crypto_key_arg(ikm, b"ikm".as_ptr(), 3);
-    } else if !is_byte_source(ikm) || perry_runtime::buffer::crypto_key_meta(ikm_addr).is_some() {
+    } else if !is_byte_source(ikm) {
         let expected = format!("of type string or an instance of SecretKeyObject, {BYTES}");
         throw_invalid_arg_type("ikm", &expected, ikm);
     }
@@ -230,9 +235,66 @@ unsafe fn check_hkdf_inputs(ikm: f64, salt: f64, info: f64) {
     }
 }
 
+/// node's checks of `hkdf`, then the derived key. `None` for a length of 0,
+/// which the derivation refuses.
+unsafe fn hkdf_checked(
+    digest: f64,
+    ikm: f64,
+    salt: f64,
+    info: f64,
+    keylen: f64,
+    callback: Option<f64>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    use perry_runtime::validators;
+    const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
+    validators::validate_string(digest, "digest");
+    check_hkdf_inputs(ikm, salt, info);
+    let keylen = validators::validate_integer(keylen, "length", 0.0, MAX_SAFE_INTEGER) as usize;
+    if let Some(callback) = callback {
+        validators::validate_function(callback, "callback");
+    }
+    let digest = kdf_digest_name(digest);
+    let digest_len = match digest.as_str() {
+        "md5" => 16,
+        "sha1" => 20,
+        "sha224" => 28,
+        "sha384" => 48,
+        "sha512" => 64,
+        _ => 32,
+    };
+    // RFC 5869: at most 255 blocks.
+    if keylen > 255 * digest_len {
+        perry_runtime::fs::validate::throw_range_error_named(
+            "Invalid key length",
+            "ERR_CRYPTO_INVALID_KEYLEN",
+        );
+    }
+    if keylen == 0 {
+        return None;
+    }
+    let ikm = Zeroizing::new(argument_bytes(ikm));
+    let salt = argument_bytes(salt);
+    let info = argument_bytes(info);
+    let mut out = Zeroizing::new(vec![0u8; keylen]);
+    let expanded = match digest.as_str() {
+        "md5" => Hkdf::<Md5>::new(Some(&salt), &ikm).expand(&info, &mut out),
+        "sha1" => Hkdf::<Sha1>::new(Some(&salt), &ikm).expand(&info, &mut out),
+        "sha224" => Hkdf::<Sha224>::new(Some(&salt), &ikm).expand(&info, &mut out),
+        "sha384" => Hkdf::<Sha384>::new(Some(&salt), &ikm).expand(&info, &mut out),
+        "sha512" => Hkdf::<Sha512>::new(Some(&salt), &ikm).expand(&info, &mut out),
+        "sha512256" => Hkdf::<Sha512_256>::new(Some(&salt), &ikm).expand(&info, &mut out),
+        _ => Hkdf::<Sha256>::new(Some(&salt), &ikm).expand(&info, &mut out),
+    };
+    expanded.ok().map(|()| out)
+}
+
+fn hkdf_failure() -> *mut StringHeader {
+    let message = "HKDF derivation failed";
+    js_string_from_bytes(message.as_ptr(), message.len() as u32)
+}
+
 /// Node-compatible `crypto.hkdfSync(digest, ikm, salt, info, keylen)`.
-/// Returns bytes as a Buffer. Supports the digest family Perry already
-/// exposes through hash/HMAC.
+/// Returns bytes as a Buffer.
 ///
 /// # Safety
 /// The arguments must be live NaN-boxed values.
@@ -244,44 +306,19 @@ pub unsafe extern "C" fn js_crypto_hkdf_bytes_alg(
     info: f64,
     keylen: f64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
-    perry_runtime::validators::validate_string(digest, "digest");
-    check_hkdf_inputs(ikm, salt, info);
-    let alg_bytes = argument_bytes(digest);
-    let alg = std::str::from_utf8(&alg_bytes)
-        .unwrap_or("sha256")
-        .to_ascii_lowercase();
-    let ikm = Zeroizing::new(argument_bytes(ikm));
-    let salt = argument_bytes(salt);
-    let info = argument_bytes(info);
-    let len = keylen as usize;
-    if len == 0 || len > 8160 {
-        return alloc_buffer_from_slice(&[]);
-    }
-    let mut out = Zeroizing::new(vec![0u8; len]);
-    let ok = match alg.as_str() {
-        "sha1" | "sha-1" => Hkdf::<Sha1>::new(Some(&salt), &ikm)
-            .expand(&info, &mut out)
-            .is_ok(),
-        "sha224" | "sha-224" => Hkdf::<Sha224>::new(Some(&salt), &ikm)
-            .expand(&info, &mut out)
-            .is_ok(),
-        "sha384" | "sha-384" => Hkdf::<Sha384>::new(Some(&salt), &ikm)
-            .expand(&info, &mut out)
-            .is_ok(),
-        "sha512" | "sha-512" => Hkdf::<Sha512>::new(Some(&salt), &ikm)
-            .expand(&info, &mut out)
-            .is_ok(),
-        _ => Hkdf::<Sha256>::new(Some(&salt), &ikm)
-            .expand(&info, &mut out)
-            .is_ok(),
-    };
-    if ok {
-        alloc_buffer_from_slice(&out)
-    } else {
-        alloc_buffer_from_slice(&[])
+    match hkdf_checked(digest, ikm, salt, info, keylen, None) {
+        Some(out) => alloc_buffer_from_slice(&out),
+        None => perry_runtime::exception::throw_core(perry_runtime::error::CoreError::error(
+            hkdf_failure(),
+        )),
     }
 }
 
+/// `crypto.hkdf(digest, ikm, salt, info, keylen, callback)`. Bad arguments
+/// throw; only a failed derivation reaches the callback as an error.
+///
+/// # Safety
+/// The arguments must be live NaN-boxed values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_crypto_hkdf_async_alg(
     digest: f64,
@@ -291,25 +328,29 @@ pub unsafe extern "C" fn js_crypto_hkdf_async_alg(
     keylen: f64,
     callback_bits: f64,
 ) -> f64 {
-    let buf = js_crypto_hkdf_bytes_alg(digest, ikm, salt, info, keylen);
-    let value = if buf.is_null() {
-        f64::from_bits(JSValue::undefined().bits())
-    } else {
-        f64::from_bits(JSValue::pointer(buf as *const u8).bits())
+    let undefined = f64::from_bits(JSValue::undefined().bits());
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let callback = scope.root_nanbox_f64(callback_bits);
+    let (error, value) = match hkdf_checked(digest, ikm, salt, info, keylen, Some(callback_bits)) {
+        Some(out) => {
+            let buf = alloc_buffer_from_slice(&out);
+            let value = f64::from_bits(JSValue::pointer(buf as *const u8).bits());
+            (f64::from_bits(JSValue::null().bits()), value)
+        }
+        None => {
+            let error = perry_runtime::error::js_error_new_with_message(hkdf_failure());
+            let error = f64::from_bits(JSValue::pointer(error as *const u8).bits());
+            (error, undefined)
+        }
     };
-    schedule_node_style_callback2(
-        callback_bits,
-        f64::from_bits(JSValue::null().bits()),
-        value,
-        "DERIVEBITSREQUEST",
-    );
-    f64::from_bits(JSValue::undefined().bits())
+    schedule_node_style_callback2(callback.get_nanbox_f64(), error, value, "DERIVEBITSREQUEST");
+    undefined
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_crypto_scrypt_async(
-    password_ptr: i64,
-    salt_ptr: i64,
+    password: f64,
+    salt: f64,
     keylen: f64,
     options_bits: f64,
     callback_bits: f64,
@@ -317,15 +358,9 @@ pub unsafe extern "C" fn js_crypto_scrypt_async(
     // turnloop P4: same move as `pbkdf2` above, and scrypt is the more
     // expensive of the two — it is memory-hard by construction. Argument
     // validation (which throws) and the result Buffer stay on this thread.
-    let password = secret_bytes_from_ptr(password_ptr);
-    let salt = utf8_bytes_from_ptr(salt_ptr);
-    let keylen_value = JSValue::from_bits(keylen.to_bits());
-    let klen = scrypt_numeric_value(keylen_value, "keylen", i32::MAX as u64) as usize;
-    let (n, r, p, maxmem) = read_scrypt_options(options_bits);
-    let params = checked_scrypt_params(n, r, p, maxmem)
-        .unwrap_or_else(|error| throw_scrypt_param_error(error));
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let callback = scope.root_nanbox_f64(callback_bits);
+    let (password, salt, klen, params) = scrypt_arguments(password, salt, keylen, options_bits);
     let snapshot = perry_runtime::async_hook_slots::async_local_storage_static_snapshot_value();
     perry_runtime::turnloop_pool::submit_or_run_inline_rooted(
         vec![callback.get_nanbox_f64().to_bits(), snapshot.to_bits()],
@@ -390,14 +425,7 @@ unsafe fn argon2_value_bytes(bits: u64) -> Option<Vec<u8>> {
     if let Some(text) = js_string_bytes(bits).map(Zeroizing::new) {
         return Some(decode_string_bytes_with_tag(&text, EncodingTag::Utf8));
     }
-    let addr = if (bits >> 48) >= 0x7FF8 {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else {
-        bits as usize
-    };
-    if addr < 0x1000 {
-        return None;
-    }
+    let addr = perry_runtime::buffer::object_address(f64::from_bits(bits))?;
     if perry_runtime::typedarray_hook_slots::lookup_typed_array_kind(addr).is_some() {
         return perry_runtime::buffer::bytes::no_gc(|scope| {
             let value = f64::from_bits(JSValue::pointer(addr as *const u8).bits());
@@ -605,19 +633,15 @@ pub unsafe extern "C" fn js_crypto_timing_safe_equal(a_bits: f64, b_bits: f64) -
 }
 
 unsafe fn validate_timing_safe_equal_buffer_source(value: f64, arg_name: &str) -> Vec<u8> {
-    let addr = {
-        let bits = value.to_bits();
-        if (bits >> 48) >= 0x7FF8 {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-        } else {
-            bits as usize
-        }
-    };
-    if let Some(bytes) = perry_runtime::buffer::bytes::no_gc(|scope| {
-        let value = f64::from_bits(JSValue::pointer(addr as *const u8).bits());
-        perry_runtime::buffer::bytes::bytes(value, scope)
-            .ok()
-            .map(<[u8]>::to_vec)
+    let object = perry_runtime::buffer::object_address(value)
+        .filter(|_| !perry_runtime::validators::is_key(value));
+    if let Some(bytes) = object.and_then(|addr| {
+        perry_runtime::buffer::bytes::no_gc(|scope| {
+            let value = f64::from_bits(JSValue::pointer(addr as *const u8).bits());
+            perry_runtime::buffer::bytes::bytes(value, scope)
+                .ok()
+                .map(<[u8]>::to_vec)
+        })
     }) {
         return bytes;
     }
@@ -1202,10 +1226,28 @@ unsafe fn scrypt_options_object(options_bits: f64) -> Option<*const ObjectHeader
     Some(ptr as *const ObjectHeader)
 }
 
-unsafe fn read_scrypt_option(obj: *const ObjectHeader, name: &str) -> Option<JSValue> {
-    let key = js_string_from_bytes(name.as_ptr(), name.len() as u32);
-    let value = js_object_get_field_by_name(obj, key);
-    (!value.is_undefined()).then_some(value)
+/// An option under its `name` or its `alias`, checked as soon as it is read. As
+/// in Node a getter runs once to see whether the option is there and once for
+/// its value. It may collect, so the object is read from its handle each time.
+unsafe fn read_scrypt_option(
+    options: &perry_runtime::gc::RuntimeHandle<'_>,
+    name: &str,
+    alias: Option<&str>,
+    max: u64,
+) -> Option<u64> {
+    let read = |name: &str| {
+        let key = js_string_from_bytes(name.as_ptr(), name.len() as u32);
+        js_object_get_field_by_name(options.get_raw_const_ptr::<ObjectHeader>(), key)
+    };
+    let number = |name: &str| {
+        (!read(name).is_undefined()).then(|| scrypt_numeric_value(read(name), name, max))
+    };
+    let named = number(name);
+    let Some(alias) = alias else { return named };
+    if named.is_some() && !read(alias).is_undefined() {
+        throw_incompatible_scrypt_options(name, alias);
+    }
+    named.or_else(|| number(alias))
 }
 
 fn throw_incompatible_scrypt_options(primary: &str, alias: &str) -> ! {
@@ -1227,55 +1269,18 @@ unsafe fn read_scrypt_options(options_bits: f64) -> (u64, u32, u32, u64) {
         );
     };
 
-    let n = read_scrypt_option(obj, "N");
-    let cost = read_scrypt_option(obj, "cost");
-    if n.is_some() && cost.is_some() {
-        throw_incompatible_scrypt_options("N", "cost");
-    }
-    let r = read_scrypt_option(obj, "r");
-    let block_size = read_scrypt_option(obj, "blockSize");
-    if r.is_some() && block_size.is_some() {
-        throw_incompatible_scrypt_options("r", "blockSize");
-    }
-    let p = read_scrypt_option(obj, "p");
-    let parallelization = read_scrypt_option(obj, "parallelization");
-    if p.is_some() && parallelization.is_some() {
-        throw_incompatible_scrypt_options("p", "parallelization");
-    }
-    let maxmem = read_scrypt_option(obj, "maxmem");
-
-    let n_name = if n.is_some() { "N" } else { "cost" };
-    let r_name = if r.is_some() { "r" } else { "blockSize" };
-    let p_name = if p.is_some() { "p" } else { "parallelization" };
-    let mut n = n
-        .or(cost)
-        .map(|value| scrypt_numeric_value(value, n_name, u32::MAX as u64))
-        .unwrap_or(SCRYPT_DEFAULT_N);
-    let mut r = r
-        .or(block_size)
-        .map(|value| scrypt_numeric_value(value, r_name, u32::MAX as u64) as u32)
-        .unwrap_or(SCRYPT_DEFAULT_R);
-    let mut p = p
-        .or(parallelization)
-        .map(|value| scrypt_numeric_value(value, p_name, u32::MAX as u64) as u32)
-        .unwrap_or(SCRYPT_DEFAULT_P);
-    let mut maxmem = maxmem
-        .map(|value| scrypt_numeric_value(value, "maxmem", MAX_SAFE_INTEGER))
-        .unwrap_or(SCRYPT_DEFAULT_MAXMEM);
-
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let options = scope.root_raw_const_ptr(obj);
     // Node treats explicit zeroes as requests for the corresponding default.
-    if n == 0 {
-        n = SCRYPT_DEFAULT_N;
-    }
-    if r == 0 {
-        r = SCRYPT_DEFAULT_R;
-    }
-    if p == 0 {
-        p = SCRYPT_DEFAULT_P;
-    }
-    if maxmem == 0 {
-        maxmem = SCRYPT_DEFAULT_MAXMEM;
-    }
+    let read = |name, alias, max, default| match read_scrypt_option(&options, name, alias, max) {
+        None | Some(0) => default,
+        Some(value) => value,
+    };
+    let max = u32::MAX as u64;
+    let n = read("N", Some("cost"), max, SCRYPT_DEFAULT_N);
+    let r = read("r", Some("blockSize"), max, SCRYPT_DEFAULT_R as u64) as u32;
+    let p = read("p", Some("parallelization"), max, SCRYPT_DEFAULT_P as u64) as u32;
+    let maxmem = read("maxmem", None, MAX_SAFE_INTEGER, SCRYPT_DEFAULT_MAXMEM);
     (n, r, p, maxmem)
 }
 
@@ -1322,6 +1327,33 @@ fn throw_scrypt_param_error(error: ScryptParamError) -> ! {
     )
 }
 
+/// Node's `check(password, salt, keylen, options)`, then the bytes: a throw
+/// skips destructors, so nothing is copied before every argument is valid.
+unsafe fn scrypt_arguments(
+    password: f64,
+    salt: f64,
+    keylen: f64,
+    options: f64,
+) -> (Zeroizing<Vec<u8>>, Vec<u8>, usize, scrypt::Params) {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let password = scope.root_nanbox_f64(password);
+    let salt = scope.root_nanbox_f64(salt);
+    check_bytes_argument(password.get_nanbox_f64(), "password");
+    check_bytes_argument(salt.get_nanbox_f64(), "salt");
+    let keylen = JSValue::from_bits(keylen.to_bits());
+    let keylen = scrypt_numeric_value(keylen, "keylen", i32::MAX as u64) as usize;
+    let (n, r, p, maxmem) = read_scrypt_options(options);
+    let params = checked_scrypt_params(n, r, p, maxmem)
+        .unwrap_or_else(|error| throw_scrypt_param_error(error));
+    let password = Zeroizing::new(argument_bytes(password.get_nanbox_f64()));
+    (
+        password,
+        argument_bytes(salt.get_nanbox_f64()),
+        keylen,
+        params,
+    )
+}
+
 /// `crypto.scryptSync(password, salt, keylen[, options])` → Buffer.
 ///
 /// The same helper backs the callback form. It receives the full NaN-boxed
@@ -1329,18 +1361,12 @@ fn throw_scrypt_param_error(error: ScryptParamError) -> ! {
 /// defaults for an invalid or unsupported parameter combination.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_crypto_scrypt_bytes(
-    password_ptr: i64,
-    salt_ptr: i64,
+    password: f64,
+    salt: f64,
     key_length: f64,
     options_bits: f64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
-    let password = secret_bytes_from_ptr(password_ptr);
-    let salt = utf8_bytes_from_ptr(salt_ptr);
-    let keylen_value = JSValue::from_bits(key_length.to_bits());
-    let klen = scrypt_numeric_value(keylen_value, "keylen", i32::MAX as u64) as usize;
-    let (n, r, p, maxmem) = read_scrypt_options(options_bits);
-    let params = checked_scrypt_params(n, r, p, maxmem)
-        .unwrap_or_else(|error| throw_scrypt_param_error(error));
+    let (password, salt, klen, params) = scrypt_arguments(password, salt, key_length, options_bits);
     if klen == 0 {
         return alloc_buffer_from_slice(&[]);
     }
@@ -1367,12 +1393,12 @@ pub unsafe extern "C" fn js_crypto_hkdf_sync(
     keylen: f64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
     use hkdf::Hkdf;
-    let digest = String::from_utf8_lossy(&bytes_from_ptr(digest_ptr))
+    let digest = String::from_utf8_lossy(&name_bytes_from_ptr(digest_ptr))
         .to_ascii_lowercase()
         .replace('-', "");
-    let ikm = secret_bytes_from_ptr(ikm_ptr);
     let salt = utf8_bytes_from_ptr(salt_ptr);
     let info = utf8_bytes_from_ptr(info_ptr);
+    let ikm = secret_bytes_from_ptr(ikm_ptr);
     let out_len = keylen as usize;
     // Cap at the largest HKDF output across supported digests (255*64 for
     // sha512); per-digest over-length is rejected by `expand` below.

@@ -309,10 +309,38 @@ pub(crate) unsafe fn dispatch_native_module_method(
     args_ptr: *const f64,
     args_len: usize,
 ) -> f64 {
-    use super::native_module::global_hooks;
-    match global_hooks::DISPATCH.get() {
+    super::class_handles::handle_method_result(run_native_module_method(
+        obj,
+        method_name,
+        args_ptr,
+        args_len,
+    ))
+}
+
+/// [`dispatch_native_module_method`] that answers `HANDLE_METHOD_NOT_RUN` when
+/// no arm ran the name.
+pub(crate) unsafe fn run_native_module_method(
+    obj: *const ObjectHeader,
+    method_name: &str,
+    args_ptr: *const f64,
+    args_len: usize,
+) -> f64 {
+    match super::native_module::global_hooks::DISPATCH.get() {
         Some(dispatch) => dispatch(obj, method_name, args_ptr, args_len),
-        None => global_hooks::undefined(),
+        None => NOT_RUN,
+    }
+}
+
+/// What a dispatch function answers for a name it has no arm for.
+const NOT_RUN: f64 = f64::from_bits(perry_abi::HANDLE_METHOD_NOT_RUN);
+
+/// The `result` of a dispatcher that takes every name of its module and gives
+/// `undefined` for one it does not know: that answer does not say a method ran.
+fn forwarded(result: f64) -> f64 {
+    if result.to_bits() == crate::value::TAG_UNDEFINED {
+        NOT_RUN
+    } else {
+        result
     }
 }
 
@@ -385,7 +413,12 @@ pub(crate) unsafe fn installed_dispatch(
         {
             let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
                 std::mem::transmute(global_crypto_dispatcher(module_name));
-            dispatch(method_name.as_ptr(), method_name.len(), args_ptr, args_len)
+            forwarded(dispatch(
+                method_name.as_ptr(),
+                method_name.len(),
+                args_ptr,
+                args_len,
+            ))
         }
         // No bucket and no registry export: answering `undefined` hid a missing
         // implementation behind a call that appeared to succeed.
@@ -393,6 +426,72 @@ pub(crate) unsafe fn installed_dispatch(
             "{module_name}.{method_name} is not supported"
         )),
     }
+}
+
+/// Capture count of a [`crate::closure::BOUND_NATIVE_EXPORT_INFO`] closure.
+pub(crate) const BOUND_EXPORT_CAPTURES: u32 = 6;
+
+/// Fill the target captures of a fresh bound export of namespace `module`.
+///
+/// # Safety
+/// `closure` is a fresh closure of [`BOUND_EXPORT_CAPTURES`] captures.
+pub(crate) unsafe fn set_bound_export_target(
+    closure: *mut crate::closure::ClosureHeader,
+    module: &str,
+) {
+    let module = super::native_module::normalize_native_module_alias(module);
+    let (bucket, skip_prototype) = normalize_dispatch_module_name(module);
+    let target = (!skip_prototype)
+        .then(|| super::native_module_registry::nm_dispatch_lookup(bucket))
+        .flatten()
+        .map_or(0, |dispatch| dispatch as usize);
+    // Lives as long as the program, like the export's method name.
+    let bucket: &'static [u8] = bucket.as_bytes().to_vec().leak();
+    crate::closure::closure_set_capture_word(closure, 3, target as i64);
+    crate::closure::closure_set_capture_word(closure, 4, bucket.as_ptr() as i64);
+    crate::closure::closure_set_capture_word(closure, 5, bucket.len() as i64);
+}
+
+/// Call a native module's function value: the member it was minted for,
+/// whatever the namespace holds by now. A closure without the target captures
+/// (a constructor, a method of an instance) finds its bucket by the module's
+/// name.
+///
+/// # Safety
+/// `closure` is a live closure of [`crate::closure::BOUND_NATIVE_EXPORT_INFO`]
+/// or [`crate::closure::BOUND_NATIVE_CONSTRUCTOR_INFO`].
+pub(crate) unsafe fn call_bound_native_export(
+    closure: *const crate::closure::ClosureHeader,
+    args: &[f64],
+) -> f64 {
+    let word = |index| crate::closure::js_closure_get_capture_ptr(closure, index) as usize;
+    let text = |index| {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+            word(index) as *const u8,
+            word(index + 1),
+        ))
+    };
+    let namespace = crate::closure::js_closure_get_capture_f64(closure, 0);
+    let obj = crate::value::js_nanbox_get_pointer(namespace) as *const ObjectHeader;
+    let method = text(1);
+    let resolved =
+        crate::closure::real_capture_count((*closure).capture_count) == BOUND_EXPORT_CAPTURES;
+    let target = if resolved { word(3) } else { 0 };
+    super::native_module::with_native_arguments(args.as_ptr(), args.len(), |args_ptr| {
+        if target == 0 {
+            return dispatch_native_module_method(obj, method, args_ptr, args.len());
+        }
+        // SAFETY: `set_bound_export_target` stored a bucket's dispatch function.
+        let dispatch =
+            std::mem::transmute::<usize, super::native_module_registry::NmDispatchFn>(target);
+        let ctx = NmCtx {
+            obj,
+            args_ptr,
+            args_len: args.len(),
+            assert_skip_prototype: false,
+        };
+        super::class_handles::handle_method_result(dispatch(&ctx, text(4), method))
+    })
 }
 
 /// The perry-stdlib dispatcher the crypto bucket forwards `module_name`'s

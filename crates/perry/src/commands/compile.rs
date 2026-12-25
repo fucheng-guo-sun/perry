@@ -70,10 +70,12 @@ mod module_tdz;
 mod native_addon_deps;
 mod native_addon_sidecar;
 mod native_class_ids;
+mod native_files;
 mod object_cache;
 mod object_staging;
 mod optimized_libs;
 mod output_path;
+mod package_wildcard;
 mod parse_cache;
 mod post_link;
 mod precompile_capture;
@@ -124,6 +126,7 @@ use bootstrap::{
     maybe_init_type_checker, rerun_collect_with_class_field_types, run_native_instance_fixups,
     run_post_collect_preflight,
 };
+pub(crate) use bootstrap::{debug_knob_env, remove_debug_knob_env};
 // HarmonyOS ArkTS harvest only exists when the arkts backend is compiled in.
 #[cfg(feature = "backend-arkts")]
 use bootstrap::harvest_harmonyos_index_ets;

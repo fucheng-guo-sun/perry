@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, Once};
 use std::time::Duration;
 
+use perry_ffi::agent_post::current_agent;
 use perry_ffi::handle_lifecycle::ParkedPayloadOwner;
 use perry_ffi::{
     alloc_string, call_value, register_handle, Handle, JsThis, JsValue, NativeRegistrationIdentity,
@@ -15,9 +16,9 @@ use rusqlite::{config::DbConfig, ffi, types::Value as SqliteValue, Connection, O
 
 use crate::error::Failure;
 use crate::rows::{Mode, RowShape};
-use crate::statement::{check_database, check_not_busy, owned_rows};
+use crate::statement::{check_database, check_idle, owned_rows, DATABASE_BUSY};
 use crate::{bits, js, js_value_typeof_tag, prepare_statement, with_connection};
-use crate::{SqliteDbHandle, NOT_A_STRING, TYPEOF_FUNCTION, TYPEOF_OBJECT};
+use crate::{SqliteDbHandle, SqliteStmtHandle, NOT_A_STRING, TYPEOF_FUNCTION, TYPEOF_OBJECT};
 
 unsafe extern "C" {
     fn js_object_has_property(object: f64, key: f64) -> f64;
@@ -31,17 +32,22 @@ fn undefined() -> f64 {
     bits(JsValue::UNDEFINED)
 }
 
+const NOT_OPTIONS: &str = "Expected second argument to be an options object";
+
 /// An options object, or none when the argument is null or undefined.
-struct Options(Option<TransientRootedNanbox>);
+pub(crate) struct Options(Option<TransientRootedNanbox>);
 
 impl Options {
-    fn new(scope: &TransientRootScope, value: f64) -> Result<Self, Failure> {
+    pub(crate) fn new(
+        scope: &TransientRootScope,
+        value: f64,
+        not_an_object: &'static str,
+    ) -> Result<Self, Failure> {
         if nullish(value) {
             return Ok(Self(None));
         }
         if unsafe { js_value_typeof_tag(value) } != TYPEOF_OBJECT {
-            let message = "Expected second argument to be an options object";
-            return Err(Failure::Type(message));
+            return Err(Failure::Type(not_an_object));
         }
         Ok(Self(Some(scope.root_nanbox(value))))
     }
@@ -55,7 +61,7 @@ impl Options {
     }
 
     /// `options[key]` when the object has the key.
-    fn get(&self, key: &'static str) -> Option<f64> {
+    pub(crate) fn get(&self, key: &'static str) -> Option<f64> {
         let object = self.0.filter(|_| self.has(key))?;
         Some(unsafe { perry_ffi::runtime_get(object.get(), key.as_bytes()) })
     }
@@ -100,7 +106,7 @@ pub(crate) fn open(filename: f64, options: f64) -> Result<Handle, Failure> {
         return Err(Failure::Type(NOT_A_STRING));
     }
 
-    let options = Options::new(&scope, options)?;
+    let options = Options::new(&scope, options, NOT_OPTIONS)?;
     if options.has("readOnly") {
         let message = r#"Misspelled option "readOnly" should be "readonly""#;
         return Err(Failure::Type(message));
@@ -162,30 +168,68 @@ pub(crate) fn open(filename: f64, options: f64) -> Result<Handle, Failure> {
     conn.busy_timeout(Duration::from_millis(timeout.to_number() as u64))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     crate::dispatch_ext::ensure_registered();
+    close_with_the_thread();
     if !nullish(verbose.get()) {
-        static SCAN: Once = Once::new();
-        SCAN.call_once(|| {
-            perry_ffi::index_handle_type::<SqliteDbHandle>();
-            perry_ffi::gc_register_mutable_root_scanner_named(
-                "perry-ext-better-sqlite3",
-                |visitor| {
-                    perry_ffi::iter_handles_of_mut::<SqliteDbHandle, _>(|db| {
-                        visitor.visit_nanbox_f64_slot(&mut db.verbose);
-                    })
-                },
-            );
-        });
+        scan_roots();
     }
     Ok(register_handle(SqliteDbHandle {
         conn: Mutex::new(Some(conn)),
         name,
         memory,
         readonly,
-        verbose: verbose.get(),
+        verbose: verbose.get().to_bits().into(),
+        agent: current_agent(),
         busy: false.into(),
         iterators: 0.into(),
+        safe_integers: false.into(),
+        unsafe_mode: false.into(),
         transactions: false.into(),
     }))
+}
+
+/// Let the collector of this thread see the JS values that its databases keep.
+fn scan_roots() {
+    perry_ffi::gc_register_mutable_root_scanner_named("perry-ext-better-sqlite3", |visitor| {
+        let agent = current_agent();
+        // Shared borrows: a query of another thread does not hold up this one.
+        perry_ffi::iter_handles_of::<SqliteDbHandle, _>(|db| {
+            // A database of another thread keeps values of that thread's heap.
+            if db.agent == agent {
+                let mut verbose = db.verbose();
+                visitor.visit_nanbox_f64_slot(&mut verbose);
+                db.set_verbose(verbose);
+            }
+        });
+    });
+}
+
+/// A thread that ends closes the databases it opened, as in better-sqlite3.
+fn close_with_the_thread() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        perry_ffi::index_handle_type::<SqliteDbHandle>();
+        perry_ffi::agent_post::register_retire_hook(close_databases_of);
+    });
+}
+
+/// Runs no JS: the heap of `agent` is about to go.
+extern "C" fn close_databases_of(agent: u64) {
+    let mut databases = Vec::new();
+    perry_ffi::iter_handle_ids_of::<SqliteDbHandle, _>(|handle| databases.push(handle));
+    let of_agent = |db: &SqliteDbHandle| db.agent == agent;
+    databases.retain(|&handle| perry_ffi::with_handle(handle, of_agent) == Some(true));
+    if databases.is_empty() {
+        return;
+    }
+    // SQLite cannot close under the cursor of an iteration that was left half way.
+    perry_ffi::iter_handles_of::<SqliteStmtHandle, _>(|statement| {
+        if databases.contains(&statement.db_handle) {
+            statement.unlock();
+        }
+    });
+    for handle in databases {
+        perry_ffi::drop_handle(handle);
+    }
 }
 
 fn connect(path: &str, readonly: bool, must_exist: bool) -> Result<Connection, Failure> {
@@ -222,11 +266,11 @@ impl ParkedPayloadOwner for ClosedDatabases {
 /// proves that no JS value names it.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_sqlite_close(db_handle: Handle) -> i32 {
-    if let Err(failure) = check_not_busy(db_handle, true) {
+    if let Err(failure @ Failure::Type(DATABASE_BUSY)) = check_idle(db_handle) {
         failure.throw();
     }
     let conn = perry_ffi::with_handle_mut::<SqliteDbHandle, _, _>(db_handle, |db| {
-        db.verbose = undefined();
+        db.set_verbose(undefined());
         db.lock().take()
     })
     .flatten();
@@ -275,11 +319,12 @@ pub unsafe extern "C" fn js_better_sqlite3_pragma(
 ) -> f64 {
     match pragma_rows(db_handle, source, options) {
         Ok((shape, rows, simple)) => unsafe {
+            let safe_integers = crate::safe_integers(db_handle);
             if simple {
                 let first = rows.first();
-                bits(first.map_or(JsValue::UNDEFINED, |row| shape.value(row, false)))
+                bits(first.map_or(JsValue::UNDEFINED, |row| shape.value(row, safe_integers)))
             } else {
-                bits(JsValue::from_object_ptr(shape.array(&rows, false)))
+                bits(JsValue::from_object_ptr(shape.array(&rows, safe_integers)))
             }
         },
         Err(failure) => failure.throw(),
@@ -298,7 +343,7 @@ pub(crate) fn pragma_rows(
     if !js(source.get()).is_any_string() {
         return Err(Failure::Type(NOT_A_STRING));
     }
-    let simple = Options::new(&scope, options)?
+    let simple = Options::new(&scope, options, NOT_OPTIONS)?
         .flag("simple", r#"Expected the "simple" option to be a boolean"#)?;
     let source = js(source.get()).to_owned_string().unwrap_or_default();
     let sql = format!("PRAGMA {source}");
@@ -313,7 +358,7 @@ pub(crate) fn pragma_rows(
 }
 
 fn has_logger(db_handle: Handle) -> bool {
-    perry_ffi::with_handle::<SqliteDbHandle, _, _>(db_handle, |db| !nullish(db.verbose))
+    perry_ffi::with_handle::<SqliteDbHandle, _, _>(db_handle, |db| !nullish(db.verbose()))
         .unwrap_or(false)
 }
 
@@ -330,7 +375,7 @@ pub(crate) fn log(db_handle: Handle, sql: &str) -> Result<(), Failure> {
     };
     let sql = bits(JsValue::from_string_ptr(alloc_string(sql).as_raw()));
     // Read after the allocation: a collection moves the function.
-    let logger = perry_ffi::with_handle::<SqliteDbHandle, _, _>(db_handle, |db| db.verbose);
+    let logger = perry_ffi::with_handle::<SqliteDbHandle, _, _>(db_handle, |db| db.verbose());
     let logger = logger.unwrap_or_else(undefined);
     set_busy(true);
     let logged = perry_ffi::catch_throw(|| unsafe {

@@ -24,18 +24,48 @@ pub(crate) fn process_exit_event_emitted() -> bool {
         .peek()
         .map_or_else(|| EXIT_SEQUENCE_RAN.with(|ran| ran.get()), |run| run())
 }
-static EMIT_PROCESS_EVENT: Hook<fn(&str, &[f64]) -> bool> = Hook::empty();
+static EMIT_PROCESS_EVENT: Hook<fn(&str, &[f64], bool) -> Option<bool>> = Hook::empty();
 pub(crate) fn emit_process_event(event: &str, args: &[f64]) -> bool {
     EMIT_PROCESS_EVENT
         .get()
-        .map_or_else(|| false, |run| run(event, args))
+        .is_some_and(|run| run(event, args, false) == Some(true))
 }
-static EMIT_PROCESS_UNCAUGHT_EXCEPTION: Hook<fn(f64) -> ()> = Hook::empty();
-pub(crate) fn emit_process_uncaught_exception(error: f64) -> () {
-    EMIT_PROCESS_UNCAUGHT_EXCEPTION.get().map_or_else(
-        || crate::exception::exit_on_uncaught(error),
-        |run| run(error),
-    )
+/// Emit an event of the process itself: a listener's throw is uncaught.
+#[inline(never)] // Named in scripts/gc_call_effects/seeds.txt.
+pub(crate) fn host_emit_process_event(event: &str, args: &[f64]) {
+    if let Some(run) = EMIT_PROCESS_EVENT.get() {
+        run(event, args, true);
+    }
+}
+/// Where an uncaught error comes from, which decides the origin the program sees.
+#[derive(Clone, Copy)]
+pub(crate) enum UncaughtSource {
+    Throw,
+    Rejection,
+    /// The evaluation of an ES module entry.
+    EsmEntry,
+}
+static TAKE_UNCAUGHT_EXCEPTION: Hook<fn(f64, UncaughtSource) -> bool> = Hook::empty();
+/// See `os_process_emitter::take_uncaught_exception`.
+pub(crate) fn take_uncaught_exception(error: f64, source: UncaughtSource) -> bool {
+    TAKE_UNCAUGHT_EXCEPTION
+        .get()
+        .is_some_and(|run| run(error, source))
+}
+/// Report an uncaught `error`, and end the process when nothing takes it.
+pub(crate) fn emit_process_uncaught_exception(error: f64) {
+    report_uncaught(error, UncaughtSource::Throw)
+}
+/// [`emit_process_uncaught_exception`] for an error of the ES module entry.
+pub(crate) fn emit_esm_entry_error(error: f64) {
+    report_uncaught(error, UncaughtSource::EsmEntry)
+}
+fn report_uncaught(error: f64, source: UncaughtSource) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let error = scope.root_nanbox_f64(error);
+    if !take_uncaught_exception(error.get_nanbox_f64(), source) {
+        crate::exception::exit_on_uncaught(error.get_nanbox_f64());
+    }
 }
 static ENABLE_PROCESS_STDIN_KEYPRESS_EVENTS: Hook<fn(i64) -> ()> = Hook::empty();
 pub(crate) fn enable_process_stdin_keypress_events(callback: i64) -> () {
@@ -319,9 +349,8 @@ pub(crate) fn install() {
         crate::os::os_process_emitter::install_process_signal_sync();
         ADD_INTERNAL_PROCESS_LISTENER
             .set(crate::os::os_process_emitter::add_internal_process_listener);
-        EMIT_PROCESS_EVENT.set(crate::os::os_process_emitter::emit_process_event);
-        EMIT_PROCESS_UNCAUGHT_EXCEPTION
-            .set(crate::os::os_process_emitter::emit_process_uncaught_exception);
+        EMIT_PROCESS_EVENT.set(crate::os::os_process_emitter::emit_process_event_from);
+        TAKE_UNCAUGHT_EXCEPTION.set(crate::os::os_process_emitter::take_uncaught_exception);
         JS_PROCESS_ADD_LISTENER.set(crate::os::os_process_emitter::js_process_add_listener);
         JS_PROCESS_EMIT.set(crate::os::os_process_emitter::js_process_emit);
         JS_PROCESS_EMIT_EXIT.set(crate::os::os_process_emitter::js_process_emit_exit);
@@ -394,7 +423,7 @@ pub extern "C" fn js_process_emit_before_exit_pending() {
         drained();
     }
     let code = crate::process::js_process_pending_exit_code();
-    let _ = crate::os_hook_slots::emit_process_event("beforeExit", &[code as f64]);
+    host_emit_process_event("beforeExit", &[code as f64]);
 }
 
 /// Runs each time the event loop drains, before `beforeExit` (`--mcp-server`).

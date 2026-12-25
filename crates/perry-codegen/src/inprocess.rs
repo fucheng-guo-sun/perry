@@ -11,8 +11,7 @@
 //! drift on a decision without drifting on the plan — which the plan's own
 //! tests pin.
 //!
-//! Measured in Phase 0 (see `docs/llvm-inprocess-experiment.md`): on the same
-//! IR and flags this pipeline produces objects byte-identical to Homebrew
+//! On the same IR and flags this pipeline produces objects byte-identical to Homebrew
 //! clang 22's `clang -c`.
 
 mod assemble;
@@ -23,6 +22,8 @@ mod cold_paths;
 mod constant_relocates;
 #[cfg(test)]
 mod dead_statepoint_tests;
+#[cfg(test)]
+mod debug_level_tests;
 mod equivalent_shape_bodies;
 mod function_layout;
 mod inline_frames;

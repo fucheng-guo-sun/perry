@@ -121,7 +121,7 @@ pub(super) unsafe fn create_cipher_handle(
     encrypt: bool,
 ) -> f64 {
     // A throw skips Rust drops, so every copied input is released first.
-    let alg_bytes = bytes_from_ptr(alg_ptr);
+    let alg_bytes = name_bytes_from_ptr(alg_ptr);
     let kind = CipherKind::parse(std::str::from_utf8(&alg_bytes).unwrap_or(""));
     drop(alg_bytes);
     let Some(kind) = kind else {
@@ -131,7 +131,12 @@ pub(super) unsafe fn create_cipher_handle(
             "ERR_CRYPTO_UNKNOWN_CIPHER",
         );
     };
-    let iv = utf8_bytes_from_ptr(iv_ptr);
+    // `null` stands for no IV.
+    let iv = if is_absent(iv_ptr) {
+        Vec::new()
+    } else {
+        utf8_bytes_from_ptr(iv_ptr)
+    };
     // node validates the IV before the key. GCM accepts any non-empty IV,
     // ChaCha20-Poly1305 a 96-bit nonce (RFC 8439), ECB none, key wrap 8
     // bytes and CBC one block.
@@ -396,11 +401,11 @@ unsafe fn create_checked_cipher(alg: f64, key: f64, iv: f64, options: f64, encry
     let iv_root = iv;
     let iv = iv_root.get_nanbox_f64();
     let iv_value = JSValue::from_bits(iv.to_bits());
-    let iv_addr = (iv.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize;
     if !iv_value.is_null()
         && !iv_value.is_any_string()
         && !perry_runtime::validators::is_buffer_like(iv)
-        && !(iv_addr >= 0x1000 && perry_runtime::buffer::is_any_array_buffer(iv_addr))
+        && !perry_runtime::buffer::object_address(iv)
+            .is_some_and(perry_runtime::buffer::is_any_array_buffer)
     {
         perry_runtime::validators::throw_invalid_arg_type(
             "iv",
@@ -412,7 +417,7 @@ unsafe fn create_checked_cipher(alg: f64, key: f64, iv: f64, options: f64, encry
     let ptr = perry_runtime::value::js_ffi_arg_ptr;
     create_cipher_handle(
         ptr(alg.get_nanbox_f64()),
-        encoded_argument_bytes(key.get_nanbox_f64(), key_encoding),
+        key_argument_bytes(key.get_nanbox_f64(), key_encoding),
         match iv_root.get_nanbox_f64() {
             iv if JSValue::from_bits(iv.to_bits()).is_null() => 0,
             iv => ptr(iv),
@@ -1143,7 +1148,9 @@ unsafe fn cipher_step(
             "getAuthTag" if !g.finished || !g.encrypt || !g.kind.is_aead() => {
                 invalid_state_for = Some("getAuthTag")
             }
-            "setAAD" if g.updated || g.finished => invalid_state_for = Some("setAAD"),
+            "setAAD" if g.updated || g.finished || !g.kind.is_aead() => {
+                invalid_state_for = Some("setAAD")
+            }
             _ => {}
         }
     }
@@ -1224,13 +1231,14 @@ unsafe fn cipher_step(
             state.auth_tag = Some(argument_bytes(tag));
             this_root.get_nanbox_f64()
         }
-        // `.setAAD(buf)` — bind additional authenticated data for GCM.
+        // `.setAAD(buf)` — bind additional authenticated data. Each call adds
+        // to the data of the calls before it.
         "setAAD" => {
             // After-update / after-final rejection handled in the pre-lock
             // guard above.
             let aad = args.first().copied().unwrap_or_else(nanbox_undefined);
             check_bytes_argument(aad, "aadbuf");
-            state.aad = argument_bytes(aad);
+            state.aad.extend_from_slice(&argument_bytes(aad));
             this_root.get_nanbox_f64()
         }
         // `.setAutoPadding([autoPadding])` — Node defaults to PKCS#7

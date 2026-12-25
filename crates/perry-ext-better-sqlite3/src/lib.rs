@@ -18,6 +18,7 @@ mod dispatch_ext;
 mod error;
 mod iterate;
 mod rows;
+mod settings;
 mod statement;
 mod transaction;
 
@@ -37,7 +38,7 @@ use perry_ffi::{
 };
 use rusqlite::{CachedStatement, Connection, Statement};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 unsafe extern "C" {
@@ -111,18 +112,40 @@ pub struct SqliteDbHandle {
     readonly: bool,
     /// The function that gets each SQL string before it runs, or undefined.
     /// A GC root, visited by the scanner `open` registers.
-    verbose: f64,
+    verbose: AtomicU64,
+    /// The JS thread that opened the database: only its collector visits `verbose`.
+    agent: u64,
     /// A call runs the logger: every other call on the database is refused.
     busy: AtomicBool,
     /// Iterations in progress: a call that can write is refused.
     iterators: AtomicU32,
+    /// `defaultSafeIntegers()`: the mode of a new statement.
+    safe_integers: AtomicBool,
+    /// `unsafeMode()`: an iteration does not refuse writes.
+    unsafe_mode: AtomicBool,
     /// `transaction()` was called.
     transactions: AtomicBool,
 }
 
 impl SqliteDbHandle {
+    fn verbose(&self) -> f64 {
+        f64::from_bits(self.verbose.load(Ordering::Relaxed))
+    }
+
+    fn set_verbose(&self, function: f64) {
+        self.verbose.store(function.to_bits(), Ordering::Relaxed);
+    }
+
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
+    }
+
+    fn safe_integers(&self) -> bool {
+        self.safe_integers.load(Ordering::Relaxed)
+    }
+
+    fn is_unsafe(&self) -> bool {
+        self.unsafe_mode.load(Ordering::Relaxed)
     }
 
     fn iterates(&self) -> bool {
@@ -153,6 +176,11 @@ fn with_connection<R>(
     perry_ffi::with_handle::<SqliteDbHandle, _, _>(db_handle, |db| db.lock().as_ref().map(f))
         .flatten()
         .unwrap_or(Err(Failure::Type(DATABASE_NOT_OPEN)))
+}
+
+fn safe_integers(db_handle: Handle) -> bool {
+    perry_ffi::with_handle::<SqliteDbHandle, _, _>(db_handle, SqliteDbHandle::safe_integers)
+        .unwrap_or(false)
 }
 
 unsafe fn read_str(ptr: *const StringHeader) -> Option<String> {
@@ -217,7 +245,9 @@ fn prepare_handle(db_handle: Handle, sql: Option<String>) -> Result<Handle, Fail
             sql: sql.clone(),
         })
     })?;
-    Ok(register_handle(SqliteStmtHandle::new(source, db_handle)))
+    let safe_integers = safe_integers(db_handle);
+    let statement = SqliteStmtHandle::new(source, db_handle, safe_integers);
+    Ok(register_handle(statement))
 }
 
 /// `stmt.raw()` for the callers that find this crate by its C symbols. A call

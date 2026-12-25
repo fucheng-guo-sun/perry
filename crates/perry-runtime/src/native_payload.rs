@@ -271,7 +271,7 @@ pub enum PayloadMiss {
 /// `class_id - WEB_BUILTIN_BLOCK_START`; a slot is a GC root (scanned by
 /// [`scan_payload_prototype_roots_mut`]) because every instance's
 /// `[[Prototype]]` points there.
-const PROTOTYPE_SLOTS: usize = 72;
+const PROTOTYPE_SLOTS: usize = 80;
 
 crate::perry_thread_local! {
     static PAYLOAD_PROTOTYPES: [AtomicI64; PROTOTYPE_SLOTS] =
@@ -555,17 +555,23 @@ pub fn payload_cell_of_word(word: u64) -> Option<*mut NativeHandleHeader> {
 /// sequence instead of the local-dynamic one.
 #[inline(never)]
 pub unsafe fn payload_cell_of_object(obj: *const ObjectHeader) -> Option<*mut NativeHandleHeader> {
+    use crate::object::runtime_layouts::{INCOMING_MESSAGE, SERVER_RESPONSE};
     // An object born on a layout that lists the key holds it in the layout's
     // inline slot. Its word names that layout with or without the shadow bit
     // (an overflow or attribute variant): an own fixed slot is the same
-    // either way (`layout_desc::LAYOUT_SHADOW_BIT`). A hole there is not
-    // read as absence: the key-list lookup below answers it.
-    let layout = crate::object::layout_desc::layout_id_of_word((*obj).parent_class_id);
+    // either way (`layout_desc::LAYOUT_SHADOW_BIT`).
+    let word = (*obj).parent_class_id;
+    let layout = crate::object::layout_desc::layout_id_of_word(word);
     if let Some(slot) = layout_payload_slot(layout) {
         let bits = *((obj as *const u8).add(std::mem::size_of::<ObjectHeader>()) as *const u64)
             .add(slot as usize);
         if bits != crate::value::TAG_HOLE {
             return payload_cell_of_word(bits);
+        }
+        // These exact, unshadowed layouts list the private key once. An
+        // attach fills this slot or changes the shape, so the hole is final.
+        if matches!(word, INCOMING_MESSAGE::WORD | SERVER_RESPONSE::WORD) {
+            return None;
         }
     }
     let key = crate::object::runtime_layouts::bound_runtime_symbol(&PAYLOAD_ATOM)?;
@@ -580,6 +586,11 @@ pub unsafe fn payload_cell_of_object(obj: *const ObjectHeader) -> Option<*mut Na
 #[inline(always)]
 fn layout_payload_slot(word: u32) -> Option<u32> {
     crate::object::shapes::payload_slot_of_word(word)
+}
+
+/// Whether `value` is an ordinary object.
+pub fn is_object(value: f64) -> bool {
+    any_object(value).is_some()
 }
 
 /// [`payload_cell_of_object`] for a value (`None` for a non-object).

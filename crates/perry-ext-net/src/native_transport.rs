@@ -101,6 +101,30 @@ impl RootedSocket {
             Some((socket, result))
         }
     }
+    /// Sample the transport generation and inspect the logical socket's
+    /// state in the same window, before any callback can replace either.
+    /// # Safety
+    /// `f` must not allocate JS, invoke JS, close/reopen the socket, enter the
+    /// driver, or retain any projected state beyond the callback.
+    pub unsafe fn new_with_state<R>(
+        value: f64,
+        f: impl FnOnce(f64) -> Option<R>,
+    ) -> Option<(Self, R)> {
+        unsafe {
+            let scope = TransientRootScope::enter();
+            let root = scope.root_nanbox(value);
+            let (own, transport) = Self::project_windows(root.get())?;
+            let incarnation =
+                tl::link_snapshot_handle(&mut (*transport.payload).core, transport.link);
+            let socket = Self {
+                root,
+                incarnation,
+                _scope: scope,
+            };
+            let result = f(own.state)?;
+            Some((socket, result))
+        }
+    }
     unsafe fn project_current(
         &self,
     ) -> Option<(
@@ -191,6 +215,14 @@ pub struct NativeIo<'a> {
 impl NativeIo<'_> {
     pub fn can_write_without_js(&self) -> bool {
         self.payload.ext.tls.is_none()
+    }
+    /// The logical socket's state record.
+    pub fn state(&self) -> f64 {
+        self.state
+    }
+    /// The bytes of the writes that completed.
+    pub fn bytes_written(&self) -> u64 {
+        self.payload.ext.bytes_written
     }
     pub fn write(&mut self, bytes: &[u8], user: u64) -> Result<usize, tl::NetError> {
         assert!(self.can_write_without_js());
@@ -304,6 +336,13 @@ pub fn listen_tcp(
 pub fn socket_link(owner: f64) -> Result<OwnerLink, PayloadMiss> {
     socket::transport_link(owner)
 }
+pub use crate::payload_server::report_connections;
+
+/// `getConnections(callback)` of a net.Server; returns it.
+pub fn get_connections(owner: f64, callback: f64) -> f64 {
+    crate::payload_server::get_connections(owner, callback)
+}
+
 pub fn server_link(owner: f64) -> Result<OwnerLink, PayloadMiss> {
     p::server_link(owner)
 }
@@ -575,6 +614,20 @@ pub fn queued_bytes(owner: f64) -> usize {
             .map_or(0, |core| tl::link_queued_bytes(&mut *core, link))
     }
 }
+/// What was written and the socket did not take yet, as the program wrote it.
+pub fn pending_bytes(owner: f64) -> usize {
+    match crate::payload_tls::queued(socket::link(owner)) {
+        0 => queued_bytes(owner),
+        plain => plain,
+    }
+}
+/// Whether the peer sent something, or ended, that nobody has read yet.
+pub fn has_pending_read(owner: f64) -> bool {
+    unsafe {
+        transport_window(owner)
+            .is_ok_and(|w| tl::link_has_pending_read(&mut (*w.payload).core, w.link))
+    }
+}
 /// Callback-free physical transport facts; wrappers keep their own JS state.
 pub(crate) unsafe fn transport_window(
     owner: f64,
@@ -662,6 +715,11 @@ pub fn write(owner: f64, bytes: &[u8], user: u64) -> Result<usize, tl::NetError>
 /// the socket closes first.
 pub fn write_callback(owner: f64, callback: f64) -> u64 {
     socket::write_callback(owner, callback)
+}
+/// Whether a write submitted now has another one ahead of it: bytes on their way
+/// to the socket, or a callback that has not run.
+pub fn writes_ahead(owner: f64) -> bool {
+    queued_bytes(owner) != 0 || socket::owes_callback(owner)
 }
 /// End the write side on the protocol layer's behalf. This is `socket.end()` as
 /// far as the Socket is concerned (Node ends an HTTP connection with

@@ -1,5 +1,5 @@
 //! Receiver-shape predicates that route a `for await` / `for...of` target to a
-//! native async-iteration arm (web `ReadableStream`, node:stream `Readable`,
+//! native async-iteration arm (node:stream `Readable`,
 //! `FileHandle.readLines`, `fs.Dir`, `fs.promises.glob`, readline). Split out of
 //! `stmt_loops.rs` to keep it under the 2,000-line cap (#10750).
 
@@ -8,62 +8,13 @@ use swc_ecma_ast as ast;
 
 use super::super::LoweringContext;
 
-fn unwrap_stream_expr(mut expr: &ast::Expr) -> &ast::Expr {
-    loop {
-        expr = match expr {
-            ast::Expr::TsAs(ts_as) => &ts_as.expr,
-            ast::Expr::TsNonNull(non_null) => &non_null.expr,
-            ast::Expr::TsConstAssertion(assertion) => &assertion.expr,
-            ast::Expr::TsTypeAssertion(assertion) => &assertion.expr,
-            ast::Expr::Paren(paren) => &paren.expr,
-            _ => break,
-        };
-    }
-    expr
-}
-
-pub(crate) fn web_readable_stream_values_receiver(expr: &ast::Expr) -> Option<&ast::Expr> {
-    let ast::Expr::Call(call) = unwrap_stream_expr(expr) else {
-        return None;
-    };
-    let ast::Callee::Expr(callee_expr) = &call.callee else {
-        return None;
-    };
-    let ast::Expr::Member(member) = callee_expr.as_ref() else {
-        return None;
-    };
-    if !matches!(&member.prop, ast::MemberProp::Ident(prop) if prop.sym.as_ref() == "values") {
-        return None;
-    }
-    Some(member.obj.as_ref())
-}
-
-pub(crate) fn is_web_readable_stream_expr(ctx: &LoweringContext, expr: &ast::Expr) -> bool {
-    match unwrap_stream_expr(expr) {
-        ast::Expr::Ident(ident) => {
-            let name = ident.sym.as_ref();
-            matches!(
-                ctx.lookup_native_instance(name),
-                Some((_, "ReadableStream"))
-            ) || matches!(
-                ctx.lookup_local_type(name),
-                Some(Type::Named(n)) if n == "ReadableStream"
-            )
-        }
-        ast::Expr::New(new_expr) => matches!(
-            new_expr.callee.as_ref(),
-            ast::Expr::Ident(callee) if callee.sym.as_ref() == "ReadableStream"
-        ),
-        _ => false,
-    }
-}
-
 fn strip_for_of_expr_wrappers(mut expr: &ast::Expr) -> &ast::Expr {
     loop {
         expr = match expr {
             ast::Expr::TsAs(x) => &x.expr,
             ast::Expr::TsNonNull(x) => &x.expr,
             ast::Expr::TsConstAssertion(x) => &x.expr,
+            ast::Expr::TsSatisfies(x) => &x.expr,
             ast::Expr::Paren(x) => &x.expr,
             _ => return expr,
         };
@@ -215,20 +166,18 @@ pub(super) fn is_fs_promises_glob_for_await_target(
     }
 }
 
-/// `for await (const line of rl)` where `rl = readline.createInterface(...)`.
-/// The interface is registered as a `("readline", "Interface")` native
-/// instance, so its method calls (`.on`, `.close`, and now `.iterator`)
-/// dispatch to the readline runtime. Mirrors the node:stream Readable arm.
+/// `for await (const line of rl)` where `rl = readline.createInterface(...)`,
+/// or the call itself. The interface is a `("readline", "Interface")` native
+/// instance, so its method calls (`.on`, `.close`, and `.iterator`) dispatch
+/// to the readline runtime. Mirrors the node:stream Readable arm.
 pub(crate) fn is_readline_interface_for_await_target(
     ctx: &LoweringContext,
     expr: &ast::Expr,
 ) -> bool {
-    matches!(
-        strip_for_of_expr_wrappers(expr),
-        ast::Expr::Ident(ident)
-            if matches!(
-                ctx.lookup_native_instance(ident.sym.as_ref()),
-                Some(("readline", "Interface"))
-            )
-    )
+    let target = strip_for_of_expr_wrappers(expr);
+    let class = match target {
+        ast::Expr::Ident(ident) => ctx.lookup_native_instance(ident.sym.as_ref()),
+        _ => super::super::native_factory::native_class_of_expr(ctx, target),
+    };
+    matches!(class, Some(("readline", "Interface")))
 }
