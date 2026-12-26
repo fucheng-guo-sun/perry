@@ -560,12 +560,14 @@ fn compatible_final_guards_preserve_allocation_identity_and_refuse_special_write
             .collect();
     });
     MODULE_FINAL_IDS.with(|m| {
-        *m.borrow_mut() = [
-            (completed, SHAPE_ID_BASE + 5),
-            (wrong_number, SHAPE_ID_BASE + 6),
-        ]
-        .into_iter()
-        .collect();
+        *m.borrow_mut() = Arc::new(
+            [
+                (completed, SHAPE_ID_BASE + 5),
+                (wrong_number, SHAPE_ID_BASE + 6),
+            ]
+            .into_iter()
+            .collect(),
+        );
     });
     install_test_ordinals();
     let (region_id, slots, r_mask) = static_region_slots(&key, &["x".into(), "m".into()], 0)
@@ -608,7 +610,7 @@ fn compatible_final_guards_preserve_allocation_identity_and_refuse_special_write
     assert!(slot_may_be_constfn(&key, 0));
     assert!(!slot_may_be_constfn(&key, 1));
     MODULE_STATIC_IDS.with(|m| m.borrow_mut().clear());
-    MODULE_FINAL_IDS.with(|m| m.borrow_mut().clear());
+    disable_static_final_shapes();
     MODULE_SEEDS.with(|m| m.borrow_mut().clear());
 }
 
@@ -1329,4 +1331,20 @@ fn keyless_class_seed_round_trips_through_the_sidecar_line() {
         None,
         "keys counted"
     );
+}
+
+#[test]
+fn a_sparse_band_almost_never_moves_an_id() {
+    let base = many("s", 300);
+    let before = assign_sparse_static_shape_ids(&base);
+    assert!(before.values().all(|id| id - SHAPE_ID_BASE < 16384));
+    let moved = (0..256)
+        .filter(|i| {
+            let extra = class(&format!("unrelated{i}\0"), 1, 900);
+            let after = assign_sparse_static_shape_ids(base.iter().chain([&extra]));
+            base.iter().any(|c| before[c] != after[c])
+        })
+        .count();
+    // Load 300 / 16384: about one edit in fifty meets a taken slot.
+    assert!(moved <= 12, "{moved}/256 additions moved an id");
 }

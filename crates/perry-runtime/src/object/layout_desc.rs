@@ -462,6 +462,11 @@ const _: () = assert!(super::shapes::SHAPE_ID_BASE != 0);
 /// (this agent or an earlier one); `None` for 0 and for the carried sentinel.
 #[inline]
 pub(crate) fn registered_layout_id(word: u32) -> Option<u32> {
+    debug_assert_ne!(
+        word,
+        perry_abi::LAYOUT_WORD_UNFIXED,
+        "a descriptor is read before `main` filled its layout word"
+    );
     super::shapes::is_layout_word(word).then_some(word)
 }
 
@@ -2340,6 +2345,7 @@ mod store;
 pub(crate) use store::desc_own_key;
 pub(crate) use store::desc_position_hashed;
 pub(crate) use store::family_create;
+pub(crate) use store::family_overwrite_slot;
 pub(crate) use store::family_own_data_slot;
 pub(crate) use store::family_own_key;
 pub(crate) use store::family_own_key_hashed;

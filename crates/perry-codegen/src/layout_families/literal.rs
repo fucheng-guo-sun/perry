@@ -89,7 +89,7 @@ pub(super) fn retain_late(
 }
 
 pub(super) fn finish(layouts: &mut ProgramLayouts, literals: &BTreeSet<u32>) {
-    for (id, family) in &mut layouts.families {
+    for (id, family) in layouts.families.iter_mut() {
         if !literals.contains(id) {
             continue;
         }
@@ -135,7 +135,7 @@ pub(super) fn record_keys(layouts: &mut ProgramLayouts, keys: BTreeMap<u32, Vec<
     layouts.digest.hash(&mut digest);
     keys.hash(&mut digest);
     layouts.digest = digest.finish();
-    layouts.literal_keys = keys;
+    layouts.literal_keys = keys.into();
 }
 
 #[cfg(test)]
@@ -213,10 +213,10 @@ mod tests {
         let (hir, layouts, id) = fixture();
         let walk = hir.functions.iter().find(|f| f.name == "walk").unwrap();
         let node = walk.params[0].id;
-        let candidates = receiver_candidates(&hir, &layouts);
+        let candidates = receiver_groups(&hir, &layouts);
         assert_eq!(
-            candidates.get(&node),
-            Some(&id),
+            candidates.candidate(&layouts, node),
+            Some(id),
             "loop receiver must have a candidate"
         );
         let mut reassigned = false;
@@ -504,7 +504,7 @@ mod tests {
             layouts.literal_families.is_empty(),
             "a parameter's shared keys are not creation-linked late stores"
         );
-        assert!(receiver_candidates(&hir, &layouts).is_empty());
+        assert!(receiver_groups(&hir, &layouts).0.is_empty());
     }
 
     #[test]
@@ -518,6 +518,6 @@ mod tests {
         assert!(hir.classes.iter().any(Class::is_literal_shape));
         let layouts = compute([("closed.ts", &hir)], true, &BTreeMap::new());
         assert!(layouts.literal_families.is_empty());
-        assert!(receiver_candidates(&hir, &layouts).is_empty());
+        assert!(receiver_groups(&hir, &layouts).0.is_empty());
     }
 }

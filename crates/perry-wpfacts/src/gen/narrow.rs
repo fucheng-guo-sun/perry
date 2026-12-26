@@ -1157,6 +1157,8 @@ fn arg_alias_on() -> bool {
 /// `arguments`) the body writes, in its `scope_locals`. None when a sloppy
 /// mapped `arguments` aliases the parameters (ECMA-262 10.4.4.7: a write of
 /// `arguments[i]` writes the parameter at no write of it in the text).
+/// None for a parameter that an initializer of the list assigns (it is
+/// written between its binding and the body).
 /// `PERRY_FACTS_PARAM_ENTRY=0` turns the rule off.
 pub(crate) fn entry_params(
     params: &[perry_hir::Param],
@@ -1178,19 +1180,71 @@ pub(crate) fn entry_params(
     if plain.is_empty() {
         return out;
     }
+    out = assigned(&plain, body);
+    if !out.is_empty() {
+        let ls = scope_locals(params, body);
+        out.retain(|id| ls.contains(id));
+    }
+    if !out.is_empty() {
+        // The initializers of the list run during the binding, in order
+        // (ECMA-262 10.2.11 steps 24-26, 8.6.3
+        // IteratorBindingInitialization): one that assigns a parameter,
+        // `(a, b = (a = x))`, changes it after it was bound and before the
+        // body's first statement, so what the body's first read sees is
+        // not the bound value. Such a parameter has no entry version.
+        let mut by_default = crate::pts::FxHashSet::default();
+        for p in params {
+            if let Some(d) = &p.default {
+                perry_hir::tdz_check::for_each_expr_in(d, &mut |e| {
+                    if let Expr::LocalSet(l, _) | Expr::Update { id: l, .. } = e {
+                        by_default.insert(*l);
+                    }
+                });
+            }
+        }
+        out.retain(|id| !by_default.contains(id));
+    }
+    out
+}
+
+/// Rule R-REST-OWN: the rest and `arguments` locals of a body that an
+/// assignment in it, or in a function nested in it, gives another value.
+pub(crate) fn rebound_lists(
+    params: &[perry_hir::Param],
+    body: &[Stmt],
+) -> crate::pts::FxHashSet<u32> {
+    let lists: crate::pts::FxHashSet<u32> = params
+        .iter()
+        .filter(|p| p.is_rest || p.arguments_object.is_some())
+        .map(|p| p.id)
+        .collect();
+    if lists.is_empty() {
+        return lists;
+    }
+    let mut written = assigned(&lists, body);
+    for s in body {
+        perry_hir::walker::stmt_any_expr(s, &mut |e| {
+            closure_writes(e, &mut written);
+            false
+        });
+    }
+    written.retain(|id| lists.contains(id));
+    written
+}
+
+/// The locals of `ids` that the text of `body` assigns, outside the
+/// functions nested in it.
+fn assigned(ids: &crate::pts::FxHashSet<u32>, body: &[Stmt]) -> crate::pts::FxHashSet<u32> {
+    let mut out = crate::pts::FxHashSet::default();
     for s in body {
         let _ = stmt_has(s, &mut |e| {
             if let Expr::LocalSet(l, _) | Expr::Update { id: l, .. } = e {
-                if plain.contains(l) {
+                if ids.contains(l) {
                     out.insert(*l);
                 }
             }
             false
         });
-    }
-    if !out.is_empty() {
-        let ls = scope_locals(params, body);
-        out.retain(|id| ls.contains(id));
     }
     out
 }
@@ -3630,7 +3684,13 @@ impl<'a> Gen<'a> {
             Presence::NotNullish => self.m.cons(src, Cons::NotNullish { dst }),
             Presence::NotUndefined => self.m.cons(src, Cons::NotUndefined { dst }),
             Presence::NotNull => self.m.cons(src, Cons::NotNull { dst }),
-            Presence::RecordProtocol => self.m.cons(src, Cons::RecordEntry { dst }),
+            Presence::RecordProtocol => self.m.cons(
+                src,
+                Cons::RecordEntry {
+                    dst,
+                    of: RecordOf::Array,
+                },
+            ),
             Presence::ArrayRecord => self.m.cons(src, Cons::ArrayRecordEntry { dst }),
             Presence::TypeIs(mask) => self.m.cons(src, Cons::TypeIs { mask, dst }),
             // Rule TYPEOF-OBJECT: the objects, and the primitives of

@@ -17,20 +17,8 @@ struct Candidate {
 }
 
 fn candidates(layouts: &ProgramLayouts, class_id: u32, property: &str) -> Vec<Candidate> {
-    let descends = |mut id| {
-        for _ in 0..64 {
-            if id == class_id {
-                return true;
-            }
-            match layouts.families.get(&id) {
-                Some(f) if f.parent_class_id != 0 => id = f.parent_class_id,
-                _ => return false,
-            }
-        }
-        false
-    };
     let mut arms = Vec::new();
-    for f in layouts.families.values().filter(|f| descends(f.class_id)) {
+    for f in layouts.descending_from(class_id) {
         for (variant, keys) in std::iter::once((None, &f.keys)).chain(
             f.variants
                 .iter()
@@ -112,7 +100,7 @@ pub(crate) fn begin(
     let class_id = if let Some(class) = class {
         *ctx.class_ids.get(&class)?
     } else if let perry_hir::Expr::LocalGet(id) = object {
-        *ctx.receiver_families.get(id)?
+        ctx.receiver_families.candidate(&ctx.program_layouts, *id)?
     } else {
         return None;
     };

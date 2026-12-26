@@ -15,7 +15,9 @@ use super::*;
 ))]
 use super::helpers::backend_disabled_msg;
 
+use super::dev_session::{self, KeptWalks};
 use anyhow::{anyhow, bail, Context, Result};
+use perry_parser::reads;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,8 @@ use std::time::Instant;
 
 use crate::OutputFormat;
 
+mod c_archive;
+mod c_library;
 mod codegen_helpers;
 mod cross_module_types;
 use codegen_helpers::{configured_module_codegen_threads, namespace_local_function_wrapper_symbol};
@@ -96,6 +100,30 @@ pub fn run_with_parse_cache(
     use_color: bool,
     verbose: u8,
 ) -> Result<CompileResult> {
+    run(args, parse_cache, None, format, use_color, verbose)
+}
+
+/// One build of a `perry dev` session.
+pub fn run_in_session(
+    args: CompileArgs,
+    session: &mut DevSession,
+    format: OutputFormat,
+    use_color: bool,
+    verbose: u8,
+) -> Result<CompileResult> {
+    let DevSession { parse_cache, walks } = session;
+    let walks = (!args.type_check && dev_session::is_on()).then_some(walks);
+    run(args, Some(parse_cache), walks, format, use_color, verbose)
+}
+
+fn run(
+    args: CompileArgs,
+    parse_cache: Option<&mut ParseCache>,
+    walks: Option<&mut KeptWalks>,
+    format: OutputFormat,
+    use_color: bool,
+    verbose: u8,
+) -> Result<CompileResult> {
     // `wasi`, `wasip2`, the WASI triples and `--wasi-preview` name Perry's WASI
     // targets; fold them first so every later `args.target` read sees one name.
     let _strip_tmp = super::strip_dedup::StripTmpGuard;
@@ -109,6 +137,7 @@ pub fn run_with_parse_cache(
     args.target = super::resolve_wasi_target(args.target.take(), args.wasi_preview.as_deref())?;
     // The flag is folded into `target`; the build-cache key hashes the whole args.
     args.wasi_preview = None;
+    c_library::check_target(&args.output_type, args.target.as_deref())?;
     super::wasi_flavour::require_support(args.target.as_deref())?;
     // #13717: fail an unrecognized explicit `--target` up-front, before any
     // object is emitted for the host triple.
@@ -120,17 +149,21 @@ pub fn run_with_parse_cache(
         #[cfg(not(feature = "target-wasi"))]
         bail!(WEB_NEEDS_WASI);
     }
-    compile_target(args, parse_cache, format, use_color, verbose, None)
+    compile_target(args, parse_cache, walks, format, use_color, verbose, None)
 }
 
 fn compile_target(
     mut args: CompileArgs,
     mut parse_cache: Option<&mut ParseCache>,
+    mut walks: Option<&mut KeptWalks>,
     format: OutputFormat,
     use_color: bool,
     verbose: u8,
     web_ui: Option<&mut bool>,
 ) -> Result<CompileResult> {
+    if let Some(walks) = walks.as_deref_mut() {
+        walks.begin_build();
+    }
     #[cfg(feature = "target-wasi")]
     let web_runtime = args.target.as_deref() == Some(explicit_target::WEB_PAGE_TARGET);
     #[cfg(feature = "target-wasi")]
@@ -173,19 +206,33 @@ fn compile_target(
 
     // Tier 2.x: package.json + perry.toml + i18n + google_auth config
     // loading lifted into compile/host_config.rs::apply_pkg_and_toml_config.
+    let mut collect =
+        |ctx: &mut _| collect::run(&args, ctx, format, &mut parse_cache, &project_root, verbose);
     let collect::Collected {
         i18n_config,
         i18n_translations,
         progress,
         bundled_extensions,
-    } = collect::run(
-        &args,
-        &mut ctx,
-        format,
-        &mut parse_cache,
-        &project_root,
-        verbose,
-    )?;
+    } = match (collect_modules::record::Check::requested(), walks) {
+        (None, None) => collect(&mut ctx)?,
+        (None, Some(walks)) => walks.collect(&mut ctx, collect, || {
+            Ok(context::create(&args, opt_report_format)?.ctx)
+        })?,
+        (Some(check), _) => {
+            let mut recorded = |ctx: &mut CompilationContext| {
+                reads::begin_build();
+                ctx.walk_records = Some(Default::default());
+                let (collected, session) = reads::capture(|| collect(ctx));
+                let records = collect_modules::record::take(ctx, session);
+                anyhow::Ok((collected?, records.expect("a recorded program")))
+            };
+            let (collected, first) = recorded(&mut ctx)?;
+            let mut rebuilt = context::create(&args, opt_report_format)?.ctx;
+            let (_, again) = recorded(&mut rebuilt)?;
+            check.report(&ctx, &first, &again)?;
+            collected
+        }
+    };
     if std::env::var("PERRY_COLLECT_ONLY").ok().as_deref() == Some("1") {
         collect_modules::reexport_prune::write_graph(&mut ctx, &args.input.canonicalize()?)?;
         return Ok(CompileResult {
@@ -195,6 +242,12 @@ fn compile_target(
             is_dylib: false,
             codegen_cache_stats: None,
         });
+    }
+
+    // A C library is its native files alone: nothing of the regular pipeline
+    // below has a part in it.
+    if let Some(kind) = c_library::Kind::of(&args.output_type) {
+        return c_library::build(kind, &args, &ctx, format, verbose);
     }
 
     // #15750: needs the whole static import graph, and runs before every
@@ -431,7 +484,7 @@ fn compile_target(
     };
 
     let mut ffi_functions = codegen_inputs::ffi_functions(&ctx);
-    ffi_functions.extend(super::native_files::signatures(&ctx));
+    ffi_functions.extend(super::native_files::signatures(&ctx)?);
 
     // #1110 (follow-up): every loaded `perry.nativeLibrary` static
     // archive carries unresolved references to `perry_ffi_promise_new`
@@ -667,6 +720,7 @@ fn compile_target(
                 .map(|(_, m)| sanitize_name(&m.name))
                 .collect(),
         );
+    let modules_reaching_tla = super::init_order::modules_reaching_tla(&ctx);
     // Reuse the exact import-route preparation in both passes. The contract
     // pass releases each module's metadata before visiting the next module;
     // the second pass prepares owned options before releasing the HIR graph.
@@ -682,6 +736,7 @@ fn compile_target(
         class_proven_this_tower_methods: &class_proven_this_tower_methods,
         compiled_features: &compiled_features,
         ctx: &ctx,
+        edges: super::resolve::edges::Edges::new(&ctx),
         deferred_namespace_export_targets: &deferred_namespace_export_targets,
         deferred_readiness: &deferred_readiness,
         disable_buffer_fast_path,
@@ -703,6 +758,7 @@ fn compile_target(
         gc_effects: &gc_effects,
         i18n_snapshot: &i18n_snapshot,
         js_module_specifiers: &js_module_specifiers,
+        modules_reaching_tla: &modules_reaching_tla,
         namespace_reexport_targets: &namespace_reexport_targets,
         native_module_paths_by_prefix: &native_module_paths_by_prefix,
         native_provider_installs: &native_provider_installs,
@@ -813,6 +869,7 @@ fn compile_target(
         static_shape_started,
         args.native_dynamic_layouts,
         &layout_bands,
+        args.output_type == "executable",
         target.as_deref(),
     )?;
     let realm_reach = realm_reach::close(&ctx)?;
@@ -829,11 +886,16 @@ fn compile_target(
     )?;
     // Finished LLVM units by the content of their IR, for the module jobs and
     // for the units the link stage compiles on this thread.
-    let unit_store = cache_enabled
+    let unit_store = (cache_enabled || ctx.unit_names.is_some())
         .then(|| super::object_cache::unit_store_identity(perry_version))
         .flatten()
-        .map(|identity| {
-            perry_codegen::unit_cache::UnitStore::open(&ctx.cache_dir, cache_target_dir, identity)
+        .map(|identity| match cache_enabled {
+            true => perry_codegen::unit_cache::UnitStore::open(
+                &ctx.cache_dir,
+                cache_target_dir,
+                identity,
+            ),
+            false => perry_codegen::unit_cache::UnitStore::naming(identity),
         });
     let _unit_store = perry_codegen::unit_cache::enter(unit_store.clone());
     // A CTEVAL build compiles every module: the candidate set comes from
@@ -1018,7 +1080,9 @@ fn compile_target(
         }
     }
 
-    for path in super::native_files::write_objects(&ctx, target.as_deref(), &object_output_dir)? {
+    if let Some(path) =
+        super::native_files::write_object(&ctx, target.as_deref(), &object_output_dir)?
+    {
         obj_cleanup_paths.push(path.clone());
         obj_paths.push(path);
     }

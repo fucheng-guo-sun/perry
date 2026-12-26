@@ -731,6 +731,9 @@ fn eligibility(args: &CompileArgs, project_root: &Path) -> Result<(), String> {
     if std::env::var("PERRY_NO_CACHE").ok().as_deref() == Some("1") {
         return Err("no-cache-env".to_string());
     }
+    if super::object_cache::check_key_slice() {
+        return Err("check-key-slice".to_string());
+    }
     if perry_codegen::unit_cache::check_requested() {
         return Err("check-unit-cache".to_string());
     }
@@ -903,6 +906,12 @@ fn default_output_path(args: &CompileArgs) -> PathBuf {
     // fingerprints the output file, so a divergence here means it stats a path
     // the build never wrote (Android used to land on the bare stem `app` while
     // the link produced `libapp.so`).
+    if args.output_type == "cdylib" {
+        return super::output_path::c_library_path(args.target.as_deref(), &stem);
+    }
+    if args.output_type == "cstaticlib" {
+        return super::output_path::c_archive_path(&stem);
+    }
     super::output_path::default_output_path(
         args.output_type == "dylib",
         args.output_type == "staticlib",
@@ -926,6 +935,12 @@ fn current_env() -> Vec<EnvFingerprint> {
         gc_diagnostics_requested(),
         gc_collector_diagnostics_requested(),
     ));
+    // A debug build links with another linker than a build whose user exported
+    // the same `PERRY_LL_OPT_LEVEL`.
+    env.push(EnvFingerprint {
+        name: "debug-build-linker".to_string(),
+        value: super::link::debug_build_linker(),
+    });
     env
 }
 

@@ -1,7 +1,11 @@
 //! Static family method tables, derived only from complete prototype shapes.
 use super::*;
-use std::collections::BTreeSet;
+use crate::layout_ordinals::StaticWord;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Weak};
 
+// Guards name the prototype's shape identity.
 // One selection rule serves both the emitted index and call-site eligibility.
 // In particular, an unrelated prototype's method cannot make a family eligible.
 fn selected(fam: &ClassFamilyLayout) -> Vec<(String, Vec<(u32, u32)>, usize)> {
@@ -14,11 +18,12 @@ fn selected(fam: &ClassFamilyLayout) -> Vec<(String, Vec<(u32, u32)>, usize)> {
         if !seen.insert(cid) {
             break;
         }
-        let Some((word, shape)) = crate::codegen::static_shape_ids::static_prototype_layout(cid)
+        let Some((identity, shape)) =
+            crate::codegen::static_shape_ids::static_prototype_identity(cid)
         else {
             break;
         };
-        guards.push((cid, word));
+        guards.push((cid, identity));
         for (slot, bytes) in shape
             .keys
             .split(|b| *b == 0)
@@ -46,37 +51,90 @@ fn selected(fam: &ClassFamilyLayout) -> Vec<(String, Vec<(u32, u32)>, usize)> {
     methods
 }
 
-pub(crate) fn family_words(layouts: &ProgramLayouts, property: &str) -> Vec<u32> {
-    let mut symbols = BTreeSet::new();
-    for fam in layouts.families.values() {
-        if !selected(fam).iter().any(|(name, _, _)| name == property) {
-            continue;
+/// The families whose instances answer each method name, for one module's
+/// view of the program: its class families, its completed contents and the
+/// image's layout plan. All three are immutable `Arc`s, so the view is stale
+/// exactly when one of them is another value. The module owns the first two: a
+/// `Weak` keeps their addresses from being used again, not their contents.
+struct FamilyMethods {
+    layouts: Weak<ProgramLayouts>,
+    finals: Weak<crate::codegen::static_shape_ids::FinalIds>,
+    plan: Arc<crate::layout_ordinals::PlanIndex>,
+    /// Method name -> the keys of the families whose emitted index holds it.
+    families: HashMap<String, Vec<u32>>,
+    /// The answers given so far.
+    words: RefCell<HashMap<String, Arc<[StaticWord]>>>,
+}
+
+impl FamilyMethods {
+    fn new(layouts: &Arc<ProgramLayouts>) -> Self {
+        let mut families: HashMap<String, Vec<u32>> = HashMap::new();
+        // A family answers a method only through its own prototype's content.
+        for cid in crate::codegen::static_shape_ids::static_prototype_classes() {
+            let Some(fam) = layouts.families.get(&cid) else {
+                continue;
+            };
+            for (name, _, _) in selected(fam) {
+                families.entry(name).or_default().push(cid);
+            }
         }
-        symbols.insert(format!("perry_layout_class_{}", fam.class_id));
-        for i in 0..fam.variants.len() {
-            symbols.insert(format!("perry_layout_class_{}_v{i}", fam.class_id));
+        Self {
+            layouts: Arc::downgrade(layouts),
+            finals: Arc::downgrade(&crate::codegen::static_shape_ids::final_ids()),
+            plan: crate::layout_ordinals::current_index(),
+            families,
+            words: Default::default(),
         }
     }
-    crate::layout_ordinals::current_plan()
-        .entries
-        .iter()
-        .filter_map(|entry| {
-            if entry.role != crate::layout_ordinals::LayoutRole::ClassFamily
-                || entry.band != 0
-                || entry.proto_kind != 0
-            {
-                return None;
+
+    fn describes(&self, layouts: &Arc<ProgramLayouts>) -> bool {
+        std::ptr::eq(self.layouts.as_ptr(), Arc::as_ptr(layouts))
+            && std::ptr::eq(
+                self.finals.as_ptr(),
+                Arc::as_ptr(&crate::codegen::static_shape_ids::final_ids()),
+            )
+            && Arc::ptr_eq(&self.plan, &crate::layout_ordinals::current_index())
+    }
+
+    fn words(&self, layouts: &ProgramLayouts, property: &str) -> Arc<[StaticWord]> {
+        if let Some(words) = self.words.borrow().get(property) {
+            return words.clone();
+        }
+        let mut rows: Vec<StaticWord> = Vec::new();
+        for key in self.families.get(property).into_iter().flatten() {
+            let fam = &layouts.families[key];
+            let symbol = format!("perry_layout_class_{}", fam.class_id);
+            rows.extend(crate::layout_ordinals::family_rows(&symbol));
+            for i in 0..fam.variants.len() {
+                rows.extend(crate::layout_ordinals::family_rows(&format!(
+                    "{symbol}_v{i}"
+                )));
             }
-            match &entry.key {
-                crate::layout_ordinals::LayoutKey::Descriptor { symbol, .. }
-                    if symbols.contains(symbol) =>
-                {
-                    Some(entry.word())
-                }
-                _ => None,
-            }
-        })
-        .collect()
+        }
+        // In plan order.
+        crate::layout_ordinals::sort_by_number(&mut rows, |word| *word);
+        rows.dedup();
+        let words: Arc<[StaticWord]> = rows.into();
+        self.words
+            .borrow_mut()
+            .insert(property.to_string(), words.clone());
+        words
+    }
+}
+
+/// The layout words of every family instance whose emitted method index
+/// contains `property`, in plan order.
+pub(crate) fn family_words(layouts: &Arc<ProgramLayouts>, property: &str) -> Arc<[StaticWord]> {
+    thread_local! {
+        static CURRENT: RefCell<Option<FamilyMethods>> = const { RefCell::new(None) };
+    }
+    CURRENT.with(|current| {
+        let mut current = current.borrow_mut();
+        if !current.as_ref().is_some_and(|c| c.describes(layouts)) {
+            *current = Some(FamilyMethods::new(layouts));
+        }
+        current.as_ref().unwrap().words(layouts, property)
+    })
 }
 
 pub(super) fn emit(
@@ -99,13 +157,24 @@ pub(super) fn emit(
     let mut entries = vec!["{ ptr, ptr, i32, i32 } zeroinitializer".to_string(); cap];
     for (i, (name, a, chain, slot)) in methods.iter().enumerate() {
         let g = format!("perry_family_method_guards_{}_{}", fam.class_id, i);
+        let chain: Vec<(u32, StaticWord)> = chain
+            .iter()
+            .map(|(cid, identity)| (*cid, crate::layout_ordinals::static_word(*identity)))
+            .collect();
         let items = chain
             .iter()
-            .map(|(cid, word)| format!("{{ i32, i32 }} {{ i32 {cid}, i32 {word} }}"))
+            .enumerate()
+            .map(|(at, (cid, word))| {
+                let word = word.field(&g, 8 * at as u64 + 4);
+                format!("{{ i32, i32 }} {{ i32 {cid}, i32 {word} }}")
+            })
             .collect::<Vec<_>>()
             .join(", ");
+        let kind = chain
+            .first()
+            .map_or("constant", |(_, word)| word.data_kind());
         llmod.add_raw_global(format!(
-            "@{g} = private constant [{} x {{ i32, i32 }}] [{items}], align 4",
+            "@{g} = private {kind} [{} x {{ i32, i32 }}] [{items}], align 4",
             chain.len()
         ));
         let mut at = atom_hash(name) as usize & (cap - 1);
@@ -164,6 +233,9 @@ mod tests {
         }
     }
     fn table(own: &[&str], complete_leaf: bool) -> String {
+        table_naming(own, complete_leaf, false)
+    }
+    fn table_naming(own: &[&str], complete_leaf: bool, word_cells: bool) -> String {
         let mut shapes = vec![(
             prototype(
                 700,
@@ -200,7 +272,7 @@ mod tests {
             proto_kind: u8::from(symbol.ends_with("_v1")),
             role: crate::layout_ordinals::LayoutRole::ClassFamily,
         });
-        let plan = crate::ProgramLayoutOrdinals::assign(
+        let mut plan = crate::ProgramLayoutOrdinals::assign(
             crate::layout_ordinals::native_inputs(),
             shapes
                 .iter()
@@ -208,6 +280,7 @@ mod tests {
                 .chain(descriptors),
         )
         .unwrap();
+        plan.word_cells = word_cells;
         crate::layout_ordinals::begin_module("test", std::sync::Arc::new(plan), false);
         crate::codegen::static_shape_ids::set_module_static_ids(
             "test",
@@ -255,17 +328,27 @@ mod tests {
         let mut unrelated = family.clone();
         unrelated.class_id = 702; // no complete prototype for this family
         layouts.families.insert(702, unrelated);
-        for property in ["m", "own", "blocked", "missing"] {
+        let layouts = Arc::new(layouts);
+        for property in ["m", "own", "blocked", "missing", "m"] {
             let words = family_words(&layouts, property);
             let expected = match property {
                 "m" | "own" if complete_leaf && !own.contains(&property) => 2,
                 _ => 0,
             };
             assert_eq!(words.len(), expected, "{property}: own/accessor shadows, incomplete holders and unrelated families must be excluded");
+            let mut spelled: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+            spelled.sort();
+            if word_cells && expected != 0 {
+                let cell = "%perry.word.i32.perry_layout_word_perry_layout_class_701";
+                assert_eq!(spelled, [cell.to_string(), format!("{cell}_v0")]);
+            } else {
+                assert!(spelled.iter().all(|word| word.parse::<u32>().is_ok()));
+            }
         }
         let mut module = LlModule::new("x86_64-unknown-linux-gnu");
         let mut strings = StringPool::new();
         let pointer = emit(&mut module, &mut strings, &mut BTreeMap::new(), &family);
+        crate::layout_ordinals::word_cells::finish_module(&mut module, "test");
         let ir = module.to_ir();
         crate::codegen::static_shape_ids::set_module_static_ids(
             "test",
@@ -303,6 +386,40 @@ mod tests {
             "an accessor blocks the parent's same-name method"
         );
         assert!(!ir.starts_with("null"));
+    }
+    /// In a build with word cells every word of the guard tables starts
+    /// unfixed and is listed with its holder's cell.
+    #[test]
+    fn family_method_guards_list_every_word_with_its_cell() {
+        let ir = table_naming(&[], true, true);
+        let unfixed = perry_abi::LAYOUT_WORD_UNFIXED;
+        let mut fields = 0;
+        for line in ir
+            .lines()
+            .filter(|line| line.starts_with("@perry_family_method_guards_"))
+        {
+            let global = &line[1..line.find(' ').unwrap()];
+            assert!(line.contains(" = private global ["), "{line}");
+            let holders: Vec<&str> = line
+                .split("{ i32, i32 } { i32 ")
+                .skip(1)
+                .map(|item| item.split(" }").next().unwrap())
+                .collect();
+            for (at, holder) in holders.into_iter().enumerate() {
+                let (cid, word) = holder.split_once(", i32 ").unwrap();
+                assert_eq!(word, unfixed.to_string(), "{line}");
+                // Prototype 700 has identity 100000, 701 has 100001.
+                let row = format!(
+                    "{{ ptr getelementptr (i8, ptr @{global}, i64 {}), ptr @perry_layout_word_{} }}",
+                    8 * at + 4,
+                    cid.parse::<u32>().unwrap() + 99300
+                );
+                assert_eq!(ir.matches(&row).count(), 1, "{row}\n{ir}");
+                fields += 1;
+            }
+        }
+        assert!(fields >= 2, "{ir}");
+        assert_eq!(ir.matches("{ ptr getelementptr (i8, ").count(), fields);
     }
     #[test]
     fn own_layout_keys_and_incomplete_chains_cannot_bind_inherited_methods() {

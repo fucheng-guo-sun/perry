@@ -38,12 +38,14 @@
 //! for an instance only when the instance's class id, its runtime parent and
 //! its prototype identity are the ones the layout was built for.
 
+use crate::read_log::{hash_of, id_key, name_key, IdSet, Query, Table};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use perry_hir::{Class, ClassFieldOrigin, Expr, Module as HirModule, Stmt};
 
 #[path = "layout_families/literal.rs"]
 mod literal;
+pub(crate) use late::ReceiverGroups;
 pub use literal::FactsLate;
 
 /// One key of a family layout. Only a [`FamilyKey::Name`] is a property: it
@@ -251,21 +253,21 @@ fn variant_slots(
 pub struct ProgramLayouts {
     /// Structurally run-once, closed-world evaluated declarations. Compile
     /// facts only; generated code adds no flag, table or observation state.
-    pub run_once_evaluated: BTreeSet<u32>,
+    pub run_once_evaluated: IdSet<5>,
     /// Templates some module evaluates per expression (`ClassExprFresh`).
-    pub fresh_templates: BTreeSet<u32>,
+    pub fresh_templates: IdSet<6>,
     /// By class id.
-    pub families: BTreeMap<u32, FamilyLayout>,
+    pub families: Table<u32, FamilyLayout, 0>,
     /// Literal prototype identity and source-ordered base slots; compile facts only.
-    pub literal_families: BTreeSet<u32>,
+    pub literal_families: IdSet<1>,
     /// Every object-literal class (`Class::is_literal_shape`) by id: its keys
     /// in source order, which are the slots its instances are born with. A
     /// module that receives such an object and does not declare the class has
     /// its layout here.
-    pub literal_keys: BTreeMap<u32, Vec<String>>,
+    pub literal_keys: Table<u32, Vec<String>, 2>,
     /// Inlined anonymous classes share global descriptor symbols; only their
     /// first module (`HirModule::name`) defines them.
-    pub family_owner: BTreeMap<u32, String>,
+    pub family_owner: Table<u32, String, 3>,
     /// Classes not admitted, counted once each by the first failed proof.
     pub refused: BTreeMap<String, u32>,
     pub digest: u64,
@@ -273,7 +275,7 @@ pub struct ProgramLayouts {
     pub key_total: u32,
     pub slot_total: u32,
     /// Coloured key -> (mask bit, slot).
-    pub colored: BTreeMap<String, (u32, u32)>,
+    pub colored: Colours,
     /// Mask words a record carries (0 when nothing is coloured).
     pub mask_words: u32,
     /// Candidate layouts and keys read (colouring census).
@@ -287,6 +289,7 @@ pub struct ProgramLayouts {
     /// Creation-split layouts over all families, and their slots.
     pub variant_total: u32,
     pub variant_slot_total: u32,
+    key_owners: KeyOwnersOnce,
 }
 
 impl ProgramLayouts {
@@ -2117,7 +2120,7 @@ fn layouts_of(
     mut variants: HashMap<u32, (u32, Vec<(f64, Vec<FamilyKey>)>)>,
     mut layouts: ProgramLayouts,
 ) -> ProgramLayouts {
-    let slots = assign_slots(&raw, &layouts.colored);
+    let slots = assign_slots(&raw, layouts.colored.unnoted());
     for ((class_id, parent_class_id, keys, own), slots) in raw.into_iter().zip(slots) {
         let slot_count = keys.len() as u32;
         layouts.key_total += keys.len() as u32;
@@ -2144,7 +2147,7 @@ fn layouts_of(
         let split: Vec<FamilyVariant> = split
             .into_iter()
             .map(|(k, vkeys)| {
-                let vslots = variant_slots(&vkeys, own, &keys, &layouts.colored);
+                let vslots = variant_slots(&vkeys, own, &keys, layouts.colored.unnoted());
                 layouts.variant_total += 1;
                 layouts.variant_slot_total += vkeys.len() as u32;
                 if explain() {
@@ -2191,8 +2194,19 @@ fn layouts_of(
 }
 
 /// Compile-time candidates only; each emitted read checks its current shape.
-pub(crate) fn receiver_candidates(hir: &HirModule, layouts: &ProgramLayouts) -> BTreeMap<u32, u32> {
-    late::receiver_candidates(hir, layouts)
+pub(crate) fn receiver_groups(hir: &HirModule, layouts: &ProgramLayouts) -> ReceiverGroups {
+    ReceiverGroups::of(hir, layouts)
+}
+
+/// The owners of every family's constructor keys, collected at the first
+/// question. A copy of the layouts can be changed, so it collects its own.
+#[derive(Debug, Default)]
+struct KeyOwnersOnce(std::sync::OnceLock<late::KeyOwners>);
+
+impl Clone for KeyOwnersOnce {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// The program's families and colouring over every module's final HIR.
@@ -2337,7 +2351,7 @@ pub fn compute_image_with_facts<'a>(
     }
     literal::finish(&mut layouts, &literal_ids);
     literal::record_keys(&mut layouts, literal_keys);
-    layouts.fresh_templates = fresh_template_ids(modules.iter().copied());
+    layouts.fresh_templates = fresh_template_ids(modules.iter().copied()).into();
     layouts.late_total = late as u32;
     layouts.refused = refused;
     // A module body is once per record; exposing the CommonJS loader/cache
@@ -2421,10 +2435,9 @@ pub fn compute_image_with_facts<'a>(
         for class in &module.classes {
             if let Some(family) = layouts.families.get_mut(&class.id) {
                 family.born_with_keys = crate::lower_call::new_alloc::keys_defined_at_birth(class);
-                layouts
-                    .family_owner
-                    .entry(class.id)
-                    .or_insert_with(|| module.name.clone());
+                if !layouts.family_owner.unnoted().contains_key(&class.id) {
+                    layouts.family_owner.insert(class.id, module.name.clone());
+                }
             }
         }
     }
@@ -2455,7 +2468,80 @@ mod admission_tests;
 #[path = "layout_families/tests.rs"]
 mod tests;
 
+/// The program's key colouring: key -> (mask bit, slot).
+pub type Colours = Table<String, (u32, u32), 4>;
+
 impl ProgramLayouts {
+    /// The families whose parent chain reaches `class_id`, by class id.
+    pub(crate) fn descending_from(&self, class_id: u32) -> Vec<&FamilyLayout> {
+        let found = self.find_descending(class_id);
+        crate::read_log::note(|| Query::Descending(class_id), || hash_of(&found));
+        found
+    }
+
+    fn find_descending(&self, class_id: u32) -> Vec<&FamilyLayout> {
+        let families = self.families.unnoted();
+        let descends = |mut id: u32| {
+            for _ in 0..64 {
+                if id == class_id {
+                    return true;
+                }
+                match families.get(&id) {
+                    Some(f) if f.parent_class_id != 0 => id = f.parent_class_id,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        families.values().filter(|f| descends(f.class_id)).collect()
+    }
+
+    /// The one literal family a local may hold objects of, given the property
+    /// keys used through it and the classes it is known to be created from.
+    pub(crate) fn literal_family_of(
+        &self,
+        keys: &BTreeSet<String>,
+        classes: &BTreeSet<u32>,
+    ) -> Option<u32> {
+        let found = self.find_literal_family(keys, classes);
+        crate::read_log::note(
+            || Query::LiteralFamily {
+                keys: keys.clone(),
+                classes: classes.clone(),
+            },
+            || hash_of(&found),
+        );
+        found
+    }
+
+    fn find_literal_family(&self, keys: &BTreeSet<String>, classes: &BTreeSet<u32>) -> Option<u32> {
+        let families = self.families.unnoted();
+        self.key_owners
+            .0
+            .get_or_init(|| late::KeyOwners::of_layouts(families.values()))
+            .only_family(keys, classes)
+            .filter(|class| self.literal_families.unnoted_contains(class))
+    }
+
+    /// The layouts' answer to a question a module noted
+    /// ([`crate::read_log`]); `None`: not a question to them.
+    pub(crate) fn answer(&self, query: &Query) -> Option<u64> {
+        if let Query::Descending(class_id) = query {
+            return Some(hash_of(&self.find_descending(*class_id)));
+        }
+        if let Query::LiteralFamily { keys, classes } = query {
+            return Some(hash_of(&self.find_literal_family(keys, classes)));
+        }
+        self.families
+            .answer(query, id_key)
+            .or_else(|| self.literal_families.answer_noted(query))
+            .or_else(|| self.literal_keys.answer(query, id_key))
+            .or_else(|| self.family_owner.answer(query, id_key))
+            .or_else(|| self.colored.answer(query, name_key))
+            .or_else(|| self.run_once_evaluated.answer_noted(query))
+            .or_else(|| self.fresh_templates.answer_noted(query))
+    }
+
     /// The header form predicted for the objects this record describes (`HeaderForm`:
     /// every ordinary object has the meta word today). Sites take their slot base
     /// from here, never from the type byte.

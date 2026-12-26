@@ -170,7 +170,7 @@ pub use program_facts_view::{
     FactsElemRep, FactsElementRead, FactsEnc, FactsField, FactsFieldReadCall, FactsIndexedOwner,
     FactsNumericExpr, FactsNumericFunction, FactsRecRep, FactsRecordBirth, FactsRecordFn,
     FactsRecordLanes, FactsRecordLayout, FactsRecv, FactsRep, FactsResume, FactsSignature,
-    ProgramFactsView,
+    FactsTable, ProgramFactsView,
 };
 #[cfg(test)]
 mod ordinary_param_guard_tests;
@@ -192,9 +192,9 @@ pub(crate) mod static_private_class;
 pub(crate) mod static_prototype;
 pub(crate) mod static_shape_ids;
 pub use static_shape_ids::{
-    assign_static_shape_ids, decode_static_seed, encode_static_seed, take_module_static_seeds,
-    BirthProto, BirthShape, ConstFnBirth, DefinedClassShape, ModuleBirth, ProgramClassShapeIds,
-    TypedMasks, STATIC_SEED_FORMAT,
+    assign_sparse_static_shape_ids, assign_static_shape_ids, decode_static_seed,
+    encode_static_seed, take_module_static_seeds, BirthProto, BirthShape, ConstFnBirth,
+    DefinedClassShape, ModuleBirth, ProgramClassShapeIds, TypedMasks, STATIC_SEED_FORMAT,
 };
 pub(crate) use static_shape_ids::{
     compatible_final_layout_words, compatible_final_layouts, key_may_be_constfn_at,
@@ -243,7 +243,7 @@ pub use opts::{
     ImportedObjectLiteral, ImportedObjectLiteralMethod, NamespaceEntry, NamespaceEntryKind,
     ObjectLiteralMethodCandidate, UnlistedField,
 };
-pub(crate) use opts::{CrossModuleCtx, ImportedCtor};
+pub(crate) use opts::{CrossModuleCtx, ImportedCtor, PerformanceClock, StdioUnlinked};
 pub(crate) use param_guard::scalar_descriptor_rep;
 pub(crate) use spec_abi::{
     is_spec_entry, spec_abi_enabled, spec_entry_name, spec_function_name, SpecDispatch, SpecFnPlan,
@@ -304,7 +304,7 @@ mod module_compile;
 pub use module_compile::{compile_module, compile_module_owned, module_birth_shapes};
 
 fn ensure_layout_plan(hir: &HirModule, opts: &mut CompileOptions) -> Result<()> {
-    if !opts.program_layout_ordinals.entries.is_empty() {
+    if crate::layout_ordinals::plan_supplied(&opts.program_layout_ordinals) {
         return Ok(());
     }
     let births = module_birth_shapes(hir, opts.clone())?;
@@ -464,7 +464,7 @@ fn lower_module(
         llmod.add_metadata_line("!perry.no_workers = !{!0}".to_string());
     }
     llmod.set_gc_effects(std::sync::Arc::clone(&opts.gc_effects));
-    runtime_decls::declare_phase1(&mut llmod);
+    runtime_decls::install(&mut llmod);
 
     // Derive a per-module symbol prefix from the HIR module name:
     //
@@ -774,7 +774,11 @@ fn lower_module(
     module_dispatch_facts.install_imported_return_shapes(imported_return_shapes);
     module_dispatch_facts.install_array_record_protocol_dead(
         crate::expr::array_iteration_facts(&opts.program_facts.elision) == 0
-            && opts.program_facts.elision.array_iterator_close_unwritten,
+            && opts
+                .program_facts
+                .elision
+                .array_iterator_close_unwritten
+                .get(),
     );
     let method_abi_routes::MethodAbiRoutes {
         typed_f64_methods,
@@ -979,7 +983,9 @@ fn lower_module(
         if let Some(id) = requested.filter(|_| !collect_births) {
             crate::layout_ordinals::emit_request(&mut llmod, id);
             let word = crate::layout_ordinals::static_word(id);
-            llmod.add_raw_global(format!("@{shape_global} = constant i32 {word}, align 4"));
+            let kind = word.data_kind();
+            let value = word.field(&shape_global, 0);
+            llmod.add_raw_global(format!("@{shape_global} = {kind} i32 {value}, align 4"));
             if let Some(&(cid, packed, live)) = class_header_image_inits.get(keys) {
                 let birth = static_shape_ids::static_birth_content(keys).expect("static content");
                 let deferred = !matches!(birth.proto, BirthProto::Literal)
@@ -994,9 +1000,11 @@ fn lower_module(
                     word
                 };
                 let image = crate::typed_shape::header_image_global_name_from_keys_global(keys);
-                let header = u64::from(cid) | (u64::from(image_word) << 32);
+                // The word is the high half of the second element.
+                let kind = image_word.data_kind();
+                let header = u64::from(cid) | (u64::from(image_word.field(&image, 12)) << 32);
                 llmod.add_raw_global(format!(
-                    "@{image} = internal constant <2 x i64> <i64 {packed}, i64 {header}>, align 8"
+                    "@{image} = internal {kind} <2 x i64> <i64 {packed}, i64 {header}>, align 8"
                 ));
             }
         } else {
@@ -1122,7 +1130,7 @@ fn lower_module(
         wpfacts: opts.program_facts.elision.clone(),
         capture_type_proofs: Default::default(),
         program_layouts: Arc::clone(&opts.program_layouts),
-        receiver_families: Arc::new(crate::layout_families::receiver_candidates(
+        receiver_families: Arc::new(crate::layout_families::receiver_groups(
             hir,
             &opts.program_layouts,
         )),
@@ -2162,6 +2170,7 @@ fn lower_module(
     llmod.reclaim_completed_functions_since(&mut reclaimed_functions)?;
     llmod.prune_private_capabilities(&accessor_bodies);
     llmod.emit_fn_infos(constfn_body_metadata);
+    crate::layout_ordinals::word_cells::finish_module(&mut llmod, &module_prefix);
 
     // Emit the buffer alias-scope metadata once per module, covering every
     // scope id allocated across compile_function / compile_closure /

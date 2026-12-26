@@ -27,6 +27,7 @@ pub(super) struct ModuleOptionsEnv<'a> {
     pub(super) class_proven_this_tower_methods: &'a HashMap<usize, Vec<String>>,
     pub(super) compiled_features: &'a Vec<String>,
     pub(super) ctx: &'a CompilationContext,
+    pub(super) edges: super::super::resolve::edges::Edges<'a>,
     pub(super) deferred_namespace_export_targets: &'a HashMap<(String, String), PathBuf>,
     pub(super) deferred_readiness: &'a HashMap<PathBuf, Vec<String>>,
     pub(super) disable_buffer_fast_path: bool,
@@ -63,6 +64,8 @@ pub(super) struct ModuleOptionsEnv<'a> {
         )>,
     >,
     pub(super) js_module_specifiers: &'a Vec<String>,
+    /// Empty when no module of the program has top-level await.
+    pub(super) modules_reaching_tla: &'a HashSet<PathBuf>,
     pub(super) namespace_reexport_targets: &'a HashMap<String, BTreeMap<String, PathBuf>>,
     pub(super) native_module_paths_by_prefix: &'a HashMap<String, PathBuf>,
     pub(super) native_provider_installs: &'a Vec<String>,
@@ -184,10 +187,8 @@ pub(super) fn prepare_all(
                     super::super::program_facts::view_for(&program_facts, path, &accessor_symbol);
                 opts.program_facts.dynamic_code_reach =
                     ctx.patched_builtins.dynamic_code_reach.clone();
-                std::sync::Arc::make_mut(&mut opts.program_facts.elision).dynamic_code_reach =
-                    ctx.patched_builtins.dynamic_code_reach.clone();
                 std::sync::Arc::make_mut(&mut opts.program_facts.elision).namespace_pair_arms =
-                    ctx.patched_builtins.namespace_pairs_by_verdict();
+                    ctx.patched_builtins.namespace_pairs_by_verdict().into();
                 opts.program_layouts = std::sync::Arc::clone(&program_layouts);
                 if opts.is_entry_module {
                     opts.program_facts.realm_reach = Some(std::sync::Arc::clone(&realm_reach));
@@ -197,7 +198,7 @@ pub(super) fn prepare_all(
                 // evaluated at build time can call entry code.
                 if !opts.is_entry_module || *entry_is_imported.get_or_init(|| imports(ctx, path)) {
                     let facts = std::sync::Arc::make_mut(&mut opts.program_facts.elision);
-                    for owner in facts.indexed_owners.values_mut() {
+                    for owner in facts.indexed_owners.rows_mut().values_mut() {
                         owner.entry_born = false;
                     }
                 }

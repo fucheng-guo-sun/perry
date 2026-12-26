@@ -11,6 +11,7 @@ mod analysis;
 #[cfg(test)]
 mod argument_order_tests;
 mod call_inliner;
+mod candidates;
 mod clamp;
 mod closure_analysis;
 mod cross_module;
@@ -21,13 +22,18 @@ mod factory_specialize;
 mod imul;
 mod loop_helper;
 pub(crate) use loop_helper::Copies as LoopHelperCopies;
-pub use loop_helper::{program_growth, set_frames_named, set_program_growth, ProgramGrowth};
+pub use loop_helper::{
+    program_growth, set_frames_named, set_program_growth, GrowthStep, ProgramGrowth,
+};
 mod numeric_loop;
 mod operand_order;
 mod substitute;
 mod super_detect;
 // Public re-exports (explicit named — globs don't propagate transitively
 // through `pub(crate) use crate::inline::*` consumers).
+pub use candidates::{
+    FunctionCandidate, FunctionCandidates, MethodCandidate, RequiredExternImport,
+};
 pub use cross_module::{
     gather_cross_module_anon_classes, gather_cross_module_functions, gather_cross_module_methods,
     gather_cross_module_methods_with_extern_imports, is_cross_module_safe,
@@ -70,47 +76,6 @@ use std::collections::{HashMap, HashSet};
 /// Maximum number of statements for a function to be considered for inlining
 pub(crate) const MAX_INLINE_STMTS: usize = 10;
 
-/// Information about a method that can be inlined
-#[derive(Clone, Debug)]
-pub struct MethodCandidate {
-    pub func: Function,
-    /// The index of the `this` parameter (if present)
-    pub this_param_id: Option<LocalId>,
-    /// True only when a direct prototype-method inline preserves normal
-    /// property lookup for this method name. Instance fields, computed fields,
-    /// and accessors can all shadow `obj.method` before the prototype method.
-    pub method_lookup_safe: bool,
-    /// Imports referenced by this method, installed only when a call site
-    /// actually inlines it (#11244).
-    pub required_extern_imports: Vec<(String, ImportOrigin)>,
-}
-
-/// One named import used by a cross-module function candidate.
-///
-/// Keeping both names matters for aliased imports: the candidate body refers
-/// to `local`, while a destination module must import `imported` from the
-/// resolved source module (possibly under a fresh collision-free alias).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RequiredExternImport {
-    pub local: String,
-    pub imported: String,
-    pub origin: ImportOrigin,
-}
-/// A small exported function plus the bounded same-module helper graph it
-/// needs. The graph is localized into an importing module under fresh IDs,
-/// which gives the ordinary inliner a valid fallback call if a particular
-/// call site cannot be expanded.
-#[derive(Clone, Debug)]
-pub struct FunctionCandidate {
-    pub source_module: String,
-    pub native_function_kinds: HashMap<FuncId, u32>,
-    pub native_function_sources: HashMap<FuncId, perry_hir::NativeFunctionSource>,
-    pub source_texts: HashMap<FuncId, perry_hir::FunctionSourceMetadata>,
-    pub root_id: FuncId,
-    pub functions: Vec<Function>,
-    pub required_extern_imports: Vec<RequiredExternImport>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExactReceiverFact {
     pub(crate) class_name: String,
@@ -135,14 +100,15 @@ pub fn inline_functions(
     extra_class_fields: &HashMap<(String, String), String>,
     extra_anon_classes: &HashMap<String, &Class>,
 ) {
-    let mut next_class_id = module.classes.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+    let last = module.classes.iter().map(|c| c.id).max().unwrap_or(0);
+    let class_ids = perry_hir::ClassIds::sequential(last + 1);
     inline_functions_with_class_ids(
         module,
         extra_methods,
         extra_functions,
         extra_class_fields,
         extra_anon_classes,
-        &mut next_class_id,
+        &class_ids,
         true,
     );
 }
@@ -155,12 +121,13 @@ pub fn inline_functions(
 pub fn inline_functions_with_class_ids(
     module: &mut Module,
     extra_methods: &HashMap<(String, String), MethodCandidate>,
-    extra_functions: &HashMap<(String, String), FunctionCandidate>,
+    extra_functions: &dyn FunctionCandidates,
     extra_class_fields: &HashMap<(String, String), String>,
     extra_anon_classes: &HashMap<String, &Class>,
-    next_class_id: &mut u32,
+    class_ids: &perry_hir::ClassIds,
     inline_calls: bool,
 ) {
+    let class_ids = &class_ids.in_module(&module.name);
     cross_module::localize_cross_module_functions(module, extra_functions);
     let first_fresh_id = find_max_local_id_in_module(module).saturating_add(1);
     let span_remaps = crate::source_spans::RemapSession::start(first_fresh_id);
@@ -171,7 +138,7 @@ pub fn inline_functions_with_class_ids(
         extra_methods,
         extra_class_fields,
         extra_anon_classes,
-        next_class_id,
+        class_ids,
         &mut positions,
         inline_calls,
     );
@@ -318,7 +285,7 @@ fn inline_functions_inner(
     extra_methods: &HashMap<(String, String), MethodCandidate>,
     extra_class_fields: &HashMap<(String, String), String>,
     extra_anon_classes: &HashMap<String, &Class>,
-    next_class_id: &mut u32,
+    class_ids: &perry_hir::ModuleClassIds,
     positions: &mut ForeignPositions,
     inline_calls: bool,
 ) {
@@ -471,10 +438,7 @@ fn inline_functions_inner(
             }
             if let Some(src_cls) = extra_anon_classes.get(&name) {
                 let mut cloned = (**src_cls).clone();
-                cloned.id = *next_class_id;
-                *next_class_id = next_class_id
-                    .checked_add(1)
-                    .expect("class identity overflow");
+                cloned.id = class_ids.fresh(&cloned.name);
                 let frame_ids = frame_ids
                     .get_or_insert_with(|| perry_hir::lexical_frames::FrameIds::new(module));
                 perry_hir::lexical_frames::relocated_class(&mut cloned, frame_ids);
@@ -514,7 +478,7 @@ fn inline_functions_inner(
     // The standalone `new Cls()` then works with no args because Cls is now
     // bound to a class with no captures left to bind.
     //
-    factory_specialize::specialize_captured_class_factories(module, next_class_id);
+    factory_specialize::specialize_captured_class_factories(module, class_ids);
 
     // #10455: same-module call sites above are cloned per call site;
     // an EXPORTED factory also needs real per-evaluation identity for
@@ -1333,14 +1297,14 @@ mod tests {
         extra_anon_classes.insert("__AnonShape_bbb".to_string(), &anon_bbb);
         extra_anon_classes.insert("__AnonShape_aaa".to_string(), &anon_aaa);
 
-        let mut next_class_id = 91;
+        let class_ids = perry_hir::ClassIds::sequential(91);
         inline_functions_with_class_ids(
             &mut module,
             &extra_methods,
-            &HashMap::new(),
+            &HashMap::<(String, String), FunctionCandidate>::new(),
             &HashMap::new(),
             &extra_anon_classes,
-            &mut next_class_id,
+            &class_ids,
             true,
         );
 
@@ -1350,7 +1314,7 @@ mod tests {
             module.classes.iter().map(|c| c.id).collect::<Vec<_>>(),
             vec![91, 92]
         );
-        assert_eq!(next_class_id, 93);
+        assert_eq!(class_ids.given_since(0), [91, 92]);
         assert_eq!(
             (anon_aaa.id, anon_bbb.id),
             (1, 2),
@@ -1360,10 +1324,10 @@ mod tests {
         inline_functions_with_class_ids(
             &mut second,
             &extra_methods,
-            &HashMap::new(),
+            &HashMap::<(String, String), FunctionCandidate>::new(),
             &HashMap::new(),
             &extra_anon_classes,
-            &mut next_class_id,
+            &class_ids,
             true,
         );
         assert_eq!(
@@ -1412,17 +1376,18 @@ mod tests {
             });
             module
         }
-        let mut next = 91;
+        let class_ids = perry_hir::ClassIds::sequential(91);
         for expected in [91, 92] {
             let mut module = fixture();
-            factory_specialize::specialize_captured_class_factories(&mut module, &mut next);
+            let ids = class_ids.in_module(&module.name);
+            factory_specialize::specialize_captured_class_factories(&mut module, &ids);
             assert_eq!(module.classes.len(), 3, "factory specialization must run");
             let specialized = module.classes.last().unwrap();
             assert_eq!(specialized.id, expected);
             assert_eq!(specialized.extends, Some(2));
             assert_eq!(specialized.extends_name.as_deref(), Some("Base"));
         }
-        assert_eq!(next, 93);
+        assert_eq!(class_ids.given_since(0), [91, 92]);
     }
 
     #[test]
@@ -1535,7 +1500,7 @@ mod tests {
         // A path import of the same file cannot supply a package's manifest.
         let mut package_source = source.clone();
         package_source.imports[0].source = "predicate-lib".into();
-        let package_candidates = gather_cross_module_functions(&package_source)
+        let package_candidates: HashMap<_, _> = gather_cross_module_functions(&package_source)
             .into_iter()
             .map(|(name, candidate)| (("/src/ops.ts".to_string(), name), candidate))
             .collect();
@@ -1965,9 +1930,9 @@ mod tests {
         root.name = "operation".to_string();
         let candidate = FunctionCandidate {
             source_module: "source".into(),
-            native_function_kinds: HashMap::new(),
-            native_function_sources: HashMap::new(),
-            source_texts: HashMap::new(),
+            native_function_kinds: Default::default(),
+            native_function_sources: Default::default(),
+            source_texts: Default::default(),
             root_id: 1,
             functions: vec![root],
             required_extern_imports: vec![RequiredExternImport {
@@ -2062,9 +2027,9 @@ mod tests {
         root.name = "operation".to_string();
         let candidate = FunctionCandidate {
             source_module: "source".into(),
-            native_function_kinds: HashMap::new(),
-            native_function_sources: HashMap::new(),
-            source_texts: HashMap::new(),
+            native_function_kinds: Default::default(),
+            native_function_sources: Default::default(),
+            source_texts: Default::default(),
             root_id: 1,
             functions: vec![root],
             required_extern_imports: vec![RequiredExternImport {

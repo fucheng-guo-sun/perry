@@ -1,34 +1,51 @@
-//! Files that start with `"use native"`: each gets an object file of its own,
-//! and the module regular files import only calls into that object.
+//! Files that start with `"use native"`: together they get one object file, and
+//! the modules regular files import only call into that object.
 
+use super::collect_modules::ModuleWalk;
 use super::types::CompilationContext;
 use anyhow::{anyhow, bail, Context, Result};
 use object::{Object, ObjectSymbol};
-use perry_api_manifest::NativeAbiType;
-use perry_hir::native_mode::{self, ir::Scalar, Import, Interface};
+use perry_api_manifest::{NativeAbiType, NativeHandleAbi, NativeHandleThreadAffinity};
+use perry_hir::native_mode::{self, ir::Scalar, EntryType, Library, SourceFile};
+use perry_parser::reads;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use swc_common::{BytePos, Span};
 
 pub(crate) type NativeFiles = BTreeMap<PathBuf, NativeFile>;
 
+#[derive(Clone)]
 pub(crate) struct NativeFile {
     /// The file as lowered, before the transforms for regular code.
     module: perry_hir::Module,
     prefix: String,
-    interface: Interface,
-    /// The functions regular code calls.
-    entries: Vec<Import>,
 }
 
-/// Native mode is not finished: without this variable a native file is only
-/// checked, and then compiled as regular TypeScript.
-fn is_enabled() -> bool {
-    std::env::var_os("PERRY_NATIVE_MODE").is_some_and(|value| value == "1")
+/// The digest of the files as lowered.
+pub(crate) fn digest(files: &NativeFiles) -> reads::Digest {
+    let files = files.iter().map(|(path, file)| {
+        let module = perry_hir::stable_hash::hash_module(&file.module);
+        (path, module, &file.prefix)
+    });
+    reads::digest_of(&files.collect::<Vec<_>>())
+}
+
+/// The LLVM triple native files are compiled for; `None` where they are compiled
+/// as regular TypeScript, which gives the same results.
+fn native_triple(target: Option<&str>) -> Option<String> {
+    let triple = match target {
+        Some(name) => perry_codegen::resolve_target_triple(name)?,
+        None => perry_codegen::linker::host_triple(),
+    };
+    let is_supported = ["arm64-", "aarch64-", "x86_64-"]
+        .iter()
+        .any(|arch| triple.starts_with(arch));
+    is_supported.then_some(triple)
 }
 
 /// An error with a source position, shown as a lowering error is.
 fn located(error: anyhow::Error, path: &Path) -> anyhow::Error {
-    let Ok(source) = std::fs::read_to_string(path) else {
+    let Ok(source) = reads::read_to_string(path) else {
         return error;
     };
     let name = path.to_string_lossy();
@@ -42,18 +59,28 @@ fn located(error: anyhow::Error, path: &Path) -> anyhow::Error {
 pub(crate) fn collect(
     path: &Path,
     module: &mut perry_hir::Module,
-    ctx: &mut CompilationContext,
+    ctx: &mut ModuleWalk<'_>,
+    target: Option<&str>,
 ) -> Result<()> {
     if module.native_mode.is_none() {
         return Ok(());
     }
-    if !is_enabled() {
+    if native_triple(target).is_none() {
+        perry_parser::say!(
+            "note: {} is compiled as regular TypeScript: there is no native mode for {} yet",
+            path.display(),
+            target.unwrap_or("this system")
+        );
         module.native_mode = None;
         return Ok(());
     }
     let mut prefix = perry_codegen::symbol_names::module_prefix(&module.name);
     let is_taken = |prefix: &str| {
-        let mut others = ctx.native_files.iter().filter(|(other, _)| *other != path);
+        let mut others = ctx
+            .view
+            .native_files()
+            .iter()
+            .filter(|(other, _)| *other != path);
         others.any(|(_, file)| file.prefix == prefix)
     };
     while is_taken(&prefix) {
@@ -61,23 +88,18 @@ pub(crate) fn collect(
     }
     let original = native_mode::native_module(module);
     let symbol = |name: &str| perry_codegen::native_mode::symbol(&prefix, name);
-    let interface =
-        native_mode::interface(&original, &symbol).map_err(|error| located(error, path))?;
-    let entries =
-        native_mode::call_native_object(module, &symbol).map_err(|error| located(error, path))?;
-    ctx.native_files.insert(
+    native_mode::call_native_object(module, &symbol).map_err(|error| located(error, path))?;
+    ctx.out.native_files.insert(
         path.to_path_buf(),
         NativeFile {
             module: original,
             prefix,
-            interface,
-            entries,
         },
     );
     Ok(())
 }
 
-fn abi_type(ty: Scalar) -> NativeAbiType {
+fn scalar_abi(ty: Scalar) -> NativeAbiType {
     match ty {
         Scalar::Bool => NativeAbiType::Bool,
         Scalar::U8 => NativeAbiType::U8,
@@ -90,74 +112,273 @@ fn abi_type(ty: Scalar) -> NativeAbiType {
         Scalar::I64 => NativeAbiType::BigI64,
         Scalar::F32 => NativeAbiType::F32,
         Scalar::F64 => NativeAbiType::F64,
+        _ => unreachable!("an entry names the class of an object or an array"),
+    }
+}
+
+/// The runtime's number for the typed array class with these elements.
+fn array_kind(element: Scalar) -> u8 {
+    match element {
+        Scalar::I8 => perry_hir::TYPED_ARRAY_KIND_INT8,
+        Scalar::U8 => perry_hir::TYPED_ARRAY_KIND_UINT8,
+        Scalar::I16 => perry_hir::TYPED_ARRAY_KIND_INT16,
+        Scalar::U16 => perry_hir::TYPED_ARRAY_KIND_UINT16,
+        Scalar::I32 => perry_hir::TYPED_ARRAY_KIND_INT32,
+        Scalar::U32 => perry_hir::TYPED_ARRAY_KIND_UINT32,
+        Scalar::F32 => perry_hir::TYPED_ARRAY_KIND_FLOAT32,
+        Scalar::F64 => perry_hir::TYPED_ARRAY_KIND_FLOAT64,
+        Scalar::I64 => perry_hir::TYPED_ARRAY_KIND_BIGINT64,
+        Scalar::U64 => perry_hir::TYPED_ARRAY_KIND_BIGUINT64,
+        _ => unreachable!("an array of numbers"),
+    }
+}
+
+/// Names the line and column of a position in this file.
+fn place_in(path: &Path) -> Box<dyn Fn(u32) -> String> {
+    let text = reads::read_to_string(path).unwrap_or_default();
+    let mut lines = vec![0];
+    lines.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    let folder = std::env::current_dir().ok();
+    let name = folder.and_then(|folder| path.strip_prefix(folder).ok().map(Path::to_path_buf));
+    let name = name.unwrap_or_else(|| path.to_path_buf());
+    Box::new(move |position| {
+        // The parser counts bytes from 1.
+        let at = (position as usize).saturating_sub(1);
+        let line = lines.partition_point(|start| *start <= at);
+        let column = at - lines[line - 1] + 1;
+        format!("{}:{line}:{column}", name.display())
+    })
+}
+
+fn sources(ctx: &CompilationContext) -> Vec<SourceFile<'_>> {
+    let file_of = |import: &perry_hir::Import| {
+        let target = Path::new(import.resolved_path.as_deref()?);
+        ctx.native_files.keys().position(|path| path == target)
+    };
+    ctx.native_files
+        .iter()
+        .map(|(path, file)| SourceFile {
+            module: &file.module,
+            symbol: Box::new(|name| perry_codegen::native_mode::symbol(&file.prefix, name)),
+            imports: file.module.imports.iter().map(file_of).collect(),
+            place: ctx.native_debug.then(|| place_in(path)),
+        })
+        .collect()
+}
+
+fn located_in(ctx: &CompilationContext, (file, error): native_mode::FileError) -> anyhow::Error {
+    match ctx.native_files.keys().nth(file) {
+        Some(path) => located(error, path),
+        None => error,
     }
 }
 
 /// How regular code calls the native functions of the program.
 pub(crate) fn signatures(
     ctx: &CompilationContext,
-) -> Vec<(String, Vec<NativeAbiType>, NativeAbiType)> {
-    let entries = ctx.native_files.values().flat_map(|file| &file.entries);
-    entries
+) -> Result<Vec<(String, Vec<NativeAbiType>, NativeAbiType)>> {
+    let entries = native_mode::entries(&sources(ctx)).map_err(|error| located_in(ctx, error))?;
+    let prefixes: Vec<&String> = ctx.native_files.values().map(|file| &file.prefix).collect();
+    let abi_type = |ty: &EntryType| match ty {
+        EntryType::Scalar(ty) => scalar_abi(*ty),
+        EntryType::Numbers { element, nullable } => NativeAbiType::NumberArray {
+            kind: array_kind(*element),
+            nullable: *nullable,
+        },
+        EntryType::Object {
+            file,
+            class,
+            nullable,
+        } => {
+            let mut abi = NativeHandleAbi::borrowed(Some(format!("{}.{class}", prefixes[*file])));
+            abi.nullable = *nullable;
+            abi.thread = NativeHandleThreadAffinity::Creator;
+            abi.debug_name = class.clone();
+            NativeAbiType::NativeObject(abi)
+        }
+    };
+    Ok(entries
+        .iter()
         .map(|entry| {
             (
                 entry.symbol.clone(),
-                entry.params.iter().map(|ty| abi_type(*ty)).collect(),
-                entry.result.map_or(NativeAbiType::Void, abi_type),
+                entry.params.iter().map(abi_type).collect(),
+                entry.result.as_ref().map_or(NativeAbiType::Void, abi_type),
             )
         })
-        .collect()
+        .collect())
 }
 
-/// Compiles every native file and returns its object files.
-pub(crate) fn write_objects(
+/// What the native files of a program are compiled to.
+pub(crate) struct Compiled {
+    pub object: Vec<u8>,
+    /// The functions a C library exports.
+    pub functions: Vec<String>,
+    /// The C header of a library.
+    pub header: Option<String>,
+}
+
+/// Compiles the native files, to a C library if `library` says which.
+fn compile(
+    ctx: &CompilationContext,
+    target: Option<&str>,
+    library: Option<&Library<'_>>,
+) -> Result<Compiled> {
+    let triple = native_triple(target).context("native files for a system without native mode")?;
+    if ctx.native_debug && triple.contains("windows") {
+        bail!("--native-debug is not available for Windows yet");
+    }
+    let module = native_mode::lower_program(&sources(ctx), library)
+        .map_err(|error| located_in(ctx, error))?;
+    let ir = perry_codegen::native_mode::emit(&module, &triple);
+    let object =
+        perry_codegen::linker::compile_native_mode_object(ir, target.and(Some(triple.as_str())))
+            .context("compiling the native files")?;
+    check_symbols(&object, ctx.native_debug)?;
+    let c_functions = module.functions.into_iter().filter(|f| f.is_c_function);
+    Ok(Compiled {
+        object,
+        functions: c_functions.map(|f| f.symbol).collect(),
+        header: module.header,
+    })
+}
+
+/// Compiles the native files and returns their object file, if there are any.
+pub(crate) fn write_object(
     ctx: &CompilationContext,
     target: Option<&str>,
     directory: &Path,
-) -> Result<Vec<PathBuf>> {
-    let mut objects = Vec::new();
-    for (path, file) in &ctx.native_files {
-        let triple = target
-            .map(str::to_string)
-            .unwrap_or_else(perry_codegen::linker::host_triple);
-        let is_supported = ["arm64-", "aarch64-", "x86_64-"]
-            .iter()
-            .any(|arch| triple.starts_with(arch));
-        if !is_supported {
-            bail!(
-                "{}: a native file cannot be compiled for {triple} yet",
-                path.display()
-            );
-        }
-        let resolve = |import: &perry_hir::Import| {
-            let target = import.resolved_path.as_deref()?;
-            let file = ctx.native_files.get(Path::new(target))?;
-            Some(&file.interface)
-        };
-        let module = native_mode::lower_module(&file.module, &resolve)
-            .map_err(|error| located(error, path))?;
-        let ir = perry_codegen::native_mode::emit(&module, &file.prefix, &triple);
-        let object = perry_codegen::linker::compile_native_mode_object(ir, target)
-            .with_context(|| format!("compiling the native file {}", path.display()))?;
-        check_symbols(&object, &module.imports)
-            .with_context(|| format!("the native file {}", path.display()))?;
-        let name = format!("{}.native.o", file.prefix);
-        let object_path = directory.join(name);
-        std::fs::write(&object_path, object)
-            .with_context(|| format!("writing {}", object_path.display()))?;
-        objects.push(object_path);
+) -> Result<Option<PathBuf>> {
+    if ctx.native_files.is_empty() {
+        return Ok(None);
     }
-    Ok(objects)
+    let object = compile(ctx, target, None)?.object;
+    let path = directory.join("perry_native_files.o");
+    std::fs::write(&path, object).with_context(|| format!("writing {}", path.display()))?;
+    reads::note_written(&path);
+    Ok(Some(path))
 }
 
-/// What the C library or the compiler's own library may provide.
-const C_FUNCTIONS: [&str; 7] = [
-    "memcpy", "memset", "memmove", "fmod", "floor", "ceil", "trunc",
+/// The LLVM triple a C library is compiled for.
+pub(crate) fn library_triple(output_type: &str, target: Option<&str>) -> Result<String> {
+    let Some(triple) = native_triple(target) else {
+        bail!(
+            "--output-type {output_type} needs native mode, and there is none for {} yet",
+            target.unwrap_or("this system")
+        );
+    };
+    if triple.contains("windows") {
+        bail!("--output-type {output_type} is not available for Windows yet");
+    }
+    Ok(triple)
+}
+
+/// An error at the place where `file` imports `source`.
+fn at_import(message: String, file: &Path, source: &str) -> anyhow::Error {
+    let text = reads::read_to_string(file).unwrap_or_default();
+    let quoted = [format!("\"{source}\""), format!("'{source}'")];
+    let Some(at) = quoted.iter().find_map(|quoted| text.find(quoted)) else {
+        return anyhow!("{}: {message}", file.display());
+    };
+    // The parser counts bytes from 1.
+    let at = BytePos(at as u32 + 1);
+    let error = perry_hir::error::LowerError::new(message, Span::new(at, at + BytePos(1)));
+    located(error.into(), file)
+}
+
+/// A C library has no runtime, so all of its code is in native files.
+fn only_native_files(ctx: &CompilationContext, entry: &Path) -> Result<()> {
+    if !ctx.native_files.contains_key(entry) {
+        bail!(
+            "{} does not start with \"use native\"; a C library is made of native files only",
+            entry.display()
+        );
+    }
+    for (path, file) in &ctx.native_files {
+        for import in &file.module.imports {
+            let is_type = import.type_only || import.runtime_erased;
+            if is_type || native_mode::is_memory_package(&import.source) {
+                continue;
+            }
+            let imported = import.resolved_path.as_deref().map(Path::new);
+            if imported.is_some_and(|imported| ctx.native_files.contains_key(imported)) {
+                continue;
+            }
+            let name = |path: &Path| match path.file_name() {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => path.display().to_string(),
+            };
+            let message = format!(
+                "`{}`, which {} imports, is not a native file; a C library is made of native \
+                 files only",
+                imported.map_or(import.source.clone(), name),
+                name(path),
+            );
+            return Err(at_import(message, path, &import.source));
+        }
+    }
+    Ok(())
+}
+
+/// Why no function of a C library can have this name, if something else has it.
+fn taken(name: &str) -> Option<&'static str> {
+    if C_FUNCTIONS.contains(&name) || DEBUG_FUNCTIONS.contains(&name) {
+        Some("a function of the C library")
+    } else if name == "main" {
+        Some("the function a program starts with")
+    } else if name.starts_with("perry_native_") {
+        Some("a name the functions inside the library have")
+    } else {
+        None
+    }
+}
+
+/// The C library with this entry file.
+pub(crate) fn library_object(
+    ctx: &CompilationContext,
+    target: Option<&str>,
+    entry: &Path,
+) -> Result<Compiled> {
+    only_native_files(ctx, entry)?;
+    let entry = ctx.native_files.keys().position(|path| path == entry);
+    let library = Library {
+        entry: entry.context("the entry file of the library")?,
+        taken: &taken,
+    };
+    compile(ctx, target, Some(&library))
+}
+
+/// What the C library or the compiler's own library may provide. LLVM makes
+/// calls of `bzero` and `memset_pattern16` out of loops on Apple systems, and
+/// Windows objects name `_fltused` when they use floating point.
+const C_FUNCTIONS: [&str; 19] = [
+    "malloc",
+    "calloc",
+    "free",
+    "memcpy",
+    "memset",
+    "memmove",
+    "bzero",
+    "memset_pattern16",
+    "fmod",
+    "floor",
+    "ceil",
+    "trunc",
+    "fmodf",
+    "floorf",
+    "ceilf",
+    "truncf",
+    "__floattidf",
+    "__floatuntidf",
+    "_fltused",
 ];
+
+/// What the memory of a debug build needs as well.
+const DEBUG_FUNCTIONS: [&str; 4] = ["realloc", "atexit", "exit", "dprintf"];
 
 /// Native code calls only native code: anything else an object needs would
 /// bring in the runtime.
-fn check_symbols(object: &[u8], imports: &[Import]) -> Result<()> {
+fn check_symbols(object: &[u8], is_debug: bool) -> Result<()> {
     let object = object::File::parse(object)?;
     let is_macho = object.format() == object::BinaryFormat::MachO;
     for symbol in object.symbols().filter(|symbol| symbol.is_undefined()) {
@@ -168,10 +389,35 @@ fn check_symbols(object: &[u8], imports: &[Import]) -> Result<()> {
         };
         let is_known = name.is_empty()
             || C_FUNCTIONS.contains(&name)
-            || imports.iter().any(|import| import.symbol == name);
+            || (is_debug && DEBUG_FUNCTIONS.contains(&name));
         if !is_known {
             bail!("native code must not need `{name}`; this is an error in Perry");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_triple;
+
+    #[test]
+    fn names_of_64_bit_targets_have_native_mode() {
+        for name in [
+            "linux",
+            "linux-aarch64",
+            "macos",
+            "ios",
+            "android",
+            "windows",
+        ] {
+            assert!(native_triple(Some(name)).is_some(), "{name}");
+        }
+        assert!(native_triple(None).is_some());
+    }
+
+    #[test]
+    fn a_web_page_has_no_native_mode() {
+        assert_eq!(native_triple(Some("web")), None);
+    }
 }

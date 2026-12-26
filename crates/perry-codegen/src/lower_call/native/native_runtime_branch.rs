@@ -148,7 +148,7 @@
                 // #13645: with no `return` on the array iterator chain the
                 // array arm's IteratorClose is unobservable: only the
                 // protocol arm reaches the runtime.
-                let result = if ctx.wpfacts.array_iterator_close_unwritten {
+                let result = if ctx.wpfacts.array_iterator_close_unwritten.get() {
                     crate::verify_facts::consumed(crate::verify_facts::Fact::IteratorClose,
                         || serde_json::json!({}));
                     let skipped = if throwing { values[5].1.to_owned() } else {
@@ -174,13 +174,13 @@
                 roots.release(ctx);
                 return Ok(result);
             }
-            "arrayRecordCloseAbsent" if ctx.wpfacts.array_iterator_close_unwritten => {
+            "arrayRecordCloseAbsent" if ctx.wpfacts.array_iterator_close_unwritten.get() => {
                 crate::verify_facts::consumed(crate::verify_facts::Fact::IteratorClose,
                     || serde_json::json!({}));
                 return Ok(double_literal(f64::from_bits(crate::nanbox::TAG_TRUE)));
             }
             // The array arm of IteratorClose: nothing to observe (#13645).
-            "arrayRecordClose" if ctx.wpfacts.array_iterator_close_unwritten => {
+            "arrayRecordClose" if ctx.wpfacts.array_iterator_close_unwritten.get() => {
                 crate::verify_facts::consumed(crate::verify_facts::Fact::IteratorClose,
                     || serde_json::json!({}));
                 if matches!(args.get(4), Some(Expr::Bool(true))) {
@@ -467,6 +467,34 @@ return crate::lower_array_record_length::lower(ctx, &args[0]);
                     ctx.block().call_void("js_snap_require_edge", &[(crate::types::I32, "0")]);
                 }
                 return lower_expr(ctx, &args[0]);
+            }
+            // The entry of a for-of over a source annotated Map or Set, and the
+            // destructured item of its iterator (perry-hir `collection_walk`).
+            "collectionWalkIterator" | "collectionWalkEntry" | "collectionWalkProven" => {
+                let count = |at: usize| match args.get(at) {
+                    Some(Expr::Integer(n)) => Ok(n.to_string()),
+                    Some(Expr::Bool(b)) => Ok(i32::from(*b).to_string()),
+                    _ => Err(anyhow::anyhow!("{method} takes compiler constants")),
+                };
+                let value = lower_expr(ctx, &args[0])?;
+                let first = count(1)?;
+                if method == "collectionWalkEntry" {
+                    return Ok(ctx.block().call(
+                        DOUBLE,
+                        "js_collection_walk_entry",
+                        &[(DOUBLE, &value), (I32, &first)],
+                    ));
+                }
+                let view = count(2)?;
+                let iterator = ctx.block().call(
+                    DOUBLE,
+                    "js_collection_walk_iterator",
+                    &[(DOUBLE, &value), (I32, &first), (I32, &view)],
+                );
+                if method == "collectionWalkProven" {
+                    crate::verify_facts::collection_walk(ctx, &value, &iterator);
+                }
+                return Ok(iterator);
             }
             // The admission of a for-of over a source annotated as a numeric
             // typed array (`for_of_guard::source_for_of`).

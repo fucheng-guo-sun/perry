@@ -23,7 +23,9 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
+use crate::layout_ordinals::{word_cells::WordOperand, StaticWord};
 use crate::runtime_abi::{SHAPE_ID_BASE, STATIC_SHAPE_ID_COUNT};
 
 /// The prototype a birth shape names: the anonymous object-literal classes
@@ -232,8 +234,12 @@ pub const MIN_STATIC_BAND: u32 = 1024;
 /// a load between 1/8 and 1/4 (lower at the minimum), and only changes size
 /// when the count crosses a power-of-two threshold.
 pub fn static_band_size(count: usize) -> u32 {
+    band_size(count, 4)
+}
+
+fn band_size(count: usize, slots_per_content: usize) -> u32 {
     let want = count
-        .saturating_mul(4)
+        .saturating_mul(slots_per_content)
         .max(MIN_STATIC_BAND as usize)
         .checked_next_power_of_two()
         .unwrap_or(usize::MAX);
@@ -279,6 +285,24 @@ pub fn assign_static_shape_ids<'a>(
 ) -> HashMap<BirthShape, u32> {
     let contents: BTreeSet<&BirthShape> = contents.into_iter().collect();
     let band = static_band_size(contents.len());
+    assign_in_band(contents, band)
+}
+
+/// [`assign_static_shape_ids`] in a band eight times as large, for a build
+/// that is edited and compiled again. At the ordinary load an edit that changes
+/// a class's content takes the slot of another content once in four to eight
+/// edits, and every module that names the displaced id compiles again. The
+/// wider band makes that once in thirty or more; its price is a chunk of the
+/// runtime's by-id store per content.
+pub fn assign_sparse_static_shape_ids<'a>(
+    contents: impl IntoIterator<Item = &'a BirthShape>,
+) -> HashMap<BirthShape, u32> {
+    let contents: BTreeSet<&BirthShape> = contents.into_iter().collect();
+    let band = band_size(contents.len(), 32);
+    assign_in_band(contents, band)
+}
+
+fn assign_in_band(contents: BTreeSet<&BirthShape>, band: u32) -> HashMap<BirthShape, u32> {
     let mut used = vec![false; band as usize];
     let mut ids: HashMap<BirthShape, u32> = HashMap::with_capacity(contents.len());
     for c in contents {
@@ -497,6 +521,60 @@ pub(crate) fn class_birth(
     }
 }
 
+/// The program's completed contents with their ids, as one module sees them.
+/// Never changed once installed: a new set is a new `Arc`, so what is derived
+/// from a set can be kept beside it (`layout_desc::methods`).
+#[derive(Default)]
+pub(crate) struct FinalIds {
+    ids: HashMap<BirthShape, u32>,
+    /// Class id -> its prototype content, from the first question on.
+    prototypes: std::sync::OnceLock<HashMap<u32, (u32, BirthShape)>>,
+}
+
+impl std::ops::Deref for FinalIds {
+    type Target = HashMap<BirthShape, u32>;
+    fn deref(&self) -> &Self::Target {
+        &self.ids
+    }
+}
+
+impl FromIterator<(BirthShape, u32)> for FinalIds {
+    fn from_iter<I: IntoIterator<Item = (BirthShape, u32)>>(ids: I) -> Self {
+        Self {
+            ids: ids.into_iter().collect(),
+            prototypes: Default::default(),
+        }
+    }
+}
+
+impl FinalIds {
+    fn prototype(&self, cid: u32) -> Option<(u32, BirthShape)> {
+        self.prototypes().get(&cid).cloned()
+    }
+
+    fn prototype_classes(&self) -> Vec<u32> {
+        let mut classes: Vec<u32> = self.prototypes().keys().copied().collect();
+        classes.sort_unstable();
+        classes
+    }
+
+    fn prototypes(&self) -> &HashMap<u32, (u32, BirthShape)> {
+        self.prototypes.get_or_init(|| {
+            let mut out = HashMap::new();
+            for (shape, id) in &self.ids {
+                if let BirthProto::Prototype(c, _) = shape.proto {
+                    out.entry(c).or_insert_with(|| (*id, shape.clone()));
+                }
+            }
+            out
+        })
+    }
+}
+
+pub(crate) fn final_ids() -> Arc<FinalIds> {
+    MODULE_FINAL_IDS.with(|m| m.borrow().clone())
+}
+
 thread_local! {
     /// This module's own classes by keys global: the class each global was
     /// reserved for (`lower_module`). Compiler-internal; nothing of it is
@@ -510,7 +588,7 @@ thread_local! {
     /// structure). Set by `compile_module` for every module (empty when the
     /// driver assigned none).
     static MODULE_CONTENT_IDS: RefCell<HashMap<BirthShape, u32>> = RefCell::new(HashMap::new());
-    static MODULE_FINAL_IDS: RefCell<HashMap<BirthShape, u32>> = RefCell::new(HashMap::new());
+    static MODULE_FINAL_IDS: RefCell<Arc<FinalIds>> = RefCell::new(Default::default());
     /// Final records named by this module's finalizers or class-registration
     /// mints, including class prototypes that cannot use startup literal seeds.
     static MODULE_FINAL_USES: RefCell<BTreeMap<u32, BirthShape>> = RefCell::new(BTreeMap::new());
@@ -565,11 +643,13 @@ pub(crate) fn set_module_static_ids(
     };
     MODULE_CONTENT_IDS.with(|m| *m.borrow_mut() = assigned.iter().cloned().collect());
     MODULE_FINAL_IDS.with(|m| {
-        *m.borrow_mut() = assigned
-            .iter()
-            .filter(|(shape, _)| shape.is_completed())
-            .cloned()
-            .collect()
+        *m.borrow_mut() = Arc::new(
+            assigned
+                .iter()
+                .filter(|(shape, _)| shape.is_completed())
+                .cloned()
+                .collect(),
+        )
     });
     MODULE_STATIC_IDS.with(|m| *m.borrow_mut() = map);
     MODULE_PROGRAM_IDS.with(|m| *m.borrow_mut() = program.clone());
@@ -605,7 +685,7 @@ pub(crate) fn has_static_final_shapes() -> bool {
 }
 
 pub(crate) fn disable_static_final_shapes() {
-    MODULE_FINAL_IDS.with(|m| m.borrow_mut().clear());
+    MODULE_FINAL_IDS.with(|m| *m.borrow_mut() = Default::default());
 }
 
 /// The birth content of this module's class keys global `keys_global`, when
@@ -615,7 +695,7 @@ pub(crate) fn static_birth_content(keys_global: &str) -> Option<BirthShape> {
 }
 
 /// Final ids are requested only after construction, never by allocation guards.
-pub(crate) fn static_content_word(shape: &BirthShape) -> Option<u32> {
+pub(crate) fn static_content_word(shape: &BirthShape) -> Option<StaticWord> {
     let id = MODULE_CONTENT_IDS.with(|m| m.borrow().get(shape).copied())?;
     note_guard_id(id, Some(shape));
     Some(crate::layout_ordinals::static_word(id))
@@ -823,7 +903,7 @@ pub fn decode_static_seed(line: &str) -> Option<(u32, BirthShape)> {
 /// The static id a GUARD compares against for the class whose keys global is
 /// `keys_global`, when the driver assigned one and the global belongs to this
 /// module. A literal content joins the module's seed set.
-pub(crate) fn static_layout_word_for_keys_global(keys_global: &str) -> Option<u32> {
+pub(crate) fn static_layout_word_for_keys_global(keys_global: &str) -> Option<StaticWord> {
     MODULE_STATIC_IDS.with(|m| {
         let m = m.borrow();
         let (id, shape) = m.get(keys_global)?;
@@ -879,12 +959,14 @@ pub(crate) fn body_has_constfn_lane(body: &str) -> bool {
 /// Guard-only compatible completed identities. Allocation suppliers continue
 /// returning the ordinary birth id. Match all structural facts and preserve
 /// every base representation; a written SPECIAL slot cannot use a raw store.
-pub(crate) fn compatible_final_layout_words(expected: &str, written_slots: &[u32]) -> Vec<u32> {
-    let mut ids: Vec<u32> = compatible_final_layouts(expected, written_slots)
+pub(crate) fn compatible_final_layout_words(
+    expected: &str,
+    written_slots: &[u32],
+) -> Vec<StaticWord> {
+    let mut ids: Vec<StaticWord> = compatible_final_layouts(expected, written_slots)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    ids.sort_unstable();
     ids.dedup();
     ids
 }
@@ -894,15 +976,15 @@ pub(crate) fn compatible_final_layout_words(expected: &str, written_slots: &[u32
 pub(crate) fn compatible_final_layouts(
     expected: &str,
     written_slots: &[u32],
-) -> Vec<(u32, BirthShape)> {
-    let Ok(expected) = expected.parse::<u32>() else {
+) -> Vec<(StaticWord, BirthShape)> {
+    let Some(expected) = WordOperand::parse(expected) else {
         return Vec::new();
     };
     let birth = MODULE_STATIC_IDS
         .with(|m| {
             m.borrow()
                 .values()
-                .find(|(id, _)| crate::layout_ordinals::static_word(*id) == expected)
+                .find(|(id, _)| expected.is(crate::layout_ordinals::static_word(*id)))
                 .map(|(_, s)| s.clone())
         })
         .or_else(|| {
@@ -910,7 +992,7 @@ pub(crate) fn compatible_final_layouts(
                 m.borrow()
                     .0
                     .values()
-                    .find(|d| crate::layout_ordinals::static_word(d.id) == expected)
+                    .find(|d| expected.is(crate::layout_ordinals::static_word(d.id)))
                     .map(|d| d.shape.clone())
             })
         });
@@ -956,7 +1038,7 @@ pub(crate) fn compatible_final_layouts(
         note_guard_id(id, Some(&shape));
         out.push((crate::layout_ordinals::static_word(id), shape));
     }
-    out.sort_by_key(|(id, _)| *id);
+    crate::layout_ordinals::sort_by_number(&mut out, |(id, _)| *id);
     out.dedup_by_key(|(id, _)| *id);
     out
 }
@@ -980,7 +1062,7 @@ pub(crate) fn static_region_slots(
     keys_global: &str,
     keys: &[String],
     boxed_mask: u32,
-) -> Option<(u32, Vec<u32>, u32)> {
+) -> Option<(StaticWord, Vec<u32>, u32)> {
     MODULE_STATIC_IDS.with(|m| {
         let m = m.borrow();
         let (id, shape) = m.get(keys_global)?;
@@ -1095,14 +1177,14 @@ pub(crate) fn module_births(
 #[path = "static_shape_ids_tests.rs"]
 mod tests;
 
+/// The classes [`static_prototype_identity`] answers for, sorted.
+pub(crate) fn static_prototype_classes() -> Vec<u32> {
+    MODULE_FINAL_IDS.with(|m| m.borrow().prototype_classes())
+}
+
 /// A prototype candidate from the program-wide completed content set.
 pub(crate) fn static_prototype_identity(cid: u32) -> Option<(u32, BirthShape)> {
-    MODULE_FINAL_IDS.with(|m| {
-        m.borrow().iter().find_map(|(shape, id)| {
-            matches!(shape.proto, BirthProto::Prototype(c, _) if c == cid)
-                .then(|| (*id, shape.clone()))
-        })
-    })
+    MODULE_FINAL_IDS.with(|m| m.borrow().prototype(cid))
 }
 
 /// This module's static prototype contents (`BirthProto::Prototype`), by
@@ -1122,7 +1204,7 @@ pub(crate) fn module_static_prototypes() -> Vec<(u32, BirthShape)> {
     out
 }
 
-pub(crate) fn static_prototype_layout(cid: u32) -> Option<(u32, BirthShape)> {
+pub(crate) fn static_prototype_layout(cid: u32) -> Option<(StaticWord, BirthShape)> {
     static_prototype_identity(cid)
         .map(|(id, shape)| (crate::layout_ordinals::static_word(id), shape))
 }
@@ -1131,7 +1213,7 @@ pub(crate) fn static_prototype_layout(cid: u32) -> Option<(u32, BirthShape)> {
 pub(crate) struct CallableState {
     module_content_ids: HashMap<BirthShape, u32>,
     module_keys_class_ids: HashMap<String, u32>,
-    module_final_ids: HashMap<BirthShape, u32>,
+    module_final_ids: Arc<FinalIds>,
     module_static_ids: HashMap<String, (u32, BirthShape)>,
     module_program_ids: ProgramClassShapeIds,
 }

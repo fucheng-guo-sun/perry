@@ -117,7 +117,7 @@ pub(crate) fn emit_private_site_guard(
     obj: &str,
     class_id: u32,
     site: &str,
-    static_id: Option<u32>,
+    static_id: Option<crate::layout_ordinals::StaticWord>,
     miss: impl FnOnce(&mut FnCtx<'_>) -> String,
 ) -> String {
     let probe_idx = ctx.new_block("psite.shape");
@@ -163,7 +163,7 @@ pub(crate) fn emit_private_site_guard(
     let hit = match static_id {
         Some(id) => {
             let hit = blk.and(crate::types::I1, &hit, &primed);
-            let is_final = blk.icmp_eq(I64, &shape, &id.to_string());
+            let is_final = blk.icmp_eq(I64, &shape, &id.wide(0));
             blk.or(crate::types::I1, &is_final, &hit)
         }
         None => hit,
@@ -932,8 +932,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
         Expr::ArrayShift(array_id) => {
             let arr_box = lower_expr(ctx, &Expr::LocalGet(*array_id))?;
             let blk = ctx.block();
-            let arr_handle = unbox_to_i64(blk, &arr_box);
-            Ok(blk.call(DOUBLE, "js_array_shift_f64", &[(I64, &arr_handle)]))
+            // The whole value: the runtime takes its kind.
+            let recv = blk.bitcast_double_to_i64(&arr_box);
+            Ok(blk.call(DOUBLE, "js_array_shift_f64", &[(I64, &recv)]))
         }
 
         // -------- new Set() / new Set(arr) --------

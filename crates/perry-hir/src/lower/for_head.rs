@@ -28,6 +28,8 @@ pub(crate) enum ForHeadBinding {
     /// `for (x …)` / `for ((x) …)` where `x` resolves to an existing
     /// binding — plain assignment each iteration (the binding leaks).
     AssignLocal { name: String, id: LocalId },
+    /// `for (x …)` inside `with`, whose object may have the name.
+    AssignInWith { name: String },
     /// `for (x.y …)` / `for (x[k] …)` — member store each iteration.
     AssignMember { member: ast::MemberExpr },
     /// `for ([a, b] …)` with pre-existing targets — destructuring
@@ -87,21 +89,9 @@ pub(crate) fn predefine_for_head(
             }
         }
         ast::ForHead::Pat(pat) => match pat.as_ref() {
-            ast::Pat::Ident(ident) => {
-                let name = ident.id.sym.to_string();
-                let id = ctx
-                    .lookup_local(&name)
-                    .unwrap_or_else(|| ctx.define_sloppy_implicit_global(name.clone()));
-                Ok(ForHeadBinding::AssignLocal { name, id })
-            }
+            ast::Pat::Ident(ident) => Ok(assign_ident(ctx, ident.id.sym.to_string())),
             ast::Pat::Expr(expr) => match unwrap_parens_expr(expr) {
-                ast::Expr::Ident(ident) => {
-                    let name = ident.sym.to_string();
-                    let id = ctx
-                        .lookup_local(&name)
-                        .unwrap_or_else(|| ctx.define_sloppy_implicit_global(name.clone()));
-                    Ok(ForHeadBinding::AssignLocal { name, id })
-                }
+                ast::Expr::Ident(ident) => Ok(assign_ident(ctx, ident.sym.to_string())),
                 ast::Expr::Member(member) => Ok(ForHeadBinding::AssignMember {
                     member: member.clone(),
                 }),
@@ -123,6 +113,16 @@ pub(crate) fn predefine_for_head(
         },
         _ => Err(anyhow!("Unsupported for-in/for-of left-hand side")),
     }
+}
+
+fn assign_ident(ctx: &mut LoweringContext, name: String) -> ForHeadBinding {
+    if !ctx.active_with_envs_for_ident(&name).is_empty() {
+        return ForHeadBinding::AssignInWith { name };
+    }
+    let id = ctx
+        .lookup_local(&name)
+        .unwrap_or_else(|| ctx.define_sloppy_implicit_global(name.clone()));
+    ForHeadBinding::AssignLocal { name, id }
 }
 
 /// Phase B: build the per-iteration statements that bind/assign `source`
@@ -175,6 +175,9 @@ pub(crate) fn for_head_binding_stmts(
             let source = ctx.guard_store(*id, name, source, 0);
             Ok(vec![Stmt::Expr(Expr::LocalSet(*id, Box::new(source)))])
         }
+        ForHeadBinding::AssignInWith { name } => Ok(vec![Stmt::Expr(
+            super::expr_assign::lower_ident_assignment(ctx, name.clone(), Box::new(source), 0)?,
+        )]),
         ForHeadBinding::AssignMember { member } => {
             let object = Box::new(lower_expr(ctx, &member.obj)?);
             let assign = match &member.prop {
@@ -377,7 +380,7 @@ pub(crate) fn resolve_for_of_iterable_type(
 /// Issue #542/#543: a `Map<K, V> | undefined` parameter narrows to a Map after
 /// `if (!m) return;`, but the narrowing is not propagated into the type, so the
 /// union arm has to be accepted here too.
-fn type_proves_collection(ty: Option<&Type>, base_name: &str) -> bool {
+pub(crate) fn type_proves_collection(ty: Option<&Type>, base_name: &str) -> bool {
     let is_base = |t: &Type| matches!(t, Type::Generic { base, .. } if base == base_name);
     match ty {
         Some(t) if is_base(t) => true,
@@ -402,14 +405,7 @@ fn type_proves_collection(ty: Option<&Type>, base_name: &str) -> bool {
 /// `m.delete(…)` never removed an entry the loop had not reached, both of
 /// which node observes. Nested patterns, object patterns and defaults still
 /// fall through so their destructuring semantics stay correct.
-///
-/// `allow_pair_head` must be `false` for a `for await` loop. The array-pattern
-/// arms already drop the per-iteration `Await` (a `MapEntryKeyAt` read is not
-/// wrapped in one), but the single-ident arm *replaces* a binding that was
-/// `Await(<materialised>[i])`, and dropping that changes the loop's microtask
-/// interleaving: `for await (const e of m)` with a `queueMicrotask` in the body
-/// stops draining anything until the loop is over.
-pub(crate) fn map_index_fast_path_head(left: &ast::ForHead, allow_pair_head: bool) -> bool {
+pub(crate) fn map_index_fast_path_head(left: &ast::ForHead) -> bool {
     let ast::ForHead::VarDecl(var_decl) = left else {
         return false;
     };
@@ -417,7 +413,7 @@ pub(crate) fn map_index_fast_path_head(left: &ast::ForHead, allow_pair_head: boo
         return false;
     };
     match &decl.name {
-        ast::Pat::Ident(_) => allow_pair_head,
+        ast::Pat::Ident(_) => true,
         ast::Pat::Array(pat) => {
             (pat.elems.len() == 1 || pat.elems.len() == 2)
                 && pat
@@ -555,8 +551,7 @@ pub(crate) fn rewrite_collection_view_for_of(
             // iteration in the language, for every head the index fast path
             // accepts.
             "entries" => {
-                // `is_await` was rejected above, so the pair head is allowed.
-                if !map_index_fast_path_head(&stmt.left, true) {
+                if !map_index_fast_path_head(&stmt.left) {
                     return None;
                 }
                 stmt.left.clone()

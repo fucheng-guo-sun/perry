@@ -14,7 +14,8 @@ pub struct AsymmetricKey {
     pub text: Zeroizing<String>,
     pub private: bool,
     /// 1 rsa, 2 ec (P-256), 3 ed25519, 4 x25519, 5 ec (P-384), 6 ec (P-521),
-    /// 7/8/9 ML-KEM-512/768/1024, 10/11/12 ML-DSA-44/65/87, 13 ec (secp256k1).
+    /// 7/8/9 ML-KEM-512/768/1024, 10/11/12 ML-DSA-44/65/87, 13 ec (secp256k1),
+    /// 0 a private key of a type that Perry cannot use.
     pub asym_type: u8,
 }
 
@@ -31,9 +32,12 @@ pub struct SecretKey {
     pub bytes: Zeroizing<Vec<u8>>,
 }
 
-/// A key on its way to another thread, or into a clone.
+/// The public message can carry a key without exposing its material.
 #[derive(Clone)]
-pub(crate) enum KeyCopy {
+pub struct KeyCopy(KeyMaterial);
+
+#[derive(Clone)]
+enum KeyMaterial {
     Asymmetric(AsymmetricKey),
     Secret(SecretKey),
     Crypto(crate::crypto_key::CryptoKey),
@@ -89,20 +93,21 @@ pub(crate) fn arm_thread_codec() {
 }
 
 fn copy_for_thread(value: f64) -> Option<KeyCopy> {
-    if let Some(key) = asymmetric_key(value) {
-        return Some(KeyCopy::Asymmetric(key));
-    }
-    if let Some(bytes) = secret_key_bytes(value) {
-        return Some(KeyCopy::Secret(SecretKey { bytes }));
-    }
-    crate::crypto_key::crypto_key(value).map(KeyCopy::Crypto)
+    let material = if let Some(key) = asymmetric_key(value) {
+        KeyMaterial::Asymmetric(key)
+    } else if let Some(bytes) = secret_key_bytes(value) {
+        KeyMaterial::Secret(SecretKey { bytes })
+    } else {
+        KeyMaterial::Crypto(crate::crypto_key::crypto_key(value)?)
+    };
+    Some(KeyCopy(material))
 }
 
 fn from_copy(key: KeyCopy) -> f64 {
-    match key {
-        KeyCopy::Asymmetric(key) => new_key_object(key),
-        KeyCopy::Secret(key) => new_secret_key(key.bytes),
-        KeyCopy::Crypto(key) => crate::crypto_key::new_crypto_key(key),
+    match key.0 {
+        KeyMaterial::Asymmetric(key) => new_key_object(key),
+        KeyMaterial::Secret(key) => new_secret_key(key.bytes),
+        KeyMaterial::Crypto(key) => crate::crypto_key::new_crypto_key(key),
     }
 }
 
@@ -262,7 +267,10 @@ extern "C" fn type_getter(_: *const ClosureHeader, this: JsThis) -> f64 {
 }
 
 extern "C" fn asymmetric_key_type_getter(_: *const ClosureHeader, this: JsThis) -> f64 {
-    string(match asymmetric_receiver(this).2 {
+    let (value, _, asym_type) = asymmetric_receiver(this);
+    string(match asym_type {
+        // perry-stdlib reads the type from the text of the key.
+        0 => return dispatch("keyObjectUnsupportedType", &[value]),
         1 => "rsa",
         2 | 5 | 6 | 13 => "ec",
         3 => "ed25519",
@@ -620,9 +628,7 @@ mod tests {
             asym_type: 1,
         };
         assert_eq!(format!("{key:?}"), "AsymmetricKey { .. }");
-        let key = KeyCopy::Secret(SecretKey {
-            bytes: Zeroizing::new(vec![1]),
-        });
+        let key = copy_for_thread(new_secret_key(Zeroizing::new(vec![1]))).unwrap();
         assert_eq!(format!("{key:?}"), "KeyCopy { .. }");
     }
 }

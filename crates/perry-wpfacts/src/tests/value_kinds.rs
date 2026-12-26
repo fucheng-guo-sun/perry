@@ -6,7 +6,7 @@ use perry_hir::ValueKinds as K;
 
 /// The kinds claimed at the sites named `key` of `src`: `K::ALL` where one
 /// of them has no claim.
-fn kinds(src: &str, key: &str) -> u16 {
+pub(super) fn kinds(src: &str, key: &str) -> u16 {
     kinds_under(src, key, None)
 }
 
@@ -357,4 +357,48 @@ fn a_function_reads_what_its_chain_declares() {
         let (k, src) = read(f, "Symbol.iterator");
         assert_eq!(k, K::UNDEFINED, "{src}");
     }
+}
+
+/// `for await` reads `value` of each step's result. The result of a step
+/// that resumes after an `await` arrives through the runtime's own run of
+/// the step closure (`Model::step_calls`), in every copy of a body too: the
+/// copy's run was refused as a call of the generator object
+/// (R-GEN-NOT-CALLABLE), and the read was claimed always `undefined`.
+#[test]
+fn an_awaited_step_result_is_not_only_undefined() {
+    let programs = [
+        (
+            "an async generator",
+            "async function* s(): any { yield new Uint8Array([5, 44]); }\n\
+             async function main() { for await (const m of s()) console.log(m.indexOf(44)); }\nmain();",
+        ),
+        (
+            "two generators of one function",
+            "async function* s(x: any): any { await null; yield x; yield [x]; }\n\
+             async function main() { for await (const m of s(1)) console.log(m);\n\
+             for await (const m of s(\"two\")) console.log(m); }\nmain();",
+        ),
+        (
+            "an async generator method",
+            "class C { k = \"k\"; async *s(): any { yield this.k; yield 2; } }\n\
+             async function main() { for await (const m of new C().s()) console.log(m); }\nmain();",
+        ),
+        (
+            "yield* into an async generator",
+            "async function* a(x: any): any { const v: any = yield x; return \"r\" + v; }\n\
+             async function* s(x: any): any { console.log(yield* a(x)); }\n\
+             async function main() { for await (const m of s(1)) console.log(m);\n\
+             for await (const m of s(\"z\")) console.log(m); }\nmain();",
+        ),
+    ];
+    let wrong: Vec<&str> = programs
+        .iter()
+        .filter(|(_, src)| {
+            claims(src, None, false)
+                .iter()
+                .any(|(key, kinds)| key == "value" && *kinds == K::UNDEFINED)
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(wrong.is_empty(), "claimed always undefined: {wrong:?}");
 }

@@ -112,6 +112,7 @@ pub(super) fn assign<'a>(
     static_shape_started: Instant,
     dynamic_layouts: bool,
     layout_bands: &super::super::layout_bands::Mode,
+    executable: bool,
     target: Option<&str>,
 ) -> Result<StaticShapes<'a>> {
     let descriptor_inputs = std::sync::Mutex::new(Vec::new());
@@ -119,6 +120,7 @@ pub(super) fn assign<'a>(
     let module_births: Vec<(&PathBuf, Vec<perry_codegen::ModuleBirth>)> = module_pool
         .install(|| {
             ctx.native_modules
+                .shared()
                 .par_iter()
                 .map(|(path, hir_module)| -> Result<_, String> {
                     let mut opts = prepare_module(path, hir_module, false)?;
@@ -138,7 +140,7 @@ pub(super) fn assign<'a>(
                         &accessor_symbol,
                     );
                     std::sync::Arc::make_mut(&mut opts.program_facts.elision).namespace_pair_arms =
-                        ctx.patched_builtins.namespace_pairs_by_verdict();
+                        ctx.patched_builtins.namespace_pairs_by_verdict().into();
                     let births = perry_codegen::module_birth_shapes(hir_module, opts)
                         .map_err(|e| format!("{}: {e:#}", path.display()))?;
                     descriptor_inputs
@@ -159,19 +161,25 @@ pub(super) fn assign<'a>(
     // births take the runtime's dynamic publication, and its layout image is
     // the runtime catalog alone, so it can share an agent with the image that
     // owns the program rows.
+    let triple = target.and_then(perry_codegen::resolve_target_triple);
+    let names_by_cell =
+        perry_codegen::layout_ordinals::names_words_by_cell(executable, triple.as_deref());
     let static_shape_ids = if dynamic_layouts {
         HashMap::new()
     } else {
-        perry_codegen::assign_static_shape_ids(
-            module_births
-                .iter()
-                .flat_map(|(_, b)| b.iter().map(|m| &m.shape))
-                .chain(
-                    exported_object_literals
-                        .values()
-                        .filter_map(|c| c.final_shape.as_ref()),
-                ),
-        )
+        let contents = module_births
+            .iter()
+            .flat_map(|(_, b)| b.iter().map(|m| &m.shape))
+            .chain(
+                exported_object_literals
+                    .values()
+                    .filter_map(|c| c.final_shape.as_ref()),
+            );
+        if names_by_cell {
+            perry_codegen::assign_sparse_static_shape_ids(contents)
+        } else {
+            perry_codegen::assign_static_shape_ids(contents)
+        }
     };
     let mut ordinal_inputs = descriptor_inputs.into_inner().unwrap();
     if dynamic_layouts
@@ -225,9 +233,9 @@ pub(super) fn assign<'a>(
             .collect()
     };
     // R-CLASS-DECL-IMAGE: every compiled class below 2^16 has a declaration
-    // constant its module defines; the program table names them all, and an
-    // id two modules define is an error naming both (two definitions of the
-    // hidden `__perry_class_decl_{cid}` would not link). A catalog-only image
+    // constant its module defines; the program table names them all. An id two
+    // modules define is an error naming both, in the band or past it (two
+    // definitions of the hidden `__perry_class_decl_{cid}` would not link). A catalog-only image
     // keeps the registration call (it has no program table of its own).
     let (class_decls, surfaced_classes) = if dynamic_layouts {
         (Vec::new(), Vec::new())
@@ -235,7 +243,7 @@ pub(super) fn assign<'a>(
         let mut definer: std::collections::BTreeMap<u32, (&std::path::Path, bool)> =
             std::collections::BTreeMap::new();
         for (path, hir) in &ctx.native_modules {
-            for class in hir.classes.iter().filter(|c| c.id != 0 && c.id < 1 << 16) {
+            for class in hir.classes.iter().filter(|c| c.id != 0) {
                 let surfaced = perry_codegen::layout_ordinals::declaration_surfaced(class);
                 if let Some((other, _)) = definer.insert(class.id, (path.as_path(), surfaced)) {
                     return Err(anyhow!(
@@ -247,6 +255,7 @@ pub(super) fn assign<'a>(
                 }
             }
         }
+        definer.retain(|id, _| *id < 1 << 16);
         let surfaced = definer
             .iter()
             .filter(|(_, (_, s))| *s)
@@ -277,7 +286,9 @@ pub(super) fn assign<'a>(
         plan.class_rows = class_rows;
         plan.class_decls = class_decls;
         plan.surfaced_classes = surfaced_classes;
-        let triple = target.and_then(perry_codegen::resolve_target_triple);
+        // A dynamic-layout or banded image shares its rows with another image.
+        plan.word_cells =
+            !dynamic_layouts && matches!(layout_bands, Mode::Ordinary) && names_by_cell;
         if std::env::var_os("PERRY_LAYOUT_REPORT").is_some() {
             eprintln!("perry: layout {}", plan.row_report());
         }

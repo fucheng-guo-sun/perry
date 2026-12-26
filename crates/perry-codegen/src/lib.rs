@@ -138,6 +138,7 @@ pub use native_routing::{
     program_native_routing_key, set_program_native_routing, NativeProvider, NativeRouting,
 };
 pub mod opt_report;
+pub mod read_log;
 pub(crate) mod root_reload;
 pub mod rooting;
 pub mod runtime_decls;
@@ -180,21 +181,21 @@ pub mod workers;
 /// ONCHANGE3: the driver names a proven method body only when codegen would call it directly.
 pub use codegen::helpers::body_has_fixed_generator_state;
 pub use codegen::{
-    assign_static_shape_ids, cjs_class_ref_key, cjs_class_ref_namespace, compile_module,
-    compile_module_owned, context_free_ctor_abi, context_free_ctor_param_count, decode_static_seed,
-    encode_static_seed, imported_append_key, module_birth_shapes, namespace_member_class_key,
-    namespace_member_func_key, namespace_member_var_key, resolve_target_triple,
-    take_module_static_seeds, target_os_of, user_function_symbol, AccessorKind, AppMetadata,
-    BirthProto, BirthShape, ClassMethodCall, CompileOptions, ConstFnBirth, ConstructorContracts,
-    CtorAbi, DefinedClassShape, DirectAbi, ElisionFacts, ExportReceiver,
-    ExportedObjectLiteralCapability, FactsArrRep, FactsBody, FactsClass, FactsElemRep,
-    FactsElementRead, FactsEnc, FactsField, FactsFieldReadCall, FactsIndexedOwner,
-    FactsNumericExpr, FactsNumericFunction, FactsRecRep, FactsRecordBirth, FactsRecordFn,
-    FactsRecordLanes, FactsRecordLayout, FactsRecv, FactsRep, FactsResume, FactsSignature,
-    FpContractMode, ImportedClass, ImportedObjectLiteral, ImportedObjectLiteralMethod, ModuleBirth,
-    NamespaceEntry, NamespaceEntryKind, ObjectLiteralMethodCandidate, ProgramClassShapeIds,
-    ProgramFactsView, ResolvedConstructorContracts, TypedMasks, UnlistedField, STATIC_SEED_FORMAT,
-    TARGET_NAMES,
+    assign_sparse_static_shape_ids, assign_static_shape_ids, cjs_class_ref_key,
+    cjs_class_ref_namespace, compile_module, compile_module_owned, context_free_ctor_abi,
+    context_free_ctor_param_count, decode_static_seed, encode_static_seed, imported_append_key,
+    module_birth_shapes, namespace_member_class_key, namespace_member_func_key,
+    namespace_member_var_key, resolve_target_triple, take_module_static_seeds, target_os_of,
+    user_function_symbol, AccessorKind, AppMetadata, BirthProto, BirthShape, ClassMethodCall,
+    CompileOptions, ConstFnBirth, ConstructorContracts, CtorAbi, DefinedClassShape, DirectAbi,
+    ElisionFacts, ExportReceiver, ExportedObjectLiteralCapability, FactsArrRep, FactsBody,
+    FactsClass, FactsElemRep, FactsElementRead, FactsEnc, FactsField, FactsFieldReadCall,
+    FactsIndexedOwner, FactsNumericExpr, FactsNumericFunction, FactsRecRep, FactsRecordBirth,
+    FactsRecordFn, FactsRecordLanes, FactsRecordLayout, FactsRecv, FactsRep, FactsResume,
+    FactsSignature, FpContractMode, ImportedClass, ImportedObjectLiteral,
+    ImportedObjectLiteralMethod, ModuleBirth, NamespaceEntry, NamespaceEntryKind,
+    ObjectLiteralMethodCandidate, ProgramClassShapeIds, ProgramFactsView,
+    ResolvedConstructorContracts, TypedMasks, UnlistedField, STATIC_SEED_FORMAT, TARGET_NAMES,
 };
 // Whether the stacks of a target list the frames of copied loop helpers.
 pub use codegen::copied_frames_named;
@@ -225,8 +226,7 @@ pub use layout_desc::create_families::{
     set_program_proto_exports,
 };
 pub use proto_constants::{
-    program_proto_census_key, program_shadow_writes_key, set_program_proto_census,
-    set_program_shadow_writes, ClassShadowWrites, ProgramShadowWrites,
+    set_program_proto_census, set_program_shadow_writes, ClassShadowWrites, ProgramShadowWrites,
 };
 // #11394: whole-program set of methods written onto a builtin prototype.
 pub use lower_call::property_get::patched_proto::{

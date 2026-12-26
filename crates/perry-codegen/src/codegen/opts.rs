@@ -23,6 +23,12 @@ pub fn is_nextjs_runtime_module(path: &std::path::Path) -> bool {
 
 /// Per-application metadata read from `perry.toml` by the CLI and baked into
 /// compile-time system APIs.
+/// Program facts that are one flag, read where a site's lowering depends on
+/// one ([`crate::read_log::Fact`]). Tables 0 to 6 are the class layouts'.
+pub type PerformanceClock = crate::read_log::Fact<bool, 7>;
+/// See [`PerformanceClock`].
+pub type StdioUnlinked = crate::read_log::Fact<bool, 8>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMetadata {
     pub version: String,
@@ -50,11 +56,12 @@ pub struct AppMetadata {
     pub entry_source_path: Option<String>,
     /// Canonical source path of this module, used by its static stack frame.
     pub module_source_path: Option<String>,
-    /// The module format Node declares for the entry before looking at its
-    /// syntax: `Some(true)` for `.mjs`/`.mts` or a nearest package.json with
-    /// `"type": "module"`, `Some(false)` for `.cjs`/`.cts` or
-    /// `"type": "commonjs"`, `None` when nothing declares one (Node then
-    /// detects the format from module syntax). Set only on the entry module.
+    /// The module format Node gives the entry: `Some(true)` for `.mjs`/`.mts`
+    /// or a nearest package.json with `"type": "module"`, `Some(false)` for
+    /// `.cjs`/`.cts` or `"type": "commonjs"`, else what the source's module
+    /// syntax says, which the HIR no longer shows for `export {}` and
+    /// `import.meta`. `None` when the source is not to be had. Set only on the
+    /// entry module.
     pub entry_declared_esm: Option<bool>,
     /// Install wrappers of the well-known native providers this program links
     /// (`js_ext_net_nm_install`, …; see `NativeRouting::wrapper_install_hooks`).
@@ -605,13 +612,13 @@ pub struct CompileOptions {
     /// (`optimized_libs::links_perf_hooks`): nothing can observe or replace
     /// the object's members, so each such call is the clock
     /// (`js_performance_now`). False keeps the property read.
-    pub performance_now_is_clock: bool,
+    pub performance_now_is_clock: PerformanceClock,
     /// K-B1 R-STDIO-VALUE-REACH: the `process-stdio` install is not linked
     /// (`optimized_libs::links_process_stdio`): no stdio stream is ever born,
     /// so `process.stdout.write(...)` is the builtin write on fd 1
     /// (`js_process_stdout_write_unborn`), and a stdio stream lowered as a
     /// value is a compiler bug (the reach scan missed it): compile error.
-    pub process_stdio_unlinked: bool,
+    pub process_stdio_unlinked: StdioUnlinked,
     /// A synchronous require cannot evaluate this module's async graph.
     pub module_graph_has_tla: bool,
 
@@ -1130,7 +1137,7 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// (`CompileOptions::program_layouts`).
     pub program_layouts: std::sync::Arc<crate::layout_families::ProgramLayouts>,
     /// Per-module compile-time receiver candidates, not emitted target state.
-    pub receiver_families: std::sync::Arc<std::collections::BTreeMap<u32, u32>>,
+    pub receiver_families: std::sync::Arc<crate::layout_families::ReceiverGroups>,
     pub program_has_worker: bool,
     pub program_has_thread_agents: bool,
     /// The class and method tables inverted (`class_hierarchy`). Set once
@@ -1651,13 +1658,13 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// dynamic `import()` of a string literal that resolved to a compiled
     /// module has no run-time builtin fallback in its no-match arm.
     pub program_may_register_loader_hooks: bool,
-    pub performance_now_is_clock: bool,
+    pub performance_now_is_clock: PerformanceClock,
     /// K-B1 R-STDIO-VALUE-REACH: the `process-stdio` install is not linked
     /// (`optimized_libs::links_process_stdio`): no stdio stream is ever born,
     /// so `process.stdout.write(...)` is the builtin write on fd 1
     /// (`js_process_stdout_write_unborn`), and a stdio stream lowered as a
     /// value is a compiler bug (the reach scan missed it): compile error.
-    pub process_stdio_unlinked: bool,
+    pub process_stdio_unlinked: StdioUnlinked,
     /// A synchronous require cannot evaluate this module's async graph.
     pub module_graph_has_tla: bool,
     /// Issue #842: true iff this module is the target of at least one

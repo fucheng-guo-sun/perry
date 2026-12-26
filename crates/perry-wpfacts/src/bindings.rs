@@ -163,6 +163,10 @@ pub(crate) fn bodies_of(m: &Model, n: NodeId) -> Vec<BodyRef> {
             return Vec::new();
         };
         let fi = &m.funcs[f as usize];
+        // A generator object is no function (`derive::callee::callee_set`).
+        if fi.gen_step() && !m.gencallee_sabotage {
+            return Vec::new();
+        }
         let closure = m.closures.contains(&f);
         if fi.func_id == u32::MAX || !(closure || m.decls.contains(&f)) {
             return Vec::new();
@@ -190,6 +194,10 @@ pub(crate) fn bodies_of_fns(
     let mut out: Vec<BodyRef> = Vec::new();
     for f in fs {
         let fi = &m.funcs[f as usize];
+        // A generator object is no function (`derive::callee::callee_set`).
+        if fi.gen_step() && !m.gencallee_sabotage {
+            return Vec::new();
+        }
         let closure = m.closures.contains(&f);
         if fi.func_id == u32::MAX || !(closure || m.decls.contains(&f)) {
             return Vec::new();
@@ -224,6 +232,10 @@ fn bodies_with_contracts(g: &Gen, nodes: &[NodeId]) -> Vec<BodyRef> {
             return Vec::new();
         };
         let fi = &m.funcs[f as usize];
+        // A generator object is no function (`derive::callee::callee_set`).
+        if fi.gen_step() && !m.gencallee_sabotage {
+            return Vec::new();
+        }
         // Contextual values share this stand-in's immutable emitted origin.
         let Some(c) = g.stand_in_fc.get(&fi.token) else {
             let closure = m.closures.contains(&f);
@@ -918,6 +930,11 @@ pub struct ModuleBindings {
     /// `undefined` result is decided by the values of a `switch`
     /// discriminant, and whether some value opened it; sorted.
     pub switch_totals: Vec<(u32, bool)>,
+    /// The source offsets of the for-of loops annotated `Map` or `Set` whose
+    /// every source is that collection with its intrinsic iteration
+    /// (`collection_walks`), and of all others the program may run; sorted.
+    pub collection_walks: Vec<u32>,
+    pub collection_walks_open: Vec<u32>,
     /// PR-C2: element reads by `element_offset` whose key is an integer
     /// Number at every copy, with the hull of its interval; sorted
     /// (`element_keys`).

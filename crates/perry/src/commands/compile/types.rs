@@ -10,7 +10,7 @@ use clap::Args;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
-use perry_hir::{Module as HirModule, ModuleKind};
+use perry_hir::ModuleKind;
 use serde::{Deserialize, Serialize};
 
 /// Format of the `--emit-intents` manifest.
@@ -236,11 +236,14 @@ pub struct CompileArgs {
     #[arg(long)]
     pub app_bundle_id: Option<String>,
 
-    /// Output type: executable (default), dylib (shared library plugin), or
+    /// Output type: executable (default), dylib (shared library plugin),
     /// staticlib (`.a` / `.lib` archive for embedding into a Rust/C/C++ host
-    /// — see #1088). dylib and staticlib both skip embedded-`main` emission
-    /// and expose `perry_module_init`.
-    #[arg(long, default_value = "executable")]
+    /// — see #1088), cdylib (a shared C library made of `"use native"`
+    /// files only, without the runtime; it exports the functions of the
+    /// entry file), or cstaticlib (the same C library as a static archive,
+    /// `lib<name>.a`). dylib and staticlib both skip embedded-`main` emission
+    /// and expose `perry_module_init`. Any other value is an error.
+    #[arg(long, default_value = "executable", value_parser = ["executable", "dylib", "staticlib", "cdylib", "cstaticlib"])]
     pub output_type: String,
 
     /// A staticlib that its host may unload while the process runs (for
@@ -423,6 +426,14 @@ pub struct CompileArgs {
     /// and the strip step already honor.
     #[arg(long)]
     pub debug_symbols: bool,
+
+    /// Check the memory of files that start with `"use native"` while the
+    /// program runs: it stops at an index outside of an array, a use after
+    /// `free`, a second `free`, a `null` used as an object and a value that
+    /// does not fit its type, and lists what was never freed when it ends. For
+    /// macOS and Linux. The program is slower and never reuses freed memory.
+    #[arg(long)]
+    pub native_debug: bool,
 
     /// Debug build: compile as fast as possible, at the cost of a slower
     /// program. Generated code is not optimized (LLVM `-O0`); the program
@@ -885,10 +896,12 @@ pub struct CompilationContext {
     /// Active importing modules, forwarded to native macro compiler children.
     pub(crate) macro_import_stack: Vec<PathBuf>,
     /// Native TypeScript modules to compile
-    pub native_modules: BTreeMap<PathBuf, HirModule>,
+    pub native_modules: perry_hir::ModuleMap,
     /// Files that start with `"use native"`, for `native_files`.
     pub(crate) native_files: super::native_files::NativeFiles,
     pub(crate) reexport_pruner: super::collect_modules::reexport_prune::ReexportPruner,
+    /// The inline candidates of `native_modules` during a module walk.
+    pub(crate) inline_pool: super::collect_modules::inline_pool::InlinePool,
     /// Some module of the program uses worker_threads (imports it, names it in
     /// a string literal, or constructs a Worker). Gates worker entries named
     /// by URL literals (`collect_modules/worker_url.rs`).
@@ -1171,6 +1184,11 @@ pub struct CompilationContext {
     /// `CryptoSha256`/`CryptoMd5` which dispatch to runtime symbols that
     /// live behind the perry-stdlib `crypto` feature.
     pub uses_crypto_builtins: bool,
+    /// Some module may read `crypto` off the global object, and some module
+    /// names a member of it that perry-stdlib implements (`subtle`,
+    /// `randomUUID`). Both together set `uses_crypto_builtins`.
+    pub reads_global_object_crypto: bool,
+    pub names_crypto_library_member: bool,
     /// The program may reach the global `crypto` object by name
     /// (`collect_modules/feature_detect/crypto_names.rs`) or register a loader
     /// hook / resolve a builtin by a run-time name. With the compiled objects'
@@ -1622,6 +1640,13 @@ pub struct CompilationContext {
     pub expression_defines: BTreeMap<String, String>,
     pub parsed_defines: perry_parser::defines::Defines,
     pub resolve_inputs: BTreeSet<PathBuf>,
+    /// The program's class numbering.
+    pub(crate) class_ids: perry_hir::ClassIds,
+    /// What each module read and left behind, when the program is recorded.
+    pub(crate) walk_records: Option<Box<super::collect_modules::record::WalkRecords>>,
+    /// Where the build notes the LLVM units of each module, when they are
+    /// compared with another build's.
+    pub(crate) unit_names: Option<super::dev_session::UnitNames>,
     /// #5247 (CJS-wrap coordinate skew): for each CommonJS module rewritten by
     /// `cjs_wrap::wrap_commonjs_for_target`, the final wrapped source
     /// text plus the number of newline characters the injected wrapper prefix
@@ -1639,6 +1664,8 @@ pub struct CompilationContext {
     /// Gates CJS-wrap source mapping capture for debug symbols and text opt
     /// reports, so the default build never records `cjs_wrap_debug_sources`.
     pub debug_symbols: bool,
+    /// `--native-debug`.
+    pub native_debug: bool,
     /// Off under `--emit-types`: an inlined call no longer reaches its
     /// callee, so the facts the annotations come from would miss its
     /// arguments. The inliner's other passes still run.
@@ -1648,6 +1675,8 @@ pub struct CompilationContext {
     /// What the copies of loop helpers added to the modules so far
     /// (`perry_transform::inline::set_program_growth`).
     pub loop_copy_growth: perry_transform::inline::ProgramGrowth,
+    /// The exports each finished module assigns again (`assigned_imports`).
+    pub assigned_exports: HashMap<PathBuf, Option<HashSet<String>>>,
     /// Worker threads that prepare module sources ahead of the module walk.
     /// `None` sizes them from the available parallelism; `Some(0)` prepares
     /// every module on the walk thread. Output is the same either way.
@@ -1776,11 +1805,12 @@ impl CompilationContext {
 
     pub fn new(project_root: PathBuf) -> Self {
         Self {
-            native_modules: BTreeMap::new(),
+            native_modules: Default::default(),
             native_files: Default::default(),
             has_build_time_execution: false,
             macro_import_stack: Vec::new(),
             reexport_pruner: Default::default(),
+            inline_pool: Default::default(),
             uses_worker_threads: false,
             uses_thread_codec: false,
             uses_date: false,
@@ -1862,6 +1892,8 @@ impl CompilationContext {
             uses_dynamic_import_options: false,
             uses_fetch: false,
             uses_crypto_builtins: false,
+            reads_global_object_crypto: false,
+            names_crypto_library_member: false,
             crypto_names_open: false,
             uses_zlib_brotli: false,
             uses_zlib_zstd: false,
@@ -1963,12 +1995,17 @@ impl CompilationContext {
             expression_defines: BTreeMap::new(),
             parsed_defines: perry_parser::defines::Defines::default(),
             resolve_inputs: BTreeSet::new(),
+            class_ids: perry_hir::ClassIds::sequential(1),
+            walk_records: None,
+            unit_names: None,
             cjs_wrap_debug_sources: HashMap::new(),
             cjs_require_diagnostics: true,
             debug_symbols: false,
+            native_debug: false,
             inline_functions: true,
             copied_frames_named: true,
             loop_copy_growth: Default::default(),
+            assigned_exports: HashMap::new(),
             source_prep_workers: None,
         }
     }

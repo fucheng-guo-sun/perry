@@ -43,6 +43,7 @@ struct Listener {
 }
 
 struct Event {
+    owner: AgentId,
     name: EventName,
     listeners: Vec<Listener>,
 }
@@ -56,9 +57,12 @@ fn listeners() -> &'static Mutex<Listeners> {
     TLS_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(super) fn scan_listeners(visitor: &mut perry_runtime::gc::RuntimeRootVisitor<'_>) {
+pub(super) fn scan_listeners(
+    agent: AgentId,
+    visitor: &mut perry_runtime::gc::RuntimeRootVisitor<'_>,
+) {
     if let Ok(mut all) = listeners().lock() {
-        for event in all.values_mut().flatten() {
+        for event in all.values_mut().flatten().filter(|e| e.owner == agent) {
             if let EventName::Symbol(ptr) = &mut event.name {
                 visitor.visit_i64_slot(ptr);
             }
@@ -67,6 +71,16 @@ pub(super) fn scan_listeners(visitor: &mut perry_runtime::gc::RuntimeRootVisitor
             }
         }
     }
+}
+
+pub(super) fn retire_listeners(agent: AgentId) {
+    listeners()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|_, events| {
+            events.retain(|event| event.owner != agent);
+            !events.is_empty()
+        });
 }
 
 pub(super) fn release_listeners(freed: &perry_runtime::arena::thread_exit::FreedRanges) {
@@ -124,6 +138,7 @@ pub(super) fn register_listener(
         }
     } else {
         events.push(Event {
+            owner: current_agent(),
             name,
             listeners: vec![listener],
         });
@@ -321,9 +336,34 @@ pub(super) fn caught(run: impl FnOnce() -> f64) {
 /// `emit` from the event loop.
 pub(super) unsafe fn notify(handle: i64, name: &EventName, args: &[f64]) {
     caught(|| {
-        emit(handle, name, args);
+        if !emit_replaced(handle, name, args) {
+            emit(handle, name, args);
+        }
         undefined()
     });
+}
+
+/// Node announces every event through `this.emit`: call the program's own
+/// function if it replaced that method on `handle`.
+unsafe fn emit_replaced(handle: i64, name: &EventName, args: &[f64]) -> bool {
+    let scope = RuntimeHandleScope::new();
+    let args = scope.root_nanbox_f64_slice(args);
+    let Some(replaced) = perry_runtime::object::handle_expando::handle_expando_get(handle, "emit")
+    else {
+        return false;
+    };
+    let replaced = scope.root_nanbox_f64(replaced);
+    let name = match name {
+        EventName::Text(name) => f64::from_bits(
+            JSValue::string_ptr(js_string_from_bytes(name.as_ptr(), name.len() as u32)).bits(),
+        ),
+        EventName::Symbol(ptr) => js_nanbox_pointer(*ptr),
+    };
+    let mut values = RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
+    values.insert(0, name);
+    let this = JsThis::from_f64(nanbox_handle(handle));
+    call_value(replaced.get_nanbox_f64(), this, &values);
+    true
 }
 
 pub(super) unsafe fn dispatch_event(handle: i64, method: &str, args: &[f64]) -> f64 {

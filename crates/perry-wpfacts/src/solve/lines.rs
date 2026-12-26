@@ -18,6 +18,7 @@ impl Model {
                 format!("protokey {n} {} {dst}", self.key_name(Key::Named(*key)))
             }
             Cons::OwnValues { dst, .. } => format!("ownvalues {n} {dst}"),
+            Cons::JsonOwn { t, .. } => format!("jsonown {n} {t}"),
             Cons::MapEntryAt { value, dst } => format!("mapentryat {n} {value} {dst}"),
             Cons::MapKeyed { t, node, get } => format!("mapkeyed {n} {t} {node} {get}"),
             Cons::OwnKeys { dst } => format!("ownkeys {n} {dst}"),
@@ -122,12 +123,19 @@ impl Model {
             Cons::Falsy { dst } => format!("falsy {n} {dst}"),
             Cons::NotUndefined { dst } => format!("notundefined {n} {dst}"),
             Cons::NotNull { dst } => format!("notnull {n} {dst}"),
-            Cons::RecordEntry { dst } => format!("recordentry {n} {dst}"),
+            Cons::RecordEntry { dst, of } => format!("recordentry {n} {of:?} {dst}"),
             Cons::ArrayRecordEntry { dst } => format!("arrayrecordentry {n} {dst}"),
             Cons::SpreadOther { dst } => format!("spreadother {n} {dst}"),
             Cons::SpreadPosSrc { dst } => format!("spreadpossrc {n} {dst}"),
             Cons::EventsPart { part, dst } => format!("eventspart {n} {part} {dst}"),
             Cons::SpreadForeign { tm, dst } => format!("spreadforeign {n} {dst} tm={tm}"),
+            Cons::RestSpread {
+                src,
+                joined,
+                foreign,
+                d,
+                ..
+            } => format!("restspread {n} src={src} joined={joined} foreign={foreign} d={d}"),
             Cons::TypeIs { mask, dst } => format!("typeis {n} {mask:#x} {dst}"),
             Cons::NotBuffer { shared, dst } => format!("notbuffer {n} {dst} shared={shared}"),
             Cons::NotRegExp { dst } => format!("notregexp {n} {dst}"),
@@ -302,6 +310,7 @@ impl Model {
             Cons::StrReplace { dst, .. } => format!("strreplace {n} {dst}"),
             Cons::StrIndex { dst, .. } => format!("strindex {n} {dst}"),
             Cons::StrSubstring { dst, .. } => format!("strsubstring {n} {dst}"),
+            Cons::StrAt { dst, .. } => format!("strat {n} {dst}"),
             Cons::ClassReplace { dst, .. } => format!("classreplace {n} {dst}"),
             Cons::RegExpPattern { tok } => format!("regexppattern {n} {tok}"),
             Cons::ViewedBuffer { view, fresh, share } => {

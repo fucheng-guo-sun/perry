@@ -500,8 +500,7 @@ pub(crate) fn end(handle: Handle, chunk: f64, encoding: f64, callback: i64) {
     if out.chunked {
         let trailer = std::mem::take(&mut out.trailer);
         out.queue.bytes.extend_from_slice(b"0\r\n");
-        // Like the head, it leaves as Latin-1.
-        out.queue.bytes.extend(trailer.chars().map(|c| c as u8));
+        out.queue.bytes.extend(crate::latin1::encode(trailer));
         out.queue.bytes.extend_from_slice(b"\r\n");
     }
     out.due = true;
@@ -661,6 +660,17 @@ pub(crate) fn open(handle: Handle) {
         request.out.dispatched = request.out.dialed;
     }
     flush(handle);
+}
+
+/// Run in the context of the request what its socket reports: the socket is in
+/// that of the code that opened it, or in none.
+pub(crate) fn in_context(handle: Handle, run: impl FnOnce()) {
+    let async_id = request_of(handle).map_or(0, |request| request.async_id);
+    unsafe {
+        js_async_hooks_provider_enter(async_id);
+        run();
+        js_async_hooks_provider_leave(async_id);
+    }
 }
 
 /// Write what waits to the socket of the request, once it is connected.

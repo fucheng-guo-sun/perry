@@ -1,5 +1,4 @@
 use crate::codegen::{ElisionFacts, FactsBody, ProgramFactsView};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn compile(body: &str, facts: bool) -> String {
@@ -22,14 +21,15 @@ fn compile(body: &str, facts: bool) -> String {
     let param = m.functions.iter().find(|f| f.name == "run").unwrap().params[0].id;
     let elision = if facts {
         ElisionFacts {
-            local_bodies: BTreeMap::from([(
+            local_bodies: [(
                 param,
                 vec![FactsBody {
                     func_id: id,
                     params: 1,
                     closure: true,
                 }],
-            )]),
+            )]
+            .into(),
             ..Default::default()
         }
     } else {

@@ -39,6 +39,8 @@ use std::sync::Arc;
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use crate::lowering_notes;
+
 #[path = "proto_census.rs"]
 pub mod proto_census;
 
@@ -48,14 +50,23 @@ mod node_ns;
 #[path = "patched_builtins_helpers.rs"]
 mod helpers;
 
+#[path = "patched_builtins_kept.rs"]
+mod kept;
+pub use kept::Kept;
+
 #[path = "patched_builtins_symkey.rs"]
 mod symkey;
 
 #[path = "patched_builtins_reach.rs"]
 mod reach;
+pub use reach::member_of;
 
+#[path = "patched_builtins_call_form.rs"]
+mod call_form;
 #[path = "patched_builtins_stores.rs"]
 mod stores;
+pub(crate) use call_form::lowered_namespace_call_form;
+pub use call_form::{namespace_call_form, NamespaceCallForm};
 pub(crate) use reach::{
     array_prototype_function_fixed, global_function_fixed, namespace_function_fixed,
 };
@@ -66,7 +77,7 @@ pub const ANY_MEMBER: &str = "*";
 /// The set of patched `(namespace, member)` pairs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PatchedBuiltins {
-    entries: BTreeSet<(String, String)>,
+    entries: Kept<BTreeSet<(String, String)>>,
     pub dynamic_code_reach: crate::dynamic_code::DynamicCodeReach,
     /// MATHB1: lower every direct namespace call as the pair
     /// `NamespacePatched(ns) ? <generic> : <intrinsic>`, so the whole-program
@@ -81,14 +92,14 @@ pub struct PatchedBuiltins {
     /// program turned that guard off ([`crate::builtin_write_flag`]).
     /// Kept apart from the entries, which per-call queries iterate; read
     /// only for a holder handed on as a value ([`STATIC_ESCAPED`]).
-    pub static_unresolved: BTreeSet<String>,
+    pub static_unresolved: Kept<BTreeSet<String>>,
     /// STATICWRITE1: the member names of the `$static:` entries. The compiler
     /// reads such a name at some store, so that store meets no run-time check,
     /// whichever holder an inlined copy of it writes.
-    pub static_named: BTreeSet<String>,
-    /// The functions that store into a module handed to them. Shared: every
-    /// lowered module gets a clone of the set.
-    helpers: Arc<helpers::Helpers>,
+    pub static_named: Kept<BTreeSet<String>>,
+    /// The functions that store into a module handed to them: what each
+    /// scanned source has of them, in the order of the scans.
+    helpers: Vec<Kept<helpers::Helpers>>,
 }
 impl PatchedBuiltins {
     /// The entry count the driver's re-lower test compares, without the
@@ -142,7 +153,7 @@ const BUILTIN_NAMESPACES: &[&str] = &[
 
 /// Pseudo-namespace of a store into the global object under a key that is not
 /// static (`globalThis[k] = v`, `Object.assign(globalThis, shims)`): it may
-/// rebind any namespace, so [`namespace_call_guarded`] holds (DEC 255).
+/// rebind any namespace, so [`namespace_call_guarded_by_scan`] holds (DEC 255).
 pub const GLOBAL_ANY_KEY: &str = "$global";
 
 /// Pseudo-namespace of a store into the global object whose key is a `const`
@@ -183,8 +194,9 @@ fn global_any_key_store(s: &PatchedBuiltins) -> bool {
 /// the scan cannot follow may store into any of its members. `(NS_ESCAPED,
 /// *)`: a member of the global object under a key only known at run time is
 /// handed on (`const o = globalThis[k]`), and any namespace may be that one.
-/// Read only with the facts off ([`namespace_member_patched`]); with them on,
-/// the call site's verdict decides (MATHC1).
+/// Read when no facts decide ([`namespace_call_form`]): with the pass off, and
+/// after a solve that stopped at its limit; else the call site's verdict
+/// decides (MATHC1).
 pub const NS_ESCAPED: &str = "$escaped";
 
 /// Is the namespace `ns` handed on as a value ([`NS_ESCAPED`])?
@@ -1059,7 +1071,7 @@ impl Visit for Scanner<'_> {
     fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
         // `delete console.log` / `delete path.join` removes the member.
         if u.op == ast::UnaryOp::Delete {
-            if let ast::Expr::Member(m) = peel(&u.arg) {
+            if let Some(m) = member_of(&u.arg) {
                 self.record_member_target(m);
             }
         }
@@ -1254,9 +1266,11 @@ impl Visit for BindsName {
 
 /// Collect every built-in member write in `module`.
 pub fn scan_module(module: &ast::Module, out: &mut PatchedBuiltins) {
+    let before = out.clone();
     scan_program_code(module, false, out);
-    let writes = out.helpers.writes();
+    let writes = helpers::writes(&out.helpers);
     out.extend(writes);
+    out.share_with(&before);
 }
 
 /// [`scan_module`]; `source`: `module` is the body of a constant
@@ -1285,7 +1299,7 @@ fn scan_program_code(module: &ast::Module, source: bool, out: &mut PatchedBuilti
         static_aliases: &mut static_aliases,
         bound: &bound,
     });
-    Arc::make_mut(&mut out.helpers).scan(module, &node_bindings);
+    helpers::scan(module, &node_bindings, &mut out.helpers);
     let mut const_keys = ConstKeys::default();
     module.visit_with(&mut const_keys);
     let binds_process = {
@@ -1693,12 +1707,7 @@ pub fn namespace_member_replaceable(ns: &str, member: &str) -> bool {
 
 /// Was `ns.member` (for a builtin namespace `ns`) replaced by program code?
 pub fn namespace_member_patched(ns: &str, member: &str) -> bool {
-    with_set(|s| {
-        s.contains(&(ns.to_string(), member.to_string()))
-            || s.contains(&(ns.to_string(), ANY_MEMBER.to_string()))
-            || (!s.namespace_pairs && namespace_handed_on(s, ns, member))
-    })
-    .unwrap_or(false)
+    lowered_namespace_call_form(ns, member) == NamespaceCallForm::Generic
 }
 
 fn static_written_in(s: &PatchedBuiltins, holder: &str, member: &str) -> bool {
@@ -1738,9 +1747,22 @@ pub struct DirectCall {
     pub member: String,
     /// The holder is an import, which the builtin-write scan does not resolve.
     pub imported: bool,
+    /// The call is the intrinsic arm of a namespace pair: bound to the member
+    /// only when no facts come and the scan picks that arm.
+    pub paired: bool,
 }
 
 impl DirectCall {
+    /// Is the call bound to the member under `s`? A pair is not while the
+    /// facts are to pick its arm, nor when it stays a pair or takes the
+    /// generic call ([`namespace_call_form`]).
+    fn bound_in(&self, s: &PatchedBuiltins) -> bool {
+        !self.paired
+            || self.holder.as_ref().is_some_and(|h| {
+                namespace_call_form(s, h, &self.member) == NamespaceCallForm::Direct
+            })
+    }
+
     /// Does the program write the member under a name the compiler reads?
     fn written_in(&self, s: &PatchedBuiltins) -> bool {
         match &self.holder {
@@ -1751,40 +1773,29 @@ impl DirectCall {
     }
 }
 
-/// The direct calls of each lowered module, by source path. This is the one
-/// source of what the compiler rewrites: the driver's re-lower test
-/// ([`static_queries_flip`]), the run-time keys ([`unnamed_bound_members`]) and
-/// the members the runtime guard refuses to replace ([`direct_members`]).
-static DIRECT_CALLS: std::sync::Mutex<BTreeMap<String, BTreeSet<DirectCall>>> =
-    std::sync::Mutex::new(BTreeMap::new());
-
 /// The lowering of module `path` starts (again): its earlier calls are gone.
 pub(crate) fn begin_direct_calls(path: &str) {
-    if let Ok(mut calls) = DIRECT_CALLS.lock() {
-        calls.remove(path);
-    }
+    lowering_notes::note(|notes| notes.direct_calls.insert(path.to_string(), BTreeSet::new()));
 }
 
 pub(crate) fn note_direct_call(path: &str, call: DirectCall) {
-    if let Ok(mut calls) = DIRECT_CALLS.lock() {
-        calls.entry(path.to_string()).or_default().insert(call);
-    }
+    lowering_notes::note(|notes| {
+        let calls = notes.direct_calls.entry(path.to_string()).or_default();
+        calls.insert(call);
+    });
 }
 
 /// The recorded direct calls of module `path`.
 #[cfg(test)]
 pub(crate) fn direct_calls_of(path: &str) -> BTreeSet<DirectCall> {
-    let calls = DIRECT_CALLS.lock().unwrap();
-    calls.get(path).cloned().unwrap_or_default()
+    let notes = lowering_notes::program();
+    notes.direct_calls.get(path).cloned().unwrap_or_default()
 }
 
 /// Does `set` turn a call some lowered module bound directly into a written
 /// one? The driver then re-lowers, as for any other entry it grew by.
 pub fn static_queries_flip(set: &PatchedBuiltins) -> bool {
-    DIRECT_CALLS.lock().is_ok_and(|calls| {
-        let mut calls = calls.values().flatten();
-        calls.any(|c| !c.imported && c.written_in(set))
-    })
+    lowering_notes::any_direct_call(set, |c, set| !c.imported && !c.paired && c.written_in(set))
 }
 
 /// The members some direct call is bound to, and the holders it reads them
@@ -1797,16 +1808,14 @@ pub fn unnamed_bound_members(set: &PatchedBuiltins) -> BTreeSet<String> {
     if crate::builtin_write_flag::allowed() {
         return BTreeSet::new();
     }
-    let Ok(calls) = DIRECT_CALLS.lock() else {
-        return BTreeSet::new();
-    };
-    calls
-        .values()
-        .flatten()
-        .flat_map(|c| c.holder.iter().chain([&c.member]))
-        .filter(|m| !named_anywhere(set, m))
-        .cloned()
-        .collect()
+    lowering_notes::with_direct_calls(|calls| {
+        calls
+            .filter(|c| c.bound_in(set))
+            .flat_map(|c| c.holder.iter().chain([&c.member]))
+            .filter(|m| !named_anywhere(set, m))
+            .cloned()
+            .collect()
+    })
 }
 
 /// The members the program calls directly and never writes by name, one
@@ -1815,15 +1824,12 @@ pub fn unnamed_bound_members(set: &PatchedBuiltins) -> BTreeSet<String> {
 /// runtime refuses it (`perry-runtime` `builtin_write_guard`). A member no
 /// call is bound to is not listed: its store is made and used.
 pub fn direct_members(set: &PatchedBuiltins) -> String {
-    let Ok(calls) = DIRECT_CALLS.lock() else {
-        return String::new();
-    };
-    let lines: BTreeSet<String> = calls
-        .values()
-        .flatten()
-        .filter(|c| !c.written_in(set))
-        .map(|c| format!("{}.{}\n", c.holder.as_deref().unwrap_or(""), c.member))
-        .collect();
+    let lines: BTreeSet<String> = lowering_notes::with_direct_calls(|calls| {
+        calls
+            .filter(|c| c.bound_in(set) && !c.written_in(set))
+            .map(|c| format!("{}.{}\n", c.holder.as_deref().unwrap_or(""), c.member))
+            .collect()
+    });
     lines.into_iter().collect()
 }
 
@@ -1910,18 +1916,8 @@ pub fn global_function_patched(name: &str) -> bool {
 
 /// May something the scan cannot name replace a builtin namespace binding: a
 /// program store into the global object under a non-static key
-/// ([`GLOBAL_ANY_KEY`])? Dynamic code does not: it writes no builtin namespace
-/// member (owner rule 2026-11-29), so it guards no call. Then a
-/// direct namespace call that binds its intrinsic is guarded by
-/// `Pristine(namespace)`, the shadow bit of the namespace's member holder
-/// (`Expr::NamespacePatched`), and takes the generic call when it is set. The
-/// runtime sets the bit from the global object's store funnel, whoever writes.
-pub fn namespace_call_guarded() -> bool {
-    namespace_call_guarded_by_scan() || with_set(|s| s.namespace_pairs).unwrap_or(false)
-}
-
-/// [`namespace_call_guarded`] without the facts lowering's pairs: what the
-/// syntactic scan alone guards.
+/// ([`GLOBAL_ANY_KEY`])? Then a direct namespace call is guarded
+/// ([`NamespaceCallForm::Guarded`]) also with no facts to come.
 pub fn namespace_call_guarded_by_scan() -> bool {
     with_set(global_any_key_store).unwrap_or(false)
 }

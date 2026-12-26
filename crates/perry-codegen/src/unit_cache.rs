@@ -54,6 +54,8 @@ struct Shared {
     identity: String,
     check: bool,
     reuse: bool,
+    /// Entries are written.
+    keep: bool,
     reused: AtomicUsize,
     compiled: AtomicUsize,
     stored: AtomicUsize,
@@ -65,6 +67,8 @@ pub struct UnitStore {
     shared: Arc<Shared>,
     /// The module (or link-stage product) a check failure names.
     owner: Arc<str>,
+    /// The entries asked for through this handle and its clones.
+    units: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 /// Restores the thread's previous store when dropped.
@@ -106,6 +110,25 @@ impl UnitStore {
         )
     }
 
+    /// A store that keeps no object and has none: it names the units of a
+    /// build, for a comparison with another build's.
+    pub fn naming(identity: String) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                directory: PathBuf::new(),
+                identity,
+                check: false,
+                reuse: false,
+                keep: false,
+                reused: AtomicUsize::new(0),
+                compiled: AtomicUsize::new(0),
+                stored: AtomicUsize::new(0),
+            }),
+            owner: Arc::from("program"),
+            units: Default::default(),
+        }
+    }
+
     fn with_policy(directory: PathBuf, identity: String, check: bool, reuse: bool) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -113,11 +136,13 @@ impl UnitStore {
                 identity,
                 check,
                 reuse,
+                keep: true,
                 reused: AtomicUsize::new(0),
                 compiled: AtomicUsize::new(0),
                 stored: AtomicUsize::new(0),
             }),
             owner: Arc::from("program"),
+            units: Default::default(),
         }
     }
 
@@ -126,7 +151,14 @@ impl UnitStore {
         Self {
             shared: Arc::clone(&self.shared),
             owner: Arc::from(owner),
+            units: Default::default(),
         }
+    }
+
+    /// The input hashes of the units compiled or reused through this handle.
+    pub fn units(&self) -> Vec<String> {
+        let units = self.units.lock().unwrap_or_else(|e| e.into_inner());
+        units.iter().cloned().collect()
     }
 
     /// `(reused, compiled)` units so far.
@@ -168,6 +200,10 @@ impl UnitStore {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
+        self.units
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.clone());
         UnitEntry {
             path: self.shared.directory.join(name),
             store: self.clone(),
@@ -271,7 +307,7 @@ impl UnitEntry {
         let shared = &self.store.shared;
         shared.compiled.fetch_add(1, Ordering::Relaxed);
         // Such an object points at files that this build deletes.
-        if object.is_empty() || crate::debug_units::names_retained_unit(object) {
+        if !shared.keep || object.is_empty() || crate::debug_units::names_retained_unit(object) {
             return Ok(());
         }
         if shared.check {

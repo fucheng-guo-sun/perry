@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
+use super::record::{self, Stage};
 use super::source_prep::{worker_count, PrepSettings, SourcePrefetch, WalkSources};
 use super::*;
+use perry_parser::reads::AskPath;
 
 /// Collect all modules to compile (transitive closure of imports) in a
 /// single walk.
@@ -13,7 +15,7 @@ pub(crate) fn collect_modules(
     visited: &mut HashSet<PathBuf>,
     format: OutputFormat,
     target: Option<&str>,
-    next_class_id: &mut perry_hir::ClassId,
+    class_ids: &perry_hir::ClassIds,
     skip_transforms: bool,
     progress: &VerboseProgress,
     parse_cache: Option<&mut ParseCache>,
@@ -24,7 +26,7 @@ pub(crate) fn collect_modules(
         visited,
         format,
         target,
-        next_class_id,
+        class_ids,
         skip_transforms,
         progress,
         parse_cache,
@@ -46,31 +48,35 @@ pub(crate) fn collect_modules_with_sources(
     visited: &mut HashSet<PathBuf>,
     format: OutputFormat,
     target: Option<&str>,
-    next_class_id: &mut perry_hir::ClassId,
+    class_ids: &perry_hir::ClassIds,
     skip_transforms: bool,
     progress: &VerboseProgress,
     parse_cache: Option<&mut ParseCache>,
     mut sources: WalkSources,
 ) -> Result<()> {
     sources.start(ctx, target);
+    record::begin_walk(ctx);
+    ctx.inline_pool = Default::default();
     let workers = worker_count(ctx);
     let settings = (workers > 0)
         .then(|| PrepSettings::of(ctx, target, &sources))
         .flatten();
     let Some(settings) = settings else {
-        return walk_modules(
+        let result = walk_modules(
             entry_path,
             ctx,
             visited,
             format,
             target,
-            next_class_id,
+            class_ids,
             skip_transforms,
             progress,
             parse_cache,
             None,
             &mut sources,
         );
+        ctx.inline_pool = Default::default();
+        return result;
     };
     let prefetch = SourcePrefetch::default();
     let stack_bytes = crate::compiler_stack_bytes();
@@ -89,7 +95,7 @@ pub(crate) fn collect_modules_with_sources(
             visited,
             format,
             target,
-            next_class_id,
+            class_ids,
             skip_transforms,
             progress,
             parse_cache,
@@ -97,6 +103,7 @@ pub(crate) fn collect_modules_with_sources(
             &mut sources,
         );
         prefetch.finish();
+        ctx.inline_pool = Default::default();
         result
     })
 }
@@ -108,7 +115,7 @@ fn walk_modules(
     visited: &mut HashSet<PathBuf>,
     format: OutputFormat,
     target: Option<&str>,
-    next_class_id: &mut perry_hir::ClassId,
+    class_ids: &perry_hir::ClassIds,
     skip_transforms: bool,
     progress: &VerboseProgress,
     mut parse_cache: Option<&mut ParseCache>,
@@ -118,19 +125,21 @@ fn walk_modules(
     // Hand every path pushed onto the walk stack to the source-prep workers,
     // in push order (the last pushed is popped first). Skips paths already
     // collected; a path collected later is released when the walk pops it.
-    let submit = |pushed: &[WorkFrame], visited: &HashSet<PathBuf>| {
-        if let Some(prefetch) = prefetch {
-            prefetch.submit(pushed.iter().filter_map(|frame| match frame {
-                WorkFrame::Enter(path) | WorkFrame::EnterWorkerUrl(path)
-                    if !visited.contains(path) =>
-                {
-                    Some(path)
-                }
-                _ => None,
-            }));
-        }
-    };
-    let entry_canonical = entry_path.canonicalize()?;
+    // So is one whose record says that no file it read has changed.
+    let submit =
+        |ctx: &mut CompilationContext, pushed: &[WorkFrame], visited: &HashSet<PathBuf>| {
+            if let Some(prefetch) = prefetch {
+                prefetch.submit(pushed.iter().filter_map(|frame| match frame {
+                    WorkFrame::Enter(path) | WorkFrame::EnterWorkerUrl(path)
+                        if !visited.contains(path) && !record::same_files(ctx, path) =>
+                    {
+                        Some(path)
+                    }
+                    _ => None,
+                }));
+            }
+        };
+    let entry_canonical = entry_path.ask_canonicalize()?;
     ctx.reexport_pruner.root(&entry_canonical);
     let mut states: HashMap<PathBuf, VisitState> = HashMap::new();
     let mut stack = vec![WorkFrame::Enter(entry_path.clone())];
@@ -146,7 +155,7 @@ fn walk_modules(
     // to a `.next/server` directory (a Next.js standalone bundle).
     if let Some(entry_dir) = entry_path.parent() {
         let next_server_dir = entry_dir.join(".next").join("server");
-        if next_server_dir.is_dir() {
+        if next_server_dir.ask_is_dir() {
             let mut next_js_files = Vec::new();
             collect_js_files_recursive(&next_server_dir, &mut next_js_files);
             if !next_js_files.is_empty() {
@@ -162,12 +171,12 @@ fn walk_modules(
                 for f in next_js_files {
                     stack.push(WorkFrame::Enter(f));
                 }
-                submit(&stack, visited);
+                submit(ctx, &stack, visited);
             }
         }
     }
     if stack.len() == 1 {
-        submit(&stack, visited);
+        submit(ctx, &stack, visited);
     }
     loop {
         while let Some(frame) = stack.pop() {
@@ -176,21 +185,33 @@ fn walk_modules(
                 WorkFrame::EnterWorkerUrl(next_path) => (next_path, true),
                 WorkFrame::Finish(prepared) => {
                     let canonical = prepared.canonical.clone();
-                    collect_module_finish(
-                        prepared,
-                        ctx,
-                        next_class_id,
-                        visited,
-                        target,
-                        skip_transforms,
-                        progress,
-                    )?;
+                    if !skip_transforms {
+                        inline_pool::sync(ctx)?;
+                    }
+                    if !record::finish_again(ctx, &prepared, class_ids) {
+                        let lowered = ctx.walk_records.is_some().then(|| {
+                            // Kept for the module's record.
+                            std::sync::Arc::clone(&prepared.hir_module)
+                        });
+                        let of = Some((Stage::Finish, canonical.as_path()));
+                        ModuleWalk::run_counting(ctx, of, class_ids, |unit| {
+                            collect_module_finish(
+                                prepared,
+                                unit,
+                                visited,
+                                target,
+                                skip_transforms,
+                                progress,
+                            )
+                        })?;
+                        record::finished(ctx, lowered);
+                    }
                     states.insert(canonical, VisitState::Done);
                     continue;
                 }
             };
             let canonical = next_path
-                .canonicalize()
+                .ask_canonicalize()
                 .map_err(|e| anyhow!("Failed to canonicalize {}: {}", next_path.display(), e))?;
             // Worker/asset/standalone roots can enter outside ordinary
             // import edges. Their full namespace must remain available.
@@ -217,19 +238,31 @@ fn walk_modules(
                 ..Default::default()
             });
 
-            let discovered = collect_module_one(
-                &next_path,
-                canonical.clone(),
-                ctx,
-                visited,
-                format,
-                target,
-                next_class_id,
-                progress,
-                parse_cache.as_deref_mut(),
-                prefetch,
-                sources,
-            );
+            // A failed module's writes count too: the walk goes on after a
+            // worker URL entry that does not compile.
+            let again = record::enter_again(ctx, &next_path, &canonical, class_ids);
+            let discovered = again.map(Ok).unwrap_or_else(|| {
+                let of = Some((Stage::Enter, canonical.as_path()));
+                let mut discovered = ModuleWalk::run_counting(ctx, of, class_ids, |unit| {
+                    collect_module_one(
+                        &next_path,
+                        canonical.clone(),
+                        unit,
+                        visited,
+                        format,
+                        target,
+                        progress,
+                        parse_cache.as_deref_mut(),
+                        prefetch,
+                        sources,
+                    )
+                });
+                if let Ok(discovered) = &mut discovered {
+                    record::entered(ctx, &next_path, discovered);
+                }
+                discovered
+            });
+            let reexported = reexport_prune::activate(ctx);
             if let Some(prefetch) = prefetch {
                 prefetch.release(&canonical);
             }
@@ -256,15 +289,15 @@ fn walk_modules(
                 states.insert(canonical, VisitState::Done);
             }
             let pushed_from = stack.len();
-            for child in discovered.children.into_iter().rev() {
-                stack.push(WorkFrame::Enter(child));
-            }
-            submit(&stack[pushed_from..], visited);
+            let children = discovered.children.into_iter().chain(reexported);
+            stack.extend(children.map(WorkFrame::Enter));
+            stack[pushed_from..].reverse();
+            submit(ctx, &stack[pushed_from..], visited);
         }
         let workers = worker_url::accept_pending(ctx, visited);
         if !workers.is_empty() {
             stack.extend(workers.into_iter().rev().map(WorkFrame::EnterWorkerUrl));
-            submit(&stack, visited);
+            submit(ctx, &stack, visited);
             continue;
         }
         let pending = reexport_prune::settle(ctx);
@@ -273,13 +306,13 @@ fn walk_modules(
             // can be written, and it imports no compiled module itself.
             if let Some(support) = write_cjs_support(ctx, visited, &entry_canonical)? {
                 stack.push(WorkFrame::Enter(support));
-                submit(&stack, visited);
+                submit(ctx, &stack, visited);
                 continue;
             }
             break;
         }
         stack.extend(pending.into_iter().rev().map(WorkFrame::Enter));
-        submit(&stack, visited);
+        submit(ctx, &stack, visited);
     }
     worker_url::link_accepted(ctx, format);
     super::unresolved::report(ctx)
@@ -313,7 +346,8 @@ fn write_cjs_support(
     // the object cache keyed by it) as it was.
     super::super::cache_files::write_if_changed(&path, &source)
         .map_err(|e| anyhow!("write {}: {}", path.display(), e))?;
-    let canonical = path.canonicalize()?;
+    perry_parser::reads::note_written(&path);
+    let canonical = path.ask_canonicalize()?;
     if visited.contains(&canonical) {
         return Ok(None);
     }
