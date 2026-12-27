@@ -34,6 +34,8 @@ function build(n: u32): u32 {
 | `addressOf(x)` | The address of a struct or an array, as a `u64` |
 | `fromAddress(Slot, at)` | The struct at an address |
 | `fromAddress(u32, at, n)` | `n` numbers at an address, sharing the same memory |
+| `thread(run, job)` | Starts `run(job)` on a new thread and returns the `Thread` |
+| `join(t)` | Waits until the thread `t` has returned. A thread is joined once |
 
 A struct is an ordinary class whose constructor takes no arguments.
 
@@ -48,6 +50,50 @@ Memory is kept as declared in Perry's native files, those that start with
   code; keep those in a field of a class of the native file and pass the object.
 - `perry compile --native-debug` checks all of this while the program runs, and
   names the line of each mistake and of all memory that was never freed.
+- `thread(run, job)` starts a real thread. `run` is a function of a native file
+  that takes one object and returns nothing. All threads share all memory, and
+  only `Atomics` makes an access safe that another thread can make at the same
+  time. `--native-debug` checks every thread, and names each thread that was
+  never joined or is joined twice.
+- `perry compile --native-sanitize thread` reports two threads that use the same
+  memory with nothing that orders them, and `--native-sanitize address` memory
+  that is used after `free` or outside of what was allocated.
+
+## Functions of C
+
+In a native file, `declare function` with the name and the types of a C function
+is that function, and a call of it is a direct call. Node.js and Bun have no
+such function, so a file that declares one runs only in Perry.
+
+`@perryts/native/c` has the declarations of `open`, `creat`, `close`, `read`,
+`write`, `pread`, `pwrite`, `fsync`, `ftruncate` and `unlink`. In Node.js and
+Bun the same names do the same thing with `node:fs`, so a file that imports them
+gives the same results in all three:
+
+```ts
+"use native"
+import { alloc, u8, type u32 } from "@perryts/native"
+import { close, creat, open, pread, pwrite } from "@perryts/native/c"
+
+export function roundTrip(path: Uint8Array): u32 {
+  using bytes = alloc(u8, 4)
+  bytes[0] = 200
+  const fd = creat(path, 0o644)
+  pwrite(fd, bytes, 4n, 0n)
+  close(fd)
+  bytes[0] = 0
+  const again = open(path, 0, 0)
+  pread(again, bytes, 4n, 0n)
+  close(again)
+  return bytes[0]
+}
+```
+
+A path is its bytes in a `Uint8Array` with a 0 byte after them. An array goes
+to C as its address, and the length is the argument beside it. A function that
+fails returns -1. The `flags` of `open` are the numbers of the system, which
+differ between Linux and macOS, except 0 for reading; `creat` is the same
+everywhere. Nothing compares a declaration with the C function it names.
 
 ## Numbers
 
@@ -73,6 +119,11 @@ them up. There:
 - Offsets work inside arrays of numbers, but not between structs, because
   JavaScript does not know how many bytes a struct takes. For the same reason,
   only numbers count towards the size of an arena.
+
+Threads run one after another there, and in Perry's regular files: `thread`
+calls `run(job)` and returns when it is done, and `join` only checks that a
+thread is joined once. So a program whose result depends on which thread runs
+first, or in which one thread waits for another, does not run there.
 
 `using` needs Node.js 24 or later, Bun, or a compiler that translates it.
 

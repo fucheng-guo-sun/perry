@@ -191,6 +191,7 @@ js_array_length	i32u	ptr
 js_array_length__Arr	i32u	ptr
 js_array_length_leaf	i64	ptr
 js_array_like_to_array	ptr	f64
+js_array_literal_push	ptr	ptr,f64
 js_array_live_head	i64	i64
 js_array_m_at1	f64	f64,f64
 js_array_m_entries0	f64	f64
@@ -259,8 +260,6 @@ js_array_push_guard	void	ptr,i32u
 js_array_push_hole	ptr	ptr
 js_array_push_jsvalue	ptr	ptr,i64
 js_array_push_list	ptr	ptr,ptr
-js_array_push_spread_any	ptr	ptr,f64
-js_array_push_spread_f64	ptr	ptr,ptr
 js_array_push_u31_with_length	ptr	ptr,i32u,ptr
 js_array_push_variadic	ptr	ptr,ptr,i32u
 js_array_record_abrupt	void	f64,f64,f64,i32u
@@ -278,6 +277,7 @@ js_array_reduce	f64	ptr,ptr,i32s,f64
 js_array_reduce_end	f64	f64
 js_array_reduce_right	f64	ptr,ptr,i32s,f64
 js_array_refresh_local_head	f64	f64
+js_array_remove_value	i32u	ptr,i64
 js_array_rest_encode	f64	f64
 js_array_rest_get	f64	f64,f64
 js_array_rest_push	ptr	ptr,f64,i32u
@@ -311,6 +311,7 @@ js_array_splice_delete_count	i32s	f64
 js_array_splice_values	ptr	f64,f64,f64,ptr,i32u,ptr
 js_array_spread_append	ptr	ptr,f64
 js_array_spread_append_iterator	ptr	ptr,f64
+js_array_spread_first	ptr	f64,i32u
 js_array_subclass_init	f64	f64,f64
 js_array_subclass_init_args	f64	f64,ptr,usize
 js_array_to_locale_string	ptr	ptr,f64,f64
@@ -1552,7 +1553,7 @@ js_ext_net_is_socket_address_handle	i32s	i64
 js_ext_net_is_socket_handle	i32s	i64
 js_ext_net_nm_install	void	
 js_ext_net_server_listen_args	f64	i64,ptr,usize
-js_ext_net_set_tls_metadata	void	i64,ptr,usize,ptr,usize,i64
+js_ext_net_set_tls_metadata	void	i64,ptr,usize,ptr,usize
 js_ext_net_socket_alloc	i64	f64
 js_ext_net_socket_connect	i64	f64,f64,f64
 js_ext_net_socket_emit	f64	i64,i64,ptr,usize
@@ -1575,7 +1576,6 @@ js_ext_net_socket_set_ref	void	i64,i32s
 js_ext_net_socket_tls_authorized	f64	i64
 js_ext_net_socket_tls_encrypted	f64	i64
 js_ext_net_socket_tls_servername	f64	i64
-js_ext_net_socket_tls_session	ptr	i64
 js_ext_net_socket_tls_session_reused	f64	i64
 js_ext_net_socket_write	f64	i64,i64
 js_ext_net_socket_write3	f64	i64,f64,f64,f64
@@ -1726,9 +1726,6 @@ js_fs_promises_mkdir	f64	f64,f64
 js_fs_promises_read_file	f64	f64,f64
 js_fs_promises_rmdir	f64	f64,f64
 js_fs_promises_write_file	f64	f64,f64,f64
-js_fs_read_callback	f64	f64,f64,f64,f64,f64,f64
-js_fs_read_callback_options	f64	f64,f64,f64,f64
-js_fs_read_callback_short	f64	f64,f64,f64
 js_fs_read_file_binary	ptr	f64
 js_fs_read_file_binary_options	ptr	f64,f64
 js_fs_read_file_callback	f64	f64,f64,f64
@@ -1743,7 +1740,6 @@ js_fs_readlink_callback	f64	f64,f64,f64
 js_fs_readlink_dispatch	f64	f64,f64
 js_fs_readlink_sync	i64	f64
 js_fs_readlink_sync_options	i64	f64,f64
-js_fs_readv_callback	f64	f64,f64,f64,f64
 js_fs_readv_sync	f64	f64,f64,f64
 js_fs_realpath_callback	f64	f64,f64,f64
 js_fs_realpath_dispatch	f64	f64,f64
@@ -1792,10 +1788,7 @@ js_fs_utimes_callback	f64	f64,f64,f64,f64
 js_fs_utimes_sync	i32s	f64,f64,f64
 js_fs_watch	f64	f64,f64,f64
 js_fs_watch_file	f64	f64,f64,f64
-js_fs_write_buffer_callback	f64	f64,f64,f64,f64,f64,f64
-js_fs_write_buffer_callback_options	f64	f64,f64,f64,f64
 js_fs_write_buffer_sync	f64	f64,f64,f64,f64,f64
-js_fs_write_callback	f64	f64,f64,f64
 js_fs_write_file_callback	f64	f64,f64,f64,f64
 js_fs_write_file_sync	i32s	f64,f64
 js_fs_write_file_sync_options	i32s	f64,f64,f64
@@ -1803,7 +1796,6 @@ js_fs_write_string_sync_options	f64	f64,f64,f64
 js_fs_write_sync	f64	f64,f64
 js_fs_write_sync_args	f64	f64,f64,f64,f64
 js_fs_write_sync_options_dispatch	f64	f64,f64,f64
-js_fs_writev_callback	f64	f64,f64,f64,f64
 js_fs_writev_sync	f64	f64,f64,f64
 js_function_apply	f64	f64,f64,f64
 js_function_apply_proxy	f64	f64,f64,f64
@@ -1956,7 +1948,6 @@ js_http_client_request_reused_socket	f64	i64
 js_http_client_request_set_keep_alive	f64	i64,f64,f64
 js_http_client_request_set_no_delay	f64	i64,f64
 js_http_client_request_socket	f64	i64
-js_http_client_request_standalone_new	i64	f64
 js_http_client_request_uncork	f64	i64
 js_http_client_request_writable_ended	f64	i64
 js_http_client_request_writable_finished	f64	i64
@@ -2204,10 +2195,9 @@ js_math_log	f64	f64
 js_math_log10	f64	f64
 js_math_log1p	f64	f64
 js_math_log2	f64	f64
-js_math_max_array	f64	i64
 js_math_max_n	f64	ptr,i32u
-js_math_min_array	f64	i64
 js_math_min_n	f64	ptr,i32u
+js_math_minmax_spread	f64	f64,i32s
 js_math_pow	f64	f64,f64
 js_math_random	f64	
 js_math_round	f64	f64
@@ -2789,7 +2779,7 @@ js_node_stream_method_pause	f64	i64
 js_node_stream_method_pipe	f64	i64,f64,f64
 js_node_stream_method_prepend_listener	f64	i64,f64,f64
 js_node_stream_method_prepend_once_listener	f64	i64,f64,f64
-js_node_stream_method_push	f64	i64,f64
+js_node_stream_method_push_encoded	f64	i64,f64,f64
 js_node_stream_method_raw_listeners	i64	i64,f64
 js_node_stream_method_read	f64	i64,f64
 js_node_stream_method_readable	f64	i64
@@ -2808,7 +2798,7 @@ js_node_stream_method_set_encoding	f64	i64,f64
 js_node_stream_method_set_max_listeners	f64	i64,f64
 js_node_stream_method_uncork	f64	i64
 js_node_stream_method_unpipe	f64	i64,f64
-js_node_stream_method_unshift	f64	i64,f64
+js_node_stream_method_unshift_encoded	f64	i64,f64,f64
 js_node_stream_method_writable	f64	i64
 js_node_stream_method_writable_corked	f64	i64
 js_node_stream_method_writable_ended	f64	i64
@@ -2998,7 +2988,7 @@ js_object_prevent_extensions	f64	f64
 js_object_property_is_enumerable	f64	f64,f64
 js_object_record_get_by_bytes	i64	ptr,ptr,usize
 js_object_record_set_by_bytes	i32s	ptr,ptr,usize,i64
-js_object_rest	ptr	ptr,ptr
+js_object_rest	ptr	f64,ptr
 js_object_rest_get	f64	f64,f64
 js_object_rest_lanes	f64	f64,i32s
 js_object_rest_set	f64	f64,f64,f64,i32s
@@ -3608,20 +3598,31 @@ js_readline_clear_screen_down_args	f64	ptr
 js_readline_close	f64	i64
 js_readline_create_interface	i64	f64
 js_readline_cursor_to_args	f64	ptr
+js_readline_emit	f64	i64,ptr,ptr
 js_readline_emit_keypress_events_args	f64	ptr
+js_readline_event_names	f64	i64
 js_readline_get_cursor_pos	i64	i64
+js_readline_get_max_listeners	f64	i64
 js_readline_get_prompt	ptr	i64
 js_readline_has_active	i32s	
 js_readline_iterator	i64	i64
 js_readline_line	ptr	i64
+js_readline_listener_count	f64	i64,ptr
+js_readline_listeners	f64	i64,ptr
 js_readline_move_cursor_args	f64	ptr
-js_readline_on	f64	i64,ptr,i64
+js_readline_off	i64	i64,ptr,i64
+js_readline_on	i64	i64,ptr,i64
+js_readline_once	i64	i64,ptr,i64
 js_readline_pause	i64	i64
+js_readline_prepend	i64	i64,ptr,i64
+js_readline_prepend_once	i64	i64,ptr,i64
 js_readline_process_pending	i32s	
 js_readline_promises_readline_new	f64	f64,f64
 js_readline_prompt	f64	i64
-js_readline_question	f64	i64,ptr,i64
+js_readline_question	f64	i64,ptr,f64,f64
+js_readline_remove_all_listeners	i64	i64,f64
 js_readline_resume	i64	i64
+js_readline_set_max_listeners	i64	i64,f64
 js_readline_set_prompt	f64	i64,ptr
 js_readline_set_raw_mode	f64	f64
 js_readline_stdin_destroy	f64	
@@ -4495,6 +4496,7 @@ js_tls_client_attach_socket_prototype	void	i64
 js_tls_client_certificate	f64	i64,i32s,f64
 js_tls_client_check_identity	f64	i64,f64,ptr
 js_tls_client_check_identity_from_metadata	f64	i64,ptr
+js_tls_client_export_keying_material	f64	i64,f64,f64,f64
 js_tls_client_is_connected	i32s	i64
 js_tls_client_preflight	i32s	f64,ptr,usize,f64,ptr
 js_tls_client_record_closed	void	i64
@@ -4515,6 +4517,7 @@ js_tls_hot_claim_slot	i32u	ptr,usize,usize
 js_tls_hot_claimed_slots	i32u	
 js_tls_identity_error	f64	ptr,usize,ptr,usize
 js_tls_is_secure_context	bool	f64
+js_tls_lend_exporter	void	ptr
 js_tls_lend_verifier	void	ptr,ptr
 js_tls_prepare_connect	void	
 js_tls_process_pending	i32s	

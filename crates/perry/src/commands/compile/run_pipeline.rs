@@ -72,6 +72,8 @@ use explicit_target::{
     validate_explicit_target, ANDROID_WIDGET_TARGET_NAMES, IOS_WIDGET_TARGET_NAMES,
     WATCHOS_WIDGET_TARGET_NAMES, WEAROS_TILE_TARGET_NAMES, WEB_LEGACY_TARGET_NAMES,
 };
+pub(crate) use link_stage::AtomCensuses;
+pub(crate) use static_shapes::BirthsPass;
 
 /// What a perry built without `target-wasi` says for `--target web`; it never falls back to the previous backend.
 #[cfg_attr(feature = "target-wasi", allow(dead_code))]
@@ -138,6 +140,7 @@ fn run(
     // The flag is folded into `target`; the build-cache key hashes the whole args.
     args.wasi_preview = None;
     c_library::check_target(&args.output_type, args.target.as_deref())?;
+    super::native_files::check_sanitizer(&args)?;
     super::wasi_flavour::require_support(args.target.as_deref())?;
     // #13717: fail an unrecognized explicit `--target` up-front, before any
     // object is emitted for the host triple.
@@ -161,6 +164,7 @@ fn compile_target(
     verbose: u8,
     web_ui: Option<&mut bool>,
 ) -> Result<CompileResult> {
+    let started = std::time::SystemTime::now();
     if let Some(walks) = walks.as_deref_mut() {
         walks.begin_build();
     }
@@ -187,8 +191,13 @@ fn compile_target(
         bunfs_text_modules,
         explain_lowering,
     } = context::create(&args, opt_report_format)?;
-    let build_cache_probe =
-        BuildCacheProbe::new(&args, &project_root, &ctx.cache_root, &ctx.cache_dir);
+    let build_cache_probe = BuildCacheProbe::new(
+        &args,
+        &project_root,
+        &ctx.cache_root,
+        &ctx.cache_dir,
+        started,
+    );
     let build_cache_stats = build_cache_probe.probe();
     if build_cache_stats.hit {
         if let OutputFormat::Json = format {
@@ -242,6 +251,21 @@ fn compile_target(
             is_dylib: false,
             codegen_cache_stats: None,
         });
+    }
+
+    // A session whose program is the one it built last has its executable.
+    if let Some(kept) = &ctx.pass_results {
+        let target = args.target.as_deref();
+        if kept
+            .build
+            .ends_here(ctx.walked.as_ref(), &build_cache_probe, target)
+        {
+            let built = build_cache_probe.compile_result_for_hit();
+            if let OutputFormat::Text = format {
+                println!("Program unchanged: {}", built.output_path.display());
+            }
+            return Ok(built);
+        }
     }
 
     // A C library is its native files alone: nothing of the regular pipeline
@@ -402,7 +426,7 @@ fn compile_target(
         &ctx.native_modules,
         &mut exported_object_literals,
         object_literal_writes,
-    );
+    )?;
 
     let target = args.target.clone();
 
@@ -737,6 +761,7 @@ fn compile_target(
         compiled_features: &compiled_features,
         ctx: &ctx,
         edges: super::resolve::edges::Edges::new(&ctx),
+        namespace_starts: Default::default(),
         deferred_namespace_export_targets: &deferred_namespace_export_targets,
         deferred_readiness: &deferred_readiness,
         disable_buffer_fast_path,
@@ -776,16 +801,11 @@ fn compile_target(
         thread_literal_module_prefixes: &thread_literal_module_prefixes,
         verify_native_regions,
     };
-    let prepare_module = |path: &PathBuf,
-                          hir_module: &perry_hir::Module,
-                          contracts_only: bool|
-     -> Result<perry_codegen::CompileOptions, String> {
-        module_options::prepare_module(&module_options_env, path, hir_module, contracts_only)
-    };
+    let mut module_options = module_options::PreparedOptions::of(&module_options_env, &module_pool);
     let program_layouts::Layouts {
         constructor_contracts,
         program_layouts,
-    } = program_layouts::compute(&args, &ctx, &prepare_module, program_facts.as_deref())?;
+    } = program_layouts::compute(&args, &ctx, &module_options, program_facts.as_deref())?;
     // Design step 4 (DESIGN 7.2): link-time ShapeIds. Collect the content of
     // every class birth each module's string pool will mint — from codegen's
     // own derivation, run on the options the module's codegen gets — and
@@ -859,7 +879,7 @@ fn compile_target(
     } = static_shapes::assign(
         &ctx,
         &module_pool,
-        &prepare_module,
+        &mut module_options,
         &constructor_contracts,
         &program_layouts,
         &program_facts,
@@ -871,6 +891,11 @@ fn compile_target(
         &layout_bands,
         args.output_type == "executable",
         target.as_deref(),
+        // A build that must lower every module takes no births over either.
+        ctx.pass_results
+            .as_deref()
+            .filter(|_| cache_enabled)
+            .map(|kept| &kept.births),
     )?;
     let realm_reach = realm_reach::close(&ctx)?;
     let reach_report = super::reach_report::start(&ctx, args.output_type != "executable")?;
@@ -911,8 +936,7 @@ fn compile_target(
     // final HIR. Measurement dump only (`PERRY_FNINFER_DUMP=<path>`).
     super::fn_infer::dump(&ctx.native_modules);
     let static_shape_ids_by_module = static_shapes::by_module(
-        &ctx,
-        &prepare_module,
+        &module_options,
         module_births,
         &static_shape_ids,
         static_shape_started,
@@ -948,14 +972,14 @@ fn compile_target(
     };
     #[cfg_attr(not(feature = "target-wasi"), allow(unused_mut))]
     let mut prepared_options = module_options::prepare_all(
-        &ctx,
+        &module_options_env,
+        &constructor_contracts,
+        &program_layouts,
         &module_pool,
         &codegen_modules,
-        &prepare_module,
-        &constructor_contracts,
+        module_options,
         &program_facts,
         &accessor_symbol,
-        &program_layouts,
         &realm_reach,
     );
     program_step("module options", Some(options_started));

@@ -203,9 +203,9 @@ pub use char_ops::{
 #[cfg(test)]
 pub(crate) use char_ops::test_utf16_index_entries;
 pub(crate) use char_ops::{
-    encode_3byte_wtf8, js_string_from_char_code_values, js_string_from_code_point_values,
-    prune_dead_utf16_indexes, scan_utf16_index_roots_mut, string_from_code_unit,
-    string_property_get_canonical,
+    code_unit_value, code_units, encode_3byte_wtf8, js_string_from_char_code_values,
+    js_string_from_code_point_values, prune_dead_utf16_indexes, scan_utf16_index_roots_mut,
+    string_from_code_unit, string_property_get_canonical,
 };
 pub use compare::{
     js_string_compare, js_string_ends_with, js_string_ends_with_at, js_string_equals,
@@ -728,31 +728,6 @@ pub(crate) fn wtf8_step(bytes: &[u8], i: usize) -> (usize, usize, u32) {
         2,
         ((b as u32 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F),
     )
-}
-
-/// Convert a UTF-16 code unit index to a WTF-8 byte offset.
-/// Returns `bytes.len()` if `utf16_idx` is past the end.
-///
-/// Bounds-driven byte walk (#6085): the previous `s.chars()` loop decoded
-/// through the UTF-8-validity assumption, which over-reads an exact-sized
-/// payload ending in a truncated multi-byte lead. `wtf8_step` reads only
-/// bounds-checked bytes; valid input maps identically.
-#[inline]
-pub(crate) fn utf16_offset_to_byte_offset(bytes: &[u8], utf16_idx: usize) -> usize {
-    if utf16_idx == 0 {
-        return 0;
-    }
-    let mut byte_off = 0usize;
-    let mut u16_count = 0usize;
-    while byte_off < bytes.len() {
-        if u16_count >= utf16_idx {
-            return byte_off;
-        }
-        let (advance, units, _) = wtf8_step(bytes, byte_off);
-        byte_off = (byte_off + advance).min(bytes.len());
-        u16_count += units;
-    }
-    byte_off // past the end → return full byte length
 }
 
 /// Heap storage policy for `StringHeader` strings.

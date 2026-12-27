@@ -704,6 +704,8 @@ fn generate<'a>(
         Some("guardonce-test") => crate::model::guard::GuardOnceSabotage::Test,
         Some("guardonce-marker") => crate::model::guard::GuardOnceSabotage::Marker,
         Some("guardonce-attach-fired") => crate::model::guard::GuardOnceSabotage::AttachFired,
+        Some("guardsplit-drop") => crate::model::guard::GuardOnceSabotage::SplitDrop,
+        Some("guardsplit-plain") => crate::model::guard::GuardOnceSabotage::SplitPlain,
         Some("guardattach-stale") => crate::model::guard::GuardOnceSabotage::AttachStale,
         _ => crate::model::guard::GuardOnceSabotage::None,
     };
@@ -737,12 +739,24 @@ fn generate<'a>(
     g.m.elem_undef = !cfg.no_elem_undef;
     g.m.elem_undef_sabotage = cfg.sabotage.as_deref() == Some("arrundef");
     g.m.copy_len_sabotage = cfg.sabotage.as_deref() == Some("copylen");
+    g.m.rest_len_sabotage = cfg.sabotage.as_deref() == Some("restlen");
     g.m.str_finite_sabotage = cfg.sabotage.as_deref() == Some("strfinite");
+    g.m.split_const_sabotage = cfg.sabotage.as_deref() == Some("splitconst");
+    g.m.text_sabotage = ["htmltag", "htmlrun", "textthis", "normkeep"]
+        .into_iter()
+        .find(|s| cfg.sabotage.as_deref() == Some(*s));
+    g.m.idx_self.sabotage = cfg.sabotage.as_deref() == Some("idxself");
     g.m.rest_spread_sabotage = match cfg.sabotage.as_deref() {
         Some("restspread") => 1,
         Some("restspread-other") => 2,
         Some("restspread-any") => 3,
         Some("restspread-swap") => 4,
+        _ => 0,
+    };
+    g.m.index_copy_sabotage = match cfg.sabotage.as_deref() {
+        Some("slicepos") => 1,
+        Some("slicepos-next") => 2,
+        Some("slicepos-spreads") => 3,
         _ => 0,
     };
     g.m.born_iter_sabotage = cfg.sabotage.as_deref() == Some("borniter");
@@ -776,6 +790,7 @@ fn generate<'a>(
     g.m.concat_sabotage = cfg.sabotage.as_deref() == Some("concat");
     g.m.key_concat_sabotage = cfg.sabotage.as_deref() == Some("keyconcat");
     g.m.pfx_head_sabotage = cfg.sabotage.as_deref() == Some("pfxhead");
+    g.m.one_mask_sabotage = cfg.sabotage.as_deref() == Some("onemask");
     g.m.mapkeys_wrong = cfg.sabotage.as_deref() == Some("mapkeys-wrong");
     g.m.dv_kind_sabotage = cfg.sabotage.as_deref() == Some("dvkind");
     g.m.symfor_sabotage = cfg.sabotage.as_deref() == Some("symfor");
@@ -799,10 +814,15 @@ fn generate<'a>(
         || std::env::var("PERRY_FACTS_SPAWN").is_ok_and(|v| v == "0");
     g.m.fnbirth_off = cfg.sabotage.as_deref() == Some("fnbirth")
         || std::env::var("PERRY_FACTS_FNBIRTH").is_ok_and(|v| v == "0");
+    g.m.worker_report_off = cfg.sabotage.as_deref() == Some("workerreport");
+    g.m.env_run_off = cfg.sabotage.as_deref() == Some("envrun");
+    g.m.arm_copy_off = cfg.sabotage.as_deref() == Some("armcopy");
     g.m.gate_callee_off = cfg.sabotage.as_deref() == Some("gatecallee")
         || std::env::var("PERRY_FACTS_GATE_CALLEE").is_ok_and(|v| v == "0");
     g.m.argsrun_off = cfg.sabotage.as_deref() == Some("argsrun")
         || std::env::var("PERRY_FACTS_ARGSRUN").is_ok_and(|v| v == "0");
+    g.m.argsfn_off = cfg.sabotage.as_deref() == Some("argsfn")
+        || std::env::var("PERRY_FACTS_ARGSFN").is_ok_and(|v| v == "0");
     g.m.argskey_off = cfg.sabotage.as_deref() == Some("argskey")
         || std::env::var("PERRY_FACTS_ARGSKEY").is_ok_and(|v| v == "0");
     g.m.constsrc_off = cfg.sabotage.as_deref() == Some("constsrc")

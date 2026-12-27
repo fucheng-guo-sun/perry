@@ -1095,6 +1095,10 @@ pub(crate) fn module_object_value(m: &mut Model, ns: BuiltinNs, dst: NodeId) {
             let _ = require_parts(m);
             let ext = m.cjs_ext;
             m.edge(ext, dst);
+            // The realm's own object, with its declared handlers, where no
+            // CommonJS module installs the program's.
+            let o = m.tok(TokKind::Builtin(ns));
+            m.add_tok(dst, o);
         }
         _ => {
             let o = m.tok(TokKind::Builtin(ns));
@@ -2117,6 +2121,10 @@ fn tok_read(m: &mut Model, t: Tok, key: Key, dst: NodeId) {
             return;
         }
     }
+    // A computed key may name a host function's `prototype`.
+    if matches!(key, Key::Any(_)) {
+        namespace_members::own_loads::host_prototype_any(m, t, key, dst);
+    }
     if let TokKind::Builtin(ns @ BuiltinNs::Module(module)) = m.toks[t as usize] {
         super::esm_exports::synced_read(m, t, ns, key, dst);
         let module = module.strip_prefix("node:").unwrap_or(module);
@@ -2515,6 +2523,11 @@ fn tok_read(m: &mut Model, t: Tok, key: Key, dst: NodeId) {
                     .namespace_string_array(BuiltinNs::Module(module), n)
                     .expect("guarded");
                 m.edge(arr, dst);
+            }
+            // Declared as a namespace, `assert.strict` is a host function.
+            Some("prototype") if !m.unit_mode && module == "node:assert.strict" => {
+                let Key::Named(a) = key else { unreachable!() };
+                namespace_members::own_loads::host_prototype(m, t, a, dst, (true, true));
             }
             _ if hostval_load(m, t, module, key, name.as_deref(), dst) => {}
             _ if pn151_ruleb_load(m, t, key, name.as_deref(), dst) => {}

@@ -133,6 +133,7 @@ pub fn map_cons(
         },
         Meta { op, reason } => Meta { op, reason },
         LenIndex { lo, hi } => LenIndex { lo, hi },
+        RestLen { lo, hi } => RestLen { lo, hi },
         LenPermuted { t } => LenPermuted { t },
         CopyLen { out } => CopyLen { out },
         ClassBindingGet { dst } => ClassBindingGet { dst: n(dst) },
@@ -191,6 +192,7 @@ pub fn map_cons(
             dst,
             reach,
             via,
+            named,
             key,
             reason,
             at,
@@ -200,6 +202,7 @@ pub fn map_cons(
             dst,
             reach,
             via,
+            named,
             key,
             reason,
             at,
@@ -671,27 +674,32 @@ pub fn map_cons(
             src: n(src),
             site,
             subj: if subj == NO_NODE { NO_NODE } else { n(subj) },
-            copy: copy.map(|mut k| {
-                k.path_gate = k.path_gate.map(&mut n);
-                k
-            }),
+            copy: copy
+                .get()
+                .map(|mut k| {
+                    k.path_gate = k.path_gate.map(&mut n);
+                    k
+                })
+                .into(),
         },
         EnumKeyStore {
             o,
             src,
             site,
             from,
-            copy,
+            idx,
+            gate,
+            origin,
+            shape,
         } => EnumKeyStore {
             o: n(o),
             src: n(src),
             site,
             from,
-            copy: copy.map(|mut c| {
-                c.idx = n(c.idx);
-                c.key.path_gate = c.key.path_gate.map(&mut n);
-                c
-            }),
+            idx: if idx == NO_NODE { NO_NODE } else { n(idx) },
+            gate: gate.get().map(&mut n).into(),
+            origin,
+            shape,
         },
         EnumKeyAny { o, src, site } => EnumKeyAny {
             o: n(o),
@@ -722,8 +730,7 @@ pub fn map_cons(
             value,
             get,
             set,
-            site,
-            reason,
+            at,
             accessor,
             desc,
         } => DefineAnyKey {
@@ -732,8 +739,7 @@ pub fn map_cons(
             value: n(value),
             get: n(get),
             set: n(set),
-            site,
-            reason,
+            at,
             accessor,
             desc: if desc == NO_NODE { NO_NODE } else { n(desc) },
         },
@@ -769,6 +775,12 @@ pub fn map_cons(
         },
         ArrayLenArg { dst } => ArrayLenArg { dst: n(dst) },
         CaseMap { dst, upper } => CaseMap { dst: n(dst), upper },
+        TextOp { dst, recv, arg, op } => TextOp {
+            dst: n(dst),
+            recv: n(recv),
+            arg: if arg == NO_NODE { NO_NODE } else { n(arg) },
+            op,
+        },
         ConsoleFormat {
             reason,
             agg,
@@ -795,6 +807,11 @@ pub fn map_cons(
             recv: n(recv),
             search: n(search),
             repl: n(repl),
+        },
+        StrSplit { dst, recv, sep } => StrSplit {
+            dst: n(dst),
+            recv: n(recv),
+            sep: if sep == NO_NODE { NO_NODE } else { n(sep) },
         },
         StrIndex {
             dst,
@@ -1048,6 +1065,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | Objects { .. }
             | TypeofObject { .. }
             | PrimEqual { .. }
+            | IntegerEqual { .. }
             | PrimNoneOf { .. }
             | TypeofValue { .. }
             | Brand { .. }
@@ -1092,9 +1110,11 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | Arith { .. }
             | Range { .. }
             | LenIndex { .. }
+            | RestLen { .. }
             | Plus { .. }
             | ArrayLenArg { .. }
             | CaseMap { .. }
+            | TextOp { .. }
             | IterNext { .. }
             | ProtoOf { .. }
             | ThisFrom { .. }
@@ -1109,6 +1129,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | Captures { .. }
             | ObjTagProbe { .. }
             | StrReplace { .. }
+            | StrSplit { .. }
             | StrIndex { .. }
             | StrSubstring { .. }
             | StrAt { .. }
@@ -1151,7 +1172,9 @@ pub(super) fn read_dst(c: &Cons) -> Option<NodeId> {
         | Range { dst, .. }
         | ArrayLenArg { dst }
         | CaseMap { dst, .. }
+        | TextOp { dst, .. }
         | StrReplace { dst, .. }
+        | StrSplit { dst, .. }
         | StrIndex { dst, .. }
         | StrSubstring { dst, .. }
         | StrAt { dst, .. }

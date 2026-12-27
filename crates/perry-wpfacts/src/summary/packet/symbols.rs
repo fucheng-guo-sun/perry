@@ -17,6 +17,7 @@ impl Model {
                 dst,
                 reach,
                 via,
+                named,
                 key,
                 reason,
                 at,
@@ -26,8 +27,8 @@ impl Model {
                 self.packet_function(f),
                 dst,
                 reach,
-                via.map(|a| self.atoms[a as usize].clone()),
-                self.packet_key(key),
+                via.get().map(|a| self.atoms[a as usize].clone()),
+                self.packet_key(Key::of_parts(named, key)),
                 self.reasons.get(reason as usize),
                 self.packet_token(at, packet),
                 self.packet_token(to, packet)
@@ -81,6 +82,7 @@ impl Model {
             Cons::DeleteIdx { idx, reason } => format!("DeleteIdx idx={idx} reason={reason}"),
             Cons::Meta { op, reason } => format!("Meta {op:?} reason={reason}"),
             Cons::LenIndex { lo, hi } => format!("LenIndex {lo} {hi}"),
+            Cons::RestLen { lo, hi } => format!("RestLen {lo} {hi}"),
             Cons::LenPermuted { t } => format!("LenPermuted {t}"),
             Cons::CopyLen { out } => format!("CopyLen {out}"),
             Cons::ClassBindingGet { dst } => format!("ClassBindingGet dst={dst:?}"),
@@ -657,6 +659,9 @@ impl Model {
             Cons::Plus { str, num, .. } => format!("Plus str={:?} num={:?}", str, num),
             Cons::ArrayLenArg { dst } => format!("ArrayLenArg dst={:?}", dst),
             Cons::CaseMap { dst, upper } => format!("CaseMap dst={:?} upper={upper}", dst),
+            Cons::TextOp { dst, recv, arg, op } => {
+                format!("TextOp dst={dst:?} recv={recv:?} arg={arg:?} op={op:?}")
+            }
             Cons::ConsoleFormat { reason, agg, .. } => {
                 format!("ConsoleFormat reason={reason} agg={:?}", agg)
             }
@@ -678,6 +683,9 @@ impl Model {
                 search,
                 repl,
             } => format!("StrReplace dst={dst:?} recv={recv:?} search={search:?} repl={repl:?}"),
+            Cons::StrSplit { dst, recv, sep } => {
+                format!("StrSplit dst={dst:?} recv={recv:?} sep={sep:?}")
+            }
             Cons::StrIndex {
                 dst,
                 recv,

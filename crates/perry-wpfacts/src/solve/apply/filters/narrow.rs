@@ -212,6 +212,11 @@ impl Model {
                 if prim & !prim::NUM != 0 {
                     out |= prim::FALSE;
                 }
+                // The decline sentinel of a settled resume is no language
+                // value: nothing says what a compare with it gives.
+                if prim & prim::DECLINED != 0 {
+                    out |= prim::BOOL;
+                }
                 if prim & prim::NUM != 0 {
                     let iv = self.nodes[n as usize].range;
                     let k = i64::from(value);
@@ -599,6 +604,7 @@ impl Model {
             // value but the ones whose chain surely reaches `%C.prototype%`;
             // a dropped token is held for `settle_not_error`.
             Cons::NotInstance { ns, hook, dst } => {
+                let ns = *ns;
                 for &t in toks {
                     if self.not_instance_drops(t, ns, hook) {
                         if self.not_instance_seen.insert((t, ns, hook, dst)) {

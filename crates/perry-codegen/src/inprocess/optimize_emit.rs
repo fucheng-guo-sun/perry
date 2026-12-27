@@ -53,6 +53,7 @@ pub(super) fn optimize_and_emit(
     explicit_cpu: Option<&str>,
     mllvm: &[String],
     emit_asm: bool,
+    sanitizer: Option<crate::native_mode::Sanitizer>,
     native_roots: bool,
     mut stats: Option<&mut UnitCodegenStats>,
 ) -> Result<Vec<Vec<u8>>> {
@@ -312,7 +313,15 @@ pub(super) fn optimize_and_emit(
     } else {
         opt
     };
-    let pipeline = optimization_pipeline(opt);
+    // A sanitizer adds its calls to the code the optimizer leaves, as in clang.
+    let watched;
+    let pipeline = match sanitizer {
+        Some(sanitizer) => {
+            watched = format!("{},{}", optimization_pipeline(opt), sanitizer.passes());
+            watched.as_str()
+        }
+        None => optimization_pipeline(opt),
+    };
     let optimize_started = std::time::Instant::now();
     module
         .run_passes(pipeline, &tm, PassBuilderOptions::create())
@@ -384,6 +393,14 @@ pub(super) fn optimize_and_emit(
         &crate::function_order::program_function_layout(),
         effective_target,
     );
+    // An object names only what its code and data use. LLVM writes a symbol
+    // for every declaration with a visibility, used or not, and only a TLS
+    // relocation makes an undefined symbol a TLS symbol: an unused `hidden
+    // thread_local` declaration becomes an untyped one, and the linker rejects
+    // it against the definition ("TLS definition mismatches non-TLS reference").
+    module
+        .run_passes("strip-dead-prototypes", &tm, PassBuilderOptions::create())
+        .map_err(|e| anyhow!("unused declaration cleanup failed: {e}"))?;
 
     let kind = if emit_asm {
         FileType::Assembly
@@ -426,9 +443,13 @@ pub(super) fn optimize_and_emit(
 ///
 /// A native `-Os` unit does not come here as `'s'`: it runs `O2` with the
 /// attribute deciding per function ([`super::loop_speed`]).
+///
+/// Every level drops the `available_externally` bodies (another unit's
+/// functions, there to be inlined: `module/inline_copies.rs`). The optimizing
+/// pipelines contain that pass; `default<O0>` does not.
 pub(super) fn optimization_pipeline(opt: char) -> &'static str {
     match opt {
-        '0' => "default<O0>",
+        '0' => "default<O0>,elim-avail-extern",
         '1' => "default<O1>",
         '2' => "default<O2>",
         's' | 'z' => "default<O2>",
@@ -1044,13 +1065,33 @@ entry:
     /// `.llvm_stackmaps` in assembly *text* and would have nothing to rewrite.
     #[test]
     fn dash_s_requests_assembly_and_dash_c_does_not() {
-        let (_, _, _, _, emit_asm) =
+        let (_, _, _, _, emit_asm, _) =
             interpret_plan_args(&["-O2".into(), "-S".into()]).expect("args parse");
         assert!(emit_asm, "-S must request assembly");
 
-        let (_, _, _, _, emit_asm) =
+        let (_, _, _, _, emit_asm, _) =
             interpret_plan_args(&["-O2".into(), "-c".into()]).expect("args parse");
         assert!(!emit_asm, "-c must still request an object");
+    }
+
+    /// `-fsanitize=` is read, not dropped: the passes of that sanitizer are what
+    /// puts its calls into the object.
+    #[test]
+    fn a_sanitizer_is_read_from_the_plan() {
+        use crate::native_mode::Sanitizer;
+        let read = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            interpret_plan_args(&args).map(|(.., sanitizer)| sanitizer)
+        };
+        assert_eq!(read(&["-O3", "-c"]).expect("args parse"), None);
+        for sanitizer in Sanitizer::ALL {
+            let flag = sanitizer.clang_flag();
+            assert_eq!(
+                read(&["-O3", "-c", &flag]).expect("args parse"),
+                Some(sanitizer)
+            );
+        }
+        assert!(read(&["-O3", "-fsanitize=memory"]).is_err());
     }
 
     /// The property the wiring depends on: the same module emitted with

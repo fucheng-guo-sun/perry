@@ -99,6 +99,7 @@ method0!(resume, |owner| socket::set_paused(owner, false));
 method0!(reset_destroy, super::payload_reset::reset_and_destroy);
 method0!(address, socket::address);
 method1!(encoding, socket::set_encoding);
+method1!(default_encoding, socket::set_default_encoding);
 method1!(tos, socket::set_tos);
 method0!(get_tos, |owner| socket::get(owner, "typeOfService"));
 unsafe extern "C" fn listen(_: *const RawClosureHeader, this: JsThis, rest: f64) -> f64 {
@@ -201,7 +202,9 @@ socket_getters!(
     remote_address => "remoteAddress", remote_port => "remotePort", remote_family => "remoteFamily",
     readable_state => "_readableState", writable_state => "_writableState",
     flowing => "readableFlowing", closed => "closed", writable_object_mode => "writableObjectMode",
-    readable_object_mode => "readableObjectMode", readable_length => "readableLength"
+    readable_object_mode => "readableObjectMode", readable_length => "readableLength",
+    errored => "errored", readable_aborted => "readableAborted",
+    readable_did_read => "readableDidRead"
 );
 method0!(is_paused, |owner| socket::get(owner, "isPaused"));
 unsafe extern "C" fn listening(_: *const RawClosureHeader, this: JsThis) -> f64 {
@@ -243,33 +246,22 @@ method0!(tls_protocol, |owner| {
     }
 });
 method0!(tls_session_reused, |owner| {
-    let state = socket::state(owner);
-    let set = |key| JsValue::from_bits(p::record_get(state, key).to_bits()).to_bool();
-    f64::from_bits(JsValue::from_bool(set("sessionReused") || set("sessionSupplied")).bits())
+    let reused = p::record_get(socket::state(owner), "sessionReused");
+    f64::from_bits(JsValue::from_bool(JsValue::from_bits(reused.to_bits()).to_bool()).bits())
 });
+// The TLS library does not give out its sessions.
 method0!(tls_session, |owner| {
-    let scope = TransientRootScope::enter();
-    let owner = scope.root_nanbox(owner);
-    let state = scope.root_nanbox(socket::state(owner.get()));
-    let session = scope.root_nanbox(p::record_get(state.get(), "session"));
-    if JsValue::from_bits(session.get().to_bits()).is_pointer() {
-        return session.get();
-    }
-    if !JsValue::from_bits(p::record_get(state.get(), "tlsConnected").to_bits()).to_bool()
-        || JsValue::from_bits(p::record_get(state.get(), "destroyed").to_bits()).to_bool()
-    {
-        return p::undefined();
-    }
-    let der = p::record_get(state.get(), "peerCertificateDer");
-    let bytes = crate::jsvalue_to_socket_bytes(der).unwrap_or_default();
-    if bytes.is_empty() {
-        p::undefined()
-    } else {
-        p::boxed_addr(perry_ffi::alloc_buffer(&bytes[..bytes.len().min(64)]) as i64)
-    }
+    socket::link(owner);
+    p::undefined()
 });
 unsafe extern "C" {
     fn js_tls_client_certificate(owner: i64, own: i32, detailed: f64) -> f64;
+    fn js_tls_client_export_keying_material(
+        owner: i64,
+        length: f64,
+        label: f64,
+        context: f64,
+    ) -> f64;
 }
 method1!(tls_peer_certificate, |owner, detailed| {
     socket::link(owner);
@@ -278,6 +270,15 @@ method1!(tls_peer_certificate, |owner, detailed| {
 method0!(tls_own_certificate, |owner| {
     socket::link(owner);
     unsafe { js_tls_client_certificate(p::raw_owner(owner), 1, p::undefined()) }
+});
+method3!(tls_export, |owner, length, label, context| {
+    socket::link(owner);
+    unsafe { js_tls_client_export_keying_material(p::raw_owner(owner), length, label, context) }
+});
+// The TLS library gives neither side's Finished message.
+method0!(tls_finished, |owner| {
+    socket::link(owner);
+    p::undefined()
 });
 unsafe extern "C" fn tls_upgrade(
     _: *const RawClosureHeader,
@@ -429,6 +430,7 @@ pub(crate) unsafe extern "C" fn install_socket(raw: *mut c_void) {
                 returns(this)
             })] reference export crate::payload_prototype::timeout, 2; with_length(2), with_flags(perry_ffi::FN_BUILTIN)), 2);
         methods!(proto; "setEncoding" => encoding/1/1);
+        methods!(proto; "setDefaultEncoding" => default_encoding/1/1);
         methods!(proto; "setTypeOfService" => tos/1/1);
         methods!(proto; "getTypeOfService" => get_tos/0/0);
         methods!(proto; "setNoDelay" => no_delay/1/0);
@@ -488,7 +490,8 @@ pub(crate) unsafe extern "C" fn install_socket(raw: *mut c_void) {
             "_readableState" => readable_state, "_writableState" => writable_state,
             "readableFlowing" => flowing, "closed" => closed,
             "writableObjectMode" => writable_object_mode, "readableObjectMode" => readable_object_mode,
-            "readableLength" => readable_length
+            "readableLength" => readable_length, "errored" => errored,
+            "readableAborted" => readable_aborted, "readableDidRead" => readable_did_read
         );
         if let Some(install) = SOCKET_TLS_MEMBERS.get() {
             install(&mut proto);
@@ -515,6 +518,8 @@ unsafe fn install_socket_tls(proto: &mut PayloadPrototype) {
         "getProtocol" => tls_protocol/0/0, "getCipher" => tls_cipher/0/0,
         "getPeerCertificate" => tls_peer_certificate/1/0, "getCertificate" => tls_own_certificate/0/0,
         "getSession" => tls_session/0/0, "isSessionReused" => tls_session_reused/0/0,
+        "exportKeyingMaterial" => tls_export/3/3, "getFinished" => tls_finished/0/0,
+        "getPeerFinished" => tls_finished/0/0,
         "upgradeToTLS" => tls_upgrade/2/2
     );
     getters!(proto;

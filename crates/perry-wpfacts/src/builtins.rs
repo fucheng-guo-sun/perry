@@ -70,8 +70,9 @@ pub(crate) use call_effects::dynamic_code::{
     function_ctor_runs_code, indirect_eval, interp_replaced_pair_call,
 };
 pub(crate) use call_effects::host_events::{
-    host_report_readers, is_worker_constructor, worker_construct, worker_filename, worker_host,
-    worker_options, worker_slot_atom, worker_value_on, WorkerSite,
+    dynamic_module_raise, host_report_readers, is_worker_constructor, worker_construct,
+    worker_filename, worker_host, worker_options, worker_reports, worker_slot_atom,
+    worker_value_on, WorkerSite,
 };
 pub(crate) use call_effects::results::runtime_global_event;
 use call_effects::results::{all_arg_values, arg, ret_prim, ret_tok, ret_undescribed};
@@ -83,7 +84,8 @@ pub(crate) use call_effects::site_births::{
 pub(crate) use call_effects::site_births::{clone_kinds, clone_site};
 pub(crate) use call_effects::site_births::{clone_tree, json_reviver_walk, json_value};
 use call_effects::site_births::{
-    object_ctor_result, site_dense_arr, site_new_array, site_slice_arr, site_tmpl, site_view,
+    object_ctor_result, site_dense_arr, site_index_copy, site_new_array, site_slice_arr, site_tmpl,
+    site_view,
 };
 pub use call_effects::unknown::other_unit_accessor;
 use call_effects::unknown::{
@@ -93,7 +95,7 @@ use call_effects::unknown::{
 pub(crate) use collections::construct_into;
 pub(crate) use collections::name_fold_own;
 use collections::{array_method, array_method_on, bobj_method, function_method, iterate};
-pub(crate) use collections::{WK_ASYNC_ITERATOR, WK_ITERATOR, WK_PREFIX};
+pub(crate) use collections::{WK_ASYNC_ITERATOR, WK_CONCAT_SPREADABLE, WK_ITERATOR, WK_PREFIX};
 pub use constructors::{construct_named, new_builtin_ns};
 pub(crate) use constructors::{
     construct_realm, is_search_params_ctor, new_target_collection_adder, realm_global_constructor,
@@ -174,7 +176,8 @@ pub(crate) use namespace_members::natives::{
 };
 use namespace_members::own_loads::namespace_getter_load;
 pub(crate) use namespace_members::own_loads::{
-    getter_only, global_function, namespace_receiver_getter, native_own_load,
+    getter_only, global_function, host_prototype_any, host_prototype_escapes,
+    namespace_receiver_getter, native_own_load,
 };
 pub(crate) use namespace_members::presence::{
     builtin_fn_own_length, builtin_fn_proto_method, builtin_value_absent, builtin_value_sets,

@@ -13,6 +13,8 @@ mod accessors;
 mod copy;
 mod define;
 mod forin_copy;
+pub(crate) mod idx_self;
+mod index_copy;
 mod lookup;
 pub(crate) mod map_vals;
 mod native_born;
@@ -23,6 +25,7 @@ mod proto_setter;
 mod range_inputs;
 mod record_entry;
 mod rest_spread;
+pub(crate) use index_copy::{sabotage as index_copy_sabotage, ConcatItem, IndexCopySrc};
 pub(crate) use rest_spread::RestSpreadSrc;
 /// Negative control `restspread-any` (`Model::rest_spread_sabotage`).
 pub(crate) fn rest_spread_any_off(m: &Model) -> bool {
@@ -62,6 +65,7 @@ pub(crate) mod json_rt;
 mod shaped_keys;
 pub(crate) mod strs;
 pub(crate) mod strs_span;
+mod strs_text;
 mod virt;
 
 // Property-key ranges come from value deltas, not source annotations. Keep
@@ -1255,7 +1259,7 @@ impl Model {
             if matches!(op, RangeOp::SClip(_)) {
                 if !d.cruled() {
                     d.set_cruled(true);
-                    d.crange = Iv::EMPTY;
+                    d.crange = Iv::EMPTY.into();
                     d.csteps = 0;
                 }
             } else if !d.ruled() {
@@ -1276,7 +1280,7 @@ impl Model {
         let ci = self.nodes[n as usize].cons.len() as u32 - 1;
         if let Some(s) = self.stop_top.as_mut() {
             let p = s.cur_pos();
-            s.cons_pos.insert((n, ci), p);
+            s.origins.set_rule_pos(n, ci, p);
             if p == crate::topstop::NOPOS {
                 let at = std::panic::Location::caller();
                 s.cons_at.insert((n, ci), at);

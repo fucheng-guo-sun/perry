@@ -581,15 +581,6 @@ pub struct LoweringContext {
     /// lowering, so closures and later top-level reads share storage.
     pub(crate) sloppy_implicit_globals: Vec<(String, LocalId)>,
     pub(crate) sloppy_implicit_global_ids: HashSet<LocalId>,
-    /// Sloppy implicit globals minted as `with`-set FALLBACKS. Whether the
-    /// binding ever materialises is a runtime question (the with-env may own
-    /// the property and take the write), so these locals start as a HOLE
-    /// sentinel and bare reads route through `js_with_implicit_read` which
-    /// throws ReferenceError while unset. id → identifier name.
-    pub(crate) with_sloppy_implicit_ids: std::collections::HashMap<LocalId, String>,
-    /// (id, name) pairs whose sentinel-init `Stmt::Let` still needs to be
-    /// emitted ahead of the with statement currently being lowered.
-    pub(crate) pending_with_implicit_inits: Vec<(LocalId, String)>,
     /// Current function/closure nesting depth (`enter_scope` bumps this,
     /// `exit_scope` decrements). 0 == still at module top level.
     pub(crate) scope_depth: usize,
@@ -895,6 +886,8 @@ pub struct LoweringContext {
     /// `lookup_imported_func` does not answer for them; code that asks what a
     /// receiver's annotation names must consult this set too.
     pub(crate) type_only_import_names: HashSet<String>,
+    /// Names whose `export default` exports a type (`type_only_names::find`).
+    pub(crate) type_only_names: HashSet<String>,
     /// Local names the module's `import` declarations bind to a value, native
     /// modules included; see `LoweringContext::import_is_shadowed`.
     pub(crate) import_declaration_names: HashSet<String>,

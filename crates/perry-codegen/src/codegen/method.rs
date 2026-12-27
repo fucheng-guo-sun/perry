@@ -435,6 +435,7 @@ pub(super) fn compile_method(
     let _ = lf.create_block("entry");
     let _verify_body = crate::verify_facts::body_scope(&lf.name);
     crate::verify_facts::raw_body_entry(lf, method.id);
+    let _cold = crate::verify_facts::cold_body(method.id);
 
     let current_closure_slot = if generator_owner {
         lf.reserve_shadow_slot().map(|idx| {
@@ -1077,6 +1078,7 @@ pub(super) fn compile_method(
             })
             .unwrap_or_default(),
         typed_i32_methods: &cross_module.typed_i32_methods,
+        typed_f64_receiver_methods: &cross_module.typed_f64_receiver_methods,
         typed_i1_methods: &cross_module.typed_i1_methods,
         typed_string_methods: &cross_module.typed_string_methods,
         typed_i1_method_param_reps: &cross_module.typed_i1_method_param_reps,

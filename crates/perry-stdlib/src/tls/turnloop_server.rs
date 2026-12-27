@@ -47,7 +47,7 @@ use perry_ext_net::{Accepted, PeerIssuers, ServerTls};
 use perry_ffi::agent_post::{self, AgentJob};
 use perry_runtime::agent::current_agent;
 use perry_runtime::turnloop_net as tl;
-use perry_tls_session::TlsSession;
+use perry_tls_session::{exporter::ExportError, TlsSession};
 
 use super::{
     flow::Flow, liveness, push_tls_event, servers, sockets, tls_handle_ended,
@@ -140,6 +140,11 @@ thread_local! {
     /// Per loop-owning thread: the connections and the listeners' acceptors.
     static CONNS: RefCell<HashMap<i64, Conn>> = RefCell::new(HashMap::new());
     static ACCEPTORS: RefCell<HashMap<i64, Acceptor>> = RefCell::new(HashMap::new());
+}
+
+perry_runtime::perry_thread_local! {
+    /// The socket whose `'secureConnection'` listeners run, and what they sent.
+    static HELD: RefCell<Option<(i64, Vec<LoopJob>)>> = const { RefCell::new(None) };
 }
 
 // ── Which thread submits ────────────────────────────────────────────────────
@@ -414,6 +419,19 @@ fn on_accept(server_id: i64, socket_id: i64) {
 /// Whether the connection or listener of `handle` is not closed yet.
 pub(super) fn is_open(handle: i64) -> bool {
     tl::is_live(tl_id(handle)) || CONNS.with(|conns| conns.borrow().contains_key(&handle))
+}
+
+/// The keying material of an accepted connection.
+pub(super) fn export_keying_material(
+    socket_id: i64,
+    length: usize,
+    label: &[u8],
+    context: Option<&[u8]>,
+) -> Result<Vec<u8>, ExportError> {
+    with_conn(socket_id, |conn| {
+        conn.session.export_keying_material(length, label, context)
+    })
+    .unwrap_or(Err(ExportError::NotSecure))
 }
 
 #[cfg(test)]
@@ -752,9 +770,37 @@ fn on_eof(socket_id: i64, conn: &mut Conn) {
 
 // ── JS-side commands ────────────────────────────────────────────────────────
 
+/// Run the `'secureConnection'` listeners of a socket. What they send leaves
+/// after them, as in Node: a `destroy()` among them drops it. Sent at once, it
+/// would be closed with data under way, a reset that macOS can lose (#18380).
+pub(super) fn announce(socket_id: i64, listeners: impl FnOnce()) {
+    HELD.with(|held| held.replace(Some((socket_id, Vec::new()))));
+    listeners();
+    for LoopJob(send) in HELD
+        .with(RefCell::take)
+        .map_or_else(Vec::new, |(_, sends)| sends)
+    {
+        send();
+    }
+}
+
+/// [`on_loop`], after the listeners that [`announce`] runs.
+fn send(socket_id: i64, op: impl FnOnce() + Send + 'static) {
+    let op = HELD.with(|held| match &mut *held.borrow_mut() {
+        Some((held, sends)) if *held == socket_id => {
+            sends.push(LoopJob(Box::new(op)));
+            None
+        }
+        _ => Some(op),
+    });
+    if let Some(op) = op {
+        on_loop(op);
+    }
+}
+
 /// `socket.write(data)`, the write `id` of this socket.
 pub(super) fn write(socket_id: i64, bytes: Vec<u8>, id: u64) {
-    on_loop(move || {
+    send(socket_id, move || {
         with_conn(socket_id, |conn| {
             if conn.phase != Phase::Open || conn.write_closed {
                 return;
@@ -772,7 +818,7 @@ pub(super) fn write(socket_id: i64, bytes: Vec<u8>, id: u64) {
 /// `socket.end([data])`: flush, send `close_notify`, shut the write side;
 /// the read side stays open for the peer's reply.
 pub(super) fn end(socket_id: i64, bytes: Option<Vec<u8>>) {
-    on_loop(move || {
+    send(socket_id, move || {
         with_conn(socket_id, |conn| {
             if conn.phase != Phase::Open || conn.write_closed {
                 return;

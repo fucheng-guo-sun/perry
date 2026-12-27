@@ -290,6 +290,8 @@ mod array_callback_shape_tests;
 #[cfg(test)]
 mod array_push_guard_tests;
 #[cfg(test)]
+mod array_push_home_tests;
+#[cfg(test)]
 mod array_push_own_tests;
 #[cfg(test)]
 mod array_push_receiver_tests;
@@ -326,6 +328,8 @@ mod index_set_add_tests;
 mod index_set_barrier_tests;
 #[cfg(test)]
 mod index_set_boxed_tests;
+#[cfg(test)]
+mod index_set_head_tests;
 #[cfg(test)]
 mod instanceof_imported_rhs_tests;
 #[cfg(test)]
@@ -2027,6 +2031,8 @@ pub(crate) struct FnCtx<'a> {
         &'a std::collections::HashMap<u32, Vec<crate::codegen::TypedParamRep>>,
     pub typed_f64_methods: &'a std::collections::HashSet<(String, String)>,
     pub typed_i32_methods: &'a std::collections::HashSet<(String, String)>,
+    pub typed_f64_receiver_methods:
+        &'a std::collections::HashMap<(String, String), crate::codegen::TypedReceiverMethodInfo>,
     pub typed_i1_methods: &'a std::collections::HashSet<(String, String)>,
     pub typed_string_methods: &'a std::collections::HashSet<(String, String)>,
     pub typed_i1_method_param_reps:
@@ -3664,6 +3670,7 @@ pub(crate) mod builtin_write_guard;
 mod computed_store_rooting_tests;
 mod index_set;
 mod index_set_guarded;
+mod index_set_head;
 mod index_set_packed_loop;
 mod index_set_rep;
 mod index_set_typed_array;

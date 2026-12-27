@@ -106,6 +106,13 @@ pub enum MetaOp {
     ProtoOf,
     /// [[OwnPropertyKeys]] (10.5.11), its list compared, not kept.
     OwnKeys,
+    /// [[GetOwnProperty]] (10.5.5), its result kept as `Cons::OwnDescriptor`
+    /// keeps it. For a reader whose reads of an ordinary object are stated
+    /// as [[Get]]s of their own.
+    Descriptor {
+        key: Option<Key>,
+        fields: [NodeId; 3],
+    },
 }
 
 /// FORIN-SAMEKEY: `D[k] = S[k]` in `for (k in S)` (`k` and `S` never
@@ -133,6 +140,129 @@ pub struct SameCopy {
 /// a String literal (its constant atom) or a well-known Symbol (its
 /// identity atom `@@__perry_wk_<name>`, the atom `Node::syms` holds for
 /// that Symbol: ECMA-262 6.1.5.1, one value shared by all realms).
+/// An optional node, token or atom in four bytes (no id is `u32::MAX`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Opt32(u32);
+
+impl Opt32 {
+    pub fn get(self) -> Option<u32> {
+        (self.0 != u32::MAX).then_some(self.0)
+    }
+}
+
+impl From<Option<u32>> for Opt32 {
+    fn from(v: Option<u32>) -> Self {
+        debug_assert!(v != Some(u32::MAX));
+        Opt32(v.unwrap_or(u32::MAX))
+    }
+}
+
+impl std::fmt::Debug for Opt32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// The shape and `enumerable` of a `SameKey` in three bytes, or that there
+/// is none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CopyShape([u8; 3]);
+
+impl CopyShape {
+    pub const NONE: Self = CopyShape([u8::MAX; 3]);
+    const SHAPES: u32 = (1 << 23) - 1;
+
+    fn of(k: SameKey) -> Self {
+        // A shape past the room is every key: shape 0 admits what it does.
+        let shape = if k.shape < Self::SHAPES { k.shape } else { 0 };
+        let [a, b, c, _] = (shape << 1 | u32::from(k.enumerable)).to_le_bytes();
+        CopyShape([a, b, c])
+    }
+
+    fn key(self, gate: Opt32) -> Option<SameKey> {
+        let [a, b, c] = self.0;
+        let v = u32::from_le_bytes([a, b, c, 0]);
+        (self != Self::NONE).then(|| SameKey {
+            path_gate: gate.get(),
+            shape: v >> 1,
+            enumerable: v & 1 != 0,
+        })
+    }
+}
+
+/// An optional `SameKey` in eight bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CopyKey {
+    gate: Opt32,
+    shape: CopyShape,
+}
+
+impl CopyKey {
+    pub fn get(self) -> Option<SameKey> {
+        self.shape.key(self.gate)
+    }
+}
+
+impl From<Option<SameKey>> for CopyKey {
+    fn from(k: Option<SameKey>) -> Self {
+        CopyKey {
+            gate: k.and_then(|k| k.path_gate).into(),
+            shape: k.map_or(CopyShape::NONE, CopyShape::of),
+        }
+    }
+}
+
+impl std::fmt::Debug for CopyKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+// A rule stays at 32 bytes: a node's rules are the solve's second largest
+// storage.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Cons>() == 32);
+
+impl Cons {
+    /// `Cons::EnumKeyStore` for `copy`.
+    pub fn enum_key_store(
+        o: NodeId,
+        src: NodeId,
+        site: SiteId,
+        from: Option<Tok>,
+        copy: Option<SameCopy>,
+    ) -> Cons {
+        Cons::EnumKeyStore {
+            o,
+            src,
+            site,
+            from: from.into(),
+            idx: copy.map_or(NO_NODE, |c| c.idx),
+            gate: copy.and_then(|c| c.key.path_gate).into(),
+            origin: copy.and_then(|c| c.origin).into(),
+            shape: copy.map_or(CopyShape::NONE, |c| CopyShape::of(c.key)),
+        }
+    }
+
+    /// The copy a `Cons::EnumKeyStore` makes.
+    pub fn same_copy(&self) -> Option<SameCopy> {
+        match *self {
+            Cons::EnumKeyStore {
+                idx,
+                gate,
+                origin,
+                shape,
+                ..
+            } => shape.key(gate).map(|key| SameCopy {
+                idx,
+                key,
+                origin: origin.get(),
+            }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PrimLit {
     Undef,
@@ -165,6 +295,81 @@ pub enum RecordOf {
     Array,
     Map,
     Set,
+    /// An Array IsConcatSpreadable (ECMA-262 23.1.3.2.1) is true of
+    /// (`Model::concat_spreads`): as an item of `concat` it gives its
+    /// elements, never itself.
+    Spreadable,
+}
+
+/// A `String.prototype` method whose result `Model::text_op` computes from
+/// the entries of the receiver (`Cons::TextOp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextOp {
+    Anchor,
+    Big,
+    Blink,
+    Bold,
+    Fixed,
+    FontColor,
+    FontSize,
+    Italics,
+    Link,
+    Small,
+    Strike,
+    Sub,
+    Sup,
+    Normalize,
+    Trim,
+    TrimStart,
+    TrimEnd,
+}
+
+impl TextOp {
+    /// The method of `String.prototype` called `name`.
+    pub fn of(name: &str) -> Option<TextOp> {
+        Some(match name {
+            "anchor" => TextOp::Anchor,
+            "big" => TextOp::Big,
+            "blink" => TextOp::Blink,
+            "bold" => TextOp::Bold,
+            "fixed" => TextOp::Fixed,
+            "fontcolor" => TextOp::FontColor,
+            "fontsize" => TextOp::FontSize,
+            "italics" => TextOp::Italics,
+            "link" => TextOp::Link,
+            "small" => TextOp::Small,
+            "strike" => TextOp::Strike,
+            "sub" => TextOp::Sub,
+            "sup" => TextOp::Sup,
+            "normalize" => TextOp::Normalize,
+            "trim" => TextOp::Trim,
+            // B.2.2.15 / .16: the same function objects.
+            "trimStart" | "trimLeft" => TextOp::TrimStart,
+            "trimEnd" | "trimRight" => TextOp::TrimEnd,
+            _ => return None,
+        })
+    }
+
+    /// The `tag` and `attribute` ("": none) the method hands to CreateHTML
+    /// (ECMA-262 B.2.2.2 - B.2.2.14); `None`: no CreateHTML method.
+    pub fn html(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            TextOp::Anchor => ("a", "name"),
+            TextOp::Big => ("big", ""),
+            TextOp::Blink => ("blink", ""),
+            TextOp::Bold => ("b", ""),
+            TextOp::Fixed => ("tt", ""),
+            TextOp::FontColor => ("font", "color"),
+            TextOp::FontSize => ("font", "size"),
+            TextOp::Italics => ("i", ""),
+            TextOp::Link => ("a", "href"),
+            TextOp::Small => ("small", ""),
+            TextOp::Strike => ("strike", ""),
+            TextOp::Sub => ("sub", ""),
+            TextOp::Sup => ("sup", ""),
+            TextOp::Normalize | TextOp::Trim | TextOp::TrimStart | TextOp::TrimEnd => return None,
+        })
+    }
 }
 
 /// Complex constraints, attached to the node whose new tokens trigger them.
@@ -245,8 +450,11 @@ pub enum Cons {
         dst: u32,
         reach: bool,
         /// A keyed reach (design §18.4): what the argument holds under it.
-        via: Option<Atom>,
-        key: Key,
+        via: Opt32,
+        /// The key: `Key::Named(key)` when `named`, else `Key::Any(key)`
+        /// (`Key::of_parts`).
+        named: bool,
+        key: u32,
         reason: u32,
         /// The receiver's reach marker stored into (`dst` `u32::MAX`).
         at: Tok,
@@ -660,7 +868,7 @@ pub enum Cons {
     /// pass all (a `Guard`, `guard::NOT_ERROR_CTOR` / `NOT_ARRAY_CTOR` /
     /// `NOT_DATE_CTOR`, on the read of the global).
     NotInstance {
-        ns: BuiltinNs,
+        ns: &'static BuiltinNs,
         hook: NodeId,
         dst: NodeId,
     },
@@ -1246,8 +1454,9 @@ pub enum Cons {
         value: NodeId,
         get: NodeId,
         set: NodeId,
-        site: SiteId,
-        reason: u32,
+        /// The define's store site; an accessor define has none, and this is
+        /// its reason (`Model::define_any`).
+        at: u32,
         accessor: bool,
         desc: NodeId,
     },
@@ -1264,7 +1473,7 @@ pub enum Cons {
         region: NodeId,
         /// FORIN-SAMEKEY: the store is `D[k] = S[k]` with `S` the loop's
         /// subject (`Gen::same_key_copy`): the read `S[k]`'s shape and kind.
-        copy: Option<SameKey>,
+        copy: CopyKey,
     },
     /// ENUM3: on the subject `s` of `for (k in s)` (`from: None`) or on the
     /// prototype node of its chain link `from`: `o[k] = src` stores under
@@ -1277,9 +1486,13 @@ pub enum Cons {
         o: NodeId,
         src: NodeId,
         site: SiteId,
-        from: Option<Tok>,
+        from: Opt32,
         /// FORIN-SAMEKEY: a same-key copy (`Model::forin_copy_store`).
-        copy: Option<SameCopy>,
+        /// The copy (`Cons::same_copy`): its fields side by side.
+        idx: NodeId,
+        gate: Opt32,
+        origin: Opt32,
+        shape: CopyShape,
     },
     /// ENUM3: on a link's any-key field (or what a store into ⊤ wrote on a
     /// built-in link): once it holds a value, a key no name lists may be
@@ -1331,6 +1544,11 @@ pub enum Cons {
     /// `[lo, hi]`: each keeps its birth length only when that interval lies
     /// inside it (`Model::arr_len_index`).
     LenIndex { lo: i64, hi: i64 },
+    /// Rule R-REST-LEN: the node is the rest local of a run, and a call
+    /// bound to that run leaves between `lo` and `hi` arguments behind the
+    /// formal parameters (ECMA-262 10.2.11, 8.6.3 BindingRestElement): each
+    /// rest array the node holds may be that long (`Model::rest_len_join`).
+    RestLen { lo: i64, hi: i64 },
     /// The node is token `t`'s length node (`Model::arr_len`), and `t` is
     /// permuted in place (`reverse`, `copyWithin`): once the length is not
     /// a point it is ⊤ (`Model::arr_len_permuted`).
@@ -1354,6 +1572,18 @@ pub enum Cons {
     /// (ECMA-262 22.1.3.28 / .29, `upper`: `toUpperCase`): `dst` holds a
     /// String, the receiver's entries case-mapped (`Model::case_map_strs`).
     CaseMap { dst: NodeId, upper: bool },
+    /// Rule R-HTML-WRAP: the node is the primitive String receiver `recv`
+    /// of a call of `op`, or `arg`, the attribute value of a CreateHTML
+    /// method (`NO_NODE`: the method has none, or the call passes none).
+    /// `dst` holds the result for every String of `recv`
+    /// (`Model::text_op`). The receiver's other values are not read: an
+    /// object's own dispatch runs what it finds.
+    TextOp {
+        dst: NodeId,
+        recv: NodeId,
+        arg: NodeId,
+        op: TextOp,
+    },
     /// Rule CONSOLE-PCT: the node may be the first argument of a console
     /// method that formats (`builtins::console_args`). `js_util_format`
     /// parses a specifier only in a String first argument and only at a
@@ -1383,6 +1613,15 @@ pub enum Cons {
         recv: NodeId,
         search: NodeId,
         repl: NodeId,
+    },
+    /// Rule R-SPLIT-CONST: the node is the receiver or the separator
+    /// (`NO_NODE`: absent) of `String.prototype.split` (22.1.3.23): `dst`,
+    /// the element slot of the result Array, holds the pieces of constants
+    /// (`Model::split_strs`).
+    StrSplit {
+        dst: NodeId,
+        recv: NodeId,
+        sep: NodeId,
     },
     /// Rule M9: the node is the replacement (or the pattern or flags
     /// operand, or an own `exec`/flag field) of a `RegExp.prototype
@@ -1622,9 +1861,11 @@ impl Cons {
                 | Cons::IdxKey { .. }
                 | Cons::DescriptorKey { .. }
                 | Cons::CaseMap { .. }
+                | Cons::TextOp { .. }
                 | Cons::ConsoleFormat { .. }
                 | Cons::Captures { .. }
                 | Cons::StrReplace { .. }
+                | Cons::StrSplit { .. }
                 | Cons::StrIndex { .. }
                 | Cons::StrSubstring { .. }
                 | Cons::StrAt { .. }
@@ -1672,6 +1913,20 @@ impl Cons {
                 | Cons::DefineAnyKey { .. }
                 | Cons::DeleteKeyed { .. }
         )
+    }
+
+    /// Rule R-KEY-OBJECT: is `n` the node whose values rule `self` takes
+    /// through ToPropertyKey? `DefineAnyKey` sits on its receiver, its key
+    /// and its accessor functions; ECMA-262 20.1.2.4
+    /// Object.defineProperty ( O, P, Attributes ) step 2 and B.2.2.2 /
+    /// B.2.2.3 __defineGetter__ / __defineSetter__ ( P, .. ) step 3 convert
+    /// `P` alone: O is used as it is and the function is only tested for
+    /// IsCallable. Every other such rule sits on its key node only.
+    pub fn converts_key_at(&self, n: NodeId) -> bool {
+        match *self {
+            Cons::DefineAnyKey { key, .. } => n == key,
+            _ => self.converts_key(),
+        }
     }
 
     /// Negative control (`FactsConfig::sabotage` = `rerunlists`): the rules
@@ -1893,11 +2148,13 @@ impl Cons {
             Cons::Arith { .. } => "arith",
             Cons::Range { .. } => "range",
             Cons::LenIndex { .. } => "lenindex",
+            Cons::RestLen { .. } => "restlen",
             Cons::LenPermuted { .. } => "lenpermuted",
             Cons::CopyLen { .. } => "copylen",
             Cons::Plus { .. } => "plus",
             Cons::ArrayLenArg { .. } => "arraylenarg",
             Cons::CaseMap { .. } => "casemap",
+            Cons::TextOp { .. } => "textop",
             Cons::ConsoleFormat { .. } => "consolefmt",
             Cons::IdxLoad { .. } => "idxload",
             Cons::IdxKey { .. } => "idxkey",
@@ -1926,6 +2183,7 @@ impl Cons {
             Cons::Captures { .. } => "captures",
             Cons::ObjTagProbe { .. } => "objtagprobe",
             Cons::StrReplace { .. } => "strreplace",
+            Cons::StrSplit { .. } => "strsplit",
             Cons::StrIndex { .. } => "strindex",
             Cons::StrSubstring { .. } => "strsubstring",
             Cons::StrAt { .. } => "strat",
@@ -1993,12 +2251,14 @@ impl Cons {
             | Cons::Arith { .. }
             | Cons::ConsoleFormat { .. }
             | Cons::CaseMap { .. }
+            | Cons::TextOp { .. }
             | Cons::StoreIndexed { .. }
             | Cons::ElemUndef { .. }
             | Cons::IdxKey { .. }
             | Cons::IdxKeyCall { .. }
             | Cons::IdxOwnKey { .. }
             | Cons::LenIndex { .. }
+            | Cons::RestLen { .. }
             | Cons::LenPermuted { .. }
             | Cons::CopyLen { .. }
             | Cons::IndexHole
@@ -2031,6 +2291,7 @@ impl Cons {
             | Cons::StrSubstring { .. }
             | Cons::StrAt { .. }
             | Cons::StrReplace { .. }
+            | Cons::StrSplit { .. }
             | Cons::ClassReplace { .. }
             | Cons::Captures { .. }
             | Cons::ArgInto { .. }

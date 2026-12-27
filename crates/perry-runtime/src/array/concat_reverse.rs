@@ -150,14 +150,9 @@ pub extern "C" fn js_array_concat(
             return result;
         }
 
-        // Grow once, then publish only the newly appended slots through the
-        // ordinary array store protocol. The destination's existing layout
-        // and remembered-set coverage survive `js_array_grow`; rebuilding the
-        // layout from slot zero after every fixed-size append made repeated
-        // `push(...chunk)` scan the complete accumulated prefix and therefore
-        // grow quadratically. Advancing `length` one slot at a time keeps the
-        // all-pointer and homogeneous-element append proofs exact, while each
-        // new edge receives its layout note and write barrier.
+        // Grow once, then append the run. The destination's existing layout and
+        // remembered-set coverage survive `js_array_grow`, so the cost follows
+        // the appended elements and not the accumulated prefix.
         let scope = crate::gc::RuntimeHandleScope::new();
         let source_handle = scope.root_raw_const_ptr(src);
         let dest_handle = scope.root_raw_mut_ptr(dest_resolved);
@@ -180,22 +175,7 @@ pub extern "C" fn js_array_concat(
         if source.is_null() || result.is_null() {
             return result;
         }
-        let source_elements = crate::array::array_elements_ptr(source) as *const f64;
-        for i in 0..src_len as usize {
-            let source_value = *source_elements.add(i);
-            // Array iteration observes a hole as `undefined`; the internal
-            // TAG_HOLE sentinel must not escape into the destination.
-            let value = if source_value.to_bits() == crate::value::TAG_HOLE {
-                f64::from_bits(crate::value::TAG_UNDEFINED)
-            } else {
-                source_value
-            };
-            let index = (*result).length as usize;
-            // GC_STORE_AUDIT(BARRIERED): note_array_slot records layout and
-            // emits the write barrier before the slot becomes reachable.
-            note_array_slot(result, index, value.to_bits());
-            (*result).length += 1;
-        }
+        super::dense_append::append_dense_run(result, source, src_len);
         result
     }
 }

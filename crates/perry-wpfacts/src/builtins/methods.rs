@@ -249,6 +249,7 @@ pub(crate) fn native_method_at(m: &mut Model, r: NativeRecv, key: Key, call: Cal
         NativeRecv::Own(t) => own_method(m, t, key, call),
         NativeRecv::Proto(p, origin) => proto_method(m, p, origin, key, call),
         NativeRecv::Prim(prim) => prim_method(m, prim, key, call),
+        NativeRecv::Converted(prim) => converted_method(m, prim, key, call),
     }
 }
 
@@ -258,6 +259,19 @@ fn computed_method(m: &mut Model, key: Key) {
     if matches!(key, Key::Any(_)) {
         crate::family_reach::dispatch_route(m, |_| "a built-in method under a computed key".into());
     }
+}
+
+/// `prim_method` for a receiver that is not one of the primitives `prim`:
+/// the method runs on the primitive a conversion of the receiver gives
+/// (22.1.3: ToString(RequireObjectCoercible(this)); a wrapper's data), so
+/// no rule may read that primitive off the call's `this` node.
+pub fn converted_method(m: &mut Model, prim: u16, key: Key, call: CallId) {
+    if native_waits(m, NativeRecv::Converted(prim), key, call) {
+        return;
+    }
+    let prev = std::mem::replace(&mut m.this_converted, true);
+    prim_method(m, prim, key, call);
+    m.this_converted = prev;
 }
 
 pub fn prim_method(m: &mut Model, prim: u16, key: Key, call: CallId) {
@@ -426,7 +440,7 @@ pub(super) fn undescribed_method(
         // check included).
         Some(Mem::Fn) if fam == Family::Wrapper => {
             let a = m.atom(name);
-            prim_method(m, WRAPPED, Key::Named(a), call)
+            converted_method(m, WRAPPED, Key::Named(a), call)
         }
         Some(Mem::Fn) => unknown_method(m, call, why),
         Some(_) => {}
@@ -662,7 +676,7 @@ pub(super) fn wrapper_method(m: &mut Model, t: Tok, what: &str, name: &str, call
                 string_methods::to_prim(m, recv, "String method this (ToString)");
             }
             let a = m.atom(name);
-            prim_method(m, k, Key::Named(a), call)
+            converted_method(m, k, Key::Named(a), call)
         }
         _ => realm_born_method(m, t, born, name, call, &format!("argument of {p}.{name}")),
     }
@@ -1284,17 +1298,7 @@ pub(super) fn object_proto_own_call(m: &mut Model, own: crate::model::ProtoOwn, 
         // receiver a `.call` / method form gives the function.
         let idx = c.args.first().copied().unwrap_or(NO_NODE);
         match (m.cur_this, c.this.clone()) {
-            (Some(t), _) | (None, ThisArg::Tok(t)) => {
-                let recv = m.node_l("hasown-recv");
-                m.add_tok(recv, t);
-                m.cons(
-                    recv,
-                    Cons::OwnProp {
-                        key: Key::any(),
-                        idx,
-                    },
-                );
-            }
+            (Some(t), _) | (None, ThisArg::Tok(t)) => own_prop_recv(m, call, "hasown-recv", t, idx),
             (None, ThisArg::Node(n)) => {
                 m.cons(
                     n,
@@ -1308,6 +1312,27 @@ pub(super) fn object_proto_own_call(m: &mut Model, own: crate::model::ProtoOwn, 
         }
     }
     ret_prim(m, call, prim::BOOL);
+}
+
+/// The receiver `t` of `hasOwnProperty` / `propertyIsEnumerable` at `call`
+/// (20.1.3.2 / 20.1.3.4: this.[[GetOwnProperty]](key)): one node per (call,
+/// body) (`Model::native_recv`) that every receiver the call runs with
+/// joins. `Cons::OwnProp` runs per token of its node and keeps nothing per
+/// node (an ordinary object's [[GetOwnProperty]] runs no code; a Proxy's
+/// trap is made once per (proxy, key, key node)), and the answer is a
+/// boolean whatever the receiver: a node per receiver stated the same.
+fn own_prop_recv(m: &mut Model, call: CallId, label: &'static str, t: Tok, idx: NodeId) {
+    let (recv, fresh) = m.native_recv(call, label);
+    m.add_tok(recv, t);
+    if fresh {
+        m.cons(
+            recv,
+            Cons::OwnProp {
+                key: Key::any(),
+                idx,
+            },
+        );
+    }
 }
 
 /// `Object.prototype`'s methods, one per distinct summary in
@@ -1338,16 +1363,8 @@ pub(super) fn proto_method_inner(m: &mut Model, p: Tok, origin: Tok, key: Key, c
                 implicit_args(m, call, "ToPropertyKey", Protocol::ToPrimitive);
                 if name != "isPrototypeOf" {
                     // 20.1.3.2 / 20.1.3.4: this.[[GetOwnProperty]](key).
-                    let recv = m.node_l("hasown-recv");
-                    m.add_tok(recv, origin);
                     let idx = m.calls[call as usize].arg(0).copied().unwrap_or(NO_NODE);
-                    m.cons(
-                        recv,
-                        Cons::OwnProp {
-                            key: Key::any(),
-                            idx,
-                        },
-                    );
+                    own_prop_recv(m, call, "hasown-proto-recv", origin, idx);
                 }
                 if name == "isPrototypeOf" && m.value_records {
                     // The receiver against each object on the argument's chain.
@@ -1576,7 +1593,7 @@ pub(crate) fn annexb_define(m: &mut Model, origin: Tok, call: CallId, setter: bo
                     true => (none, f),
                     false => (f, none),
                 };
-                let define = Cons::DefineAnyKey {
+                let define = m.define_rule(crate::model::DefineAny {
                     o: holder,
                     key: c.args[0],
                     value: none,
@@ -1586,7 +1603,7 @@ pub(crate) fn annexb_define(m: &mut Model, origin: Tok, call: CallId, setter: bo
                     reason,
                     accessor: true,
                     desc: crate::model::NO_NODE,
-                };
+                });
                 for n in [holder, c.args[0], f] {
                     m.cons(n, define);
                 }

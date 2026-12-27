@@ -275,6 +275,28 @@ impl Evidence {
             push(Entry::Shared(Arc::clone(log)));
         }
     }
+
+    /// The file questions, when the value rests on nothing else: it asked
+    /// nothing of the program and told the user nothing.
+    pub fn files(&self) -> Option<Vec<&FileRead>> {
+        let mut files = Some(Vec::new());
+        each(
+            self.0.as_deref()?,
+            &mut HashSet::new(),
+            &mut |entry| match (entry, &mut files) {
+                (Entry::File(read), Some(files)) => files.push(read),
+                _ => files = None,
+            },
+        );
+        files
+    }
+
+    /// Does anything else, a log or another evidence, still rest on this?
+    pub fn is_shared(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|log| Arc::strong_count(log) > 1)
+    }
 }
 
 /// Run `work` and return what it asked. An outer capture does not see it.
@@ -292,6 +314,33 @@ pub fn capture<R>(work: impl FnOnce() -> R) -> (R, Vec<Entry>) {
     let reads = OPEN.with(|open| open.borrow_mut().last_mut().map(std::mem::take));
     drop(close);
     (result, reads.unwrap_or_default())
+}
+
+/// Run `work` that answers one question, which the caller notes: what it reads
+/// on the way are no questions of their own. The lines it told stay noted.
+pub fn within_question<R>(work: impl FnOnce() -> R) -> R {
+    fn told(log: Vec<Entry>) -> Vec<Entry> {
+        let mut lines = Vec::new();
+        for entry in log {
+            match entry {
+                Entry::Told(_) => lines.push(entry),
+                Entry::Shared(part) => {
+                    let shared = told(part.to_vec());
+                    if !shared.is_empty() {
+                        lines.push(Entry::Shared(shared.into()));
+                    }
+                }
+                Entry::File(_) | Entry::State(..) => {}
+            }
+        }
+        lines
+    }
+    if !capturing() {
+        return work();
+    }
+    let (result, log) = capture(work);
+    told(log).into_iter().for_each(push);
+    result
 }
 
 /// The digest of a value by its `Hash`.

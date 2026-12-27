@@ -212,9 +212,9 @@ pub(crate) use module_strict::{module_has_module_goal, module_has_strict_mode};
 
 mod lower_expr;
 pub(crate) use lower_expr::{
-    class_binding_read, lower_expr, lower_expr_assignment, strict_global_assign_existing_or_throw,
+    lower_expr, lower_expr_assignment, strict_global_assign_existing_or_throw,
     throw_reference_error_expr, try_desugar_reactive_text, unresolved_global_get_expr,
-    with_implicit_unset_let, with_set_fallback_for_ident,
+    with_set_fallback_for_ident,
 };
 
 // Re-export extracted module functions
@@ -246,6 +246,8 @@ mod module_lexical_ids_tests;
 #[cfg(test)]
 mod optional_delete_tests;
 #[cfg(test)]
+mod param_prologue_tests;
+#[cfg(test)]
 mod proxy_binding_tests;
 #[cfg(test)]
 mod reflect_metadata_install_tests;
@@ -273,6 +275,7 @@ mod wtf8_key_tests;
 mod class_names_outside;
 pub(crate) mod dynamic_eval;
 mod early_class_use;
+mod type_only_names;
 
 #[cfg(feature = "native-frontend-host")]
 mod native_script_completion;

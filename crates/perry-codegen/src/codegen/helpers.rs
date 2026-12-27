@@ -365,16 +365,18 @@ pub(super) fn guarded_specialization_source_small(statements: usize) -> bool {
     statements <= inline_hot_small_size_cap()
 }
 
+/// In a build that is not for speed no body fits: it stays a call.
 #[inline]
 pub(super) fn guarded_specialization_fits_preinline_budget(ir_bytes: usize) -> bool {
-    ir_bytes <= GUARDED_SPECIALIZATION_PREINLINE_MAX_IR_BYTES
+    crate::linker::builds_for_speed() && ir_bytes <= GUARDED_SPECIALIZATION_PREINLINE_MAX_IR_BYTES
 }
 
 /// [`guarded_specialization_fits_preinline_budget`] plus the source-small arm.
 #[inline]
 pub(crate) fn guarded_specialization_admits_preinline(ir_bytes: usize, statements: usize) -> bool {
     guarded_specialization_fits_preinline_budget(ir_bytes)
-        || (guarded_specialization_source_small(statements)
+        || (crate::linker::builds_for_speed()
+            && guarded_specialization_source_small(statements)
             && ir_bytes <= guarded_specialization_source_small_max_ir_bytes())
 }
 
@@ -1893,7 +1895,8 @@ pub fn body_has_fixed_generator_state(body: &[perry_hir::Stmt]) -> bool {
     function_body_is_fixed_state_generator(body)
 }
 
-/// Whether the body needs the selected method's lexical function object.
+/// Whether the body needs the selected method's lexical function object. A
+/// resumable body assigns its home to a local declared before it.
 pub(crate) fn body_needs_method_owner(body: &[perry_hir::Stmt]) -> bool {
     body_has_fixed_generator_state(body)
         || body.iter().any(|s| {
@@ -1903,6 +1906,10 @@ pub(crate) fn body_needs_method_owner(body: &[perry_hir::Stmt]) -> bool {
                     init: Some(perry_hir::Expr::ClassMethodHome { .. }),
                     ..
                 }
+            ) || matches!(
+                s,
+                perry_hir::Stmt::Expr(perry_hir::Expr::LocalSet(_, value))
+                    if matches!(**value, perry_hir::Expr::ClassMethodHome { .. })
             )
         })
 }

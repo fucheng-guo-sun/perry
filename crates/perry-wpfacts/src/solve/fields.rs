@@ -417,6 +417,13 @@ impl Model {
         if self.is_num_atom(a) || self.is_escaped(t) {
             self.enum_index_field(t, n);
         }
+        // ECMA-262 7.1.19: `a["0"]` and `a[0]` are one property. What a store,
+        // a define or a copy puts under an index name is an element, which
+        // every reader of the elements (an index slot, `slice`) then sees.
+        if (self.is_arr(t) || self.is_args(t)) && self.index_text(a).is_some() {
+            let any = self.field_any(t);
+            self.edge(n, any);
+        }
         self.field_shaped(t, a, n);
         if let Some(&nf) = self.num_fields.get(&t) {
             if self.is_num_atom(a) {
@@ -1498,6 +1505,11 @@ impl Model {
             // Rule R-SPREAD-REST: and what each spread call that binds `t`
             // by position gives index `i`.
             self.rest_spread_slot_born(t, i);
+            // Rules R-SLICE-POS, R-CONCAT-POS: and what each copy into `t`
+            // gives index `i`.
+            self.index_copy_slot_born(t, i);
+            // Rule R-IDX-SELF: and what each `a[i] = f(a[i])` gives it.
+            self.idx_self_slot_born(t, i);
         }
         s
     }
@@ -1587,13 +1599,18 @@ impl Model {
         if self.litpos_off {
             return None;
         }
-        let s = &self.atoms[a as usize];
-        let i = s
-            .parse::<u32>()
-            .ok()
-            .filter(|i| *i != u32::MAX && i.to_string() == *s)?;
+        let i = self.index_text(a)?;
         let slot = *self.internal_atoms.get(&format!("[[Index{i}]]"))?;
         self.fields.get(&(t, slot)).copied()
+    }
+
+    /// The array index the name `a` spells (ECMA-262 6.1.7: a canonical
+    /// numeric String below 2^32 - 1).
+    fn index_text(&self, a: Atom) -> Option<u32> {
+        let s = &self.atoms[a as usize];
+        s.parse::<u32>()
+            .ok()
+            .filter(|i| *i != u32::MAX && i.to_string() == *s)
     }
 
     /// The index of slot atom `a` (`[[Index i]]`).
@@ -1810,7 +1827,7 @@ impl Model {
         let i = self.num_literal_index(key)?;
         // Rule M7: an `exec` record waiting for its RegExp's pattern: the
         // slot, which the decided pattern fills (`exec_attach`).
-        if self.is_index_exact(obj) || self.regexp_pending_recs.contains(&obj) {
+        if self.is_index_born(obj) || self.regexp_pending_recs.contains(&obj) {
             return Some(self.index_slot(obj, i));
         }
         let a = self.internal_atom(&format!("[[Index{i}]]"));

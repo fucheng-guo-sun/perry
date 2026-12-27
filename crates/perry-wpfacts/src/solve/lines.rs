@@ -29,6 +29,7 @@ impl Model {
             Cons::IndexHoleIn { key } => format!("indexholein {n} {key}"),
             Cons::IndexKept => format!("indexkept {n}"),
             Cons::LenIndex { lo, hi } => format!("lenindex {n} {lo} {hi}"),
+            Cons::RestLen { lo, hi } => format!("restlen {n} {lo} {hi}"),
             Cons::LenPermuted { t } => format!("lenpermuted {n} {t}"),
             Cons::CopyLen { out } => format!("copylen {n} {out}"),
             Cons::ClassBindingGet { dst } => format!("classbindingget {n} {dst}"),
@@ -69,13 +70,15 @@ impl Model {
                 dst,
                 reach,
                 via,
+                named,
                 key,
                 reason,
                 ..
             } => format!(
                 "storeout {n} {f} {dst} {reach} {} {} {reason}",
-                via.map_or("-".to_string(), |v| esc_key(&self.atoms[v as usize])),
-                self.key_name(*key)
+                via.get()
+                    .map_or("-".to_string(), |v| esc_key(&self.atoms[v as usize])),
+                self.key_name(Key::of_parts(*named, *key))
             ),
             Cons::ContractThis {
                 tmpl,
@@ -308,6 +311,7 @@ impl Model {
             Cons::Captures { rec, pat } => format!("captures {n} {rec} {pat}"),
             Cons::ObjTagProbe { t, key } => format!("objtagprobe {n} {t} {key}"),
             Cons::StrReplace { dst, .. } => format!("strreplace {n} {dst}"),
+            Cons::StrSplit { dst, .. } => format!("strsplit {n} {dst}"),
             Cons::StrIndex { dst, .. } => format!("strindex {n} {dst}"),
             Cons::StrSubstring { dst, .. } => format!("strsubstring {n} {dst}"),
             Cons::StrAt { dst, .. } => format!("strat {n} {dst}"),
@@ -327,6 +331,7 @@ impl Model {
             Cons::Plus { str, num, .. } => format!("plus {n} {str} {num}"),
             Cons::ArrayLenArg { dst } => format!("arraylenarg {n} {dst}"),
             Cons::CaseMap { dst, upper } => format!("casemap {n} {dst} {upper}"),
+            Cons::TextOp { dst, op, .. } => format!("textop {n} {dst} {op:?}"),
             Cons::ConsoleFormat {
                 reason,
                 agg,
@@ -379,20 +384,13 @@ impl Model {
             }
             Cons::EnumKeyAny { o, src, .. } => format!("enumkeyany {n} {o} {src}"),
             Cons::StoreIndexed { o, src, site, .. } => format!("storeindexed {n} {o} {src} {site}"),
-            Cons::DefineAnyKey {
-                o,
-                key,
-                value,
-                get,
-                set,
-                site,
-                reason,
-                accessor,
-                desc,
-            } => format!(
-                "defineanykey {n} {o} {key} {value} {get} {set} {site} {reason} {} {desc}",
-                *accessor as u8
-            ),
+            Cons::DefineAnyKey { .. } => {
+                let d = self.define_any(c).expect("a computed define");
+                format!(
+                    "defineanykey {n} {} {} {} {} {} {} {} {} {}",
+                    d.o, d.key, d.value, d.get, d.set, d.site, d.reason, d.accessor as u8, d.desc
+                )
+            }
             Cons::AccessorKeyed { holder, f, setter } => {
                 format!("accessorkeyed {n} {holder} {f} {}", *setter as u8)
             }

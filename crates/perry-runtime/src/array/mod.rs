@@ -13,6 +13,9 @@ mod concat_reverse;
 /// #10593: a retargeted array's prototype is a per-array fact.
 #[cfg(test)]
 mod custom_proto_scope_tests;
+mod dense_append;
+#[cfg(test)]
+mod dense_append_tests;
 mod element_kind;
 #[cfg(test)]
 mod element_kind_tests;
@@ -116,6 +119,7 @@ mod storage;
 #[path = "tagged_template_tests.rs"]
 mod tagged_template_tests;
 pub use storage::array_elements_ptr;
+pub(crate) use storage::shift_dense;
 pub(crate) use storage::{array_front_offset, array_physical_capacity, array_truncate_length};
 pub(crate) mod plain_elements;
 mod subclass;
@@ -148,6 +152,8 @@ mod push_pop_tests;
 mod record_lazy_tests;
 #[cfg(test)]
 mod refresh_traversal_evidence_tests;
+#[cfg(test)]
+mod spread_bulk_append_tests;
 #[cfg(test)]
 mod spread_dense_tests;
 #[cfg(test)]
@@ -257,8 +263,8 @@ pub use self::immutable::{
 pub(crate) use self::indexing::cteval_read_runs_no_code;
 pub(crate) use self::indexing::{
     array_custom_prototype, array_has_own_index, array_holes_are_absent, array_iteration_is_exotic,
-    array_iteration_is_exotic_cleaned, array_iteration_is_exotic_resolved, array_spec_get,
-    array_spec_has_index, array_spec_set, array_step_get, array_value_length,
+    array_iteration_is_exotic_cleaned, array_iteration_is_exotic_resolved, array_own_index_present,
+    array_spec_get, array_spec_has_index, array_spec_set, array_step_get, array_value_length,
     try_strict_dense_index_set,
 };
 pub use self::indexing::{
@@ -360,23 +366,14 @@ pub(crate) use indexing_support::test_swap_array_index_fast_path_invalidated;
 // #7574 — array-like OBJECT receiver resolution for the raw `js_array_*` entry
 // points, plus the Array-exotic `length` maintenance the generic OBJECT index
 // store needs for a `class X extends Array` receiver.
-pub(crate) use self::subclass::{
-    array_object_set_length, array_subclass_fast_index_get, array_subclass_fast_index_set,
-    array_subclass_fast_length, array_subclass_tail_descriptors_are_plain,
-    clear_packed_subclass_numeric_proof, drop_packed_subclass_numeric_proof_record,
-    is_array_subclass_class_id, is_array_subclass_value, note_array_subclass_index_write,
-    note_packed_subclass_spill_store, ARRAY_EXOTIC_BRAND,
-};
-// Issue #1572 — flatten helpers reused by `node_stream::ns_iter_flat_map`
-// so an `async function*` mapper return is driven through the iterator
-// protocol instead of being appended as a single chunk.
 pub(crate) use self::iterator::{
-    async_from_sync_wrap_iterator, async_iterator_to_array_for_flat_map,
-    call_symbol_async_iterator, entries_array_for_small_handle_id, has_iterator_next,
+    async_from_sync_wrap_iterator, call_symbol_async_iterator, entries_array_for_small_handle_id,
+    has_iterator_next,
 };
 pub use self::jsvalue_api::{
     js_array_from_jsvalue, js_array_get, js_array_get_jsvalue, js_array_push,
-    js_array_push_jsvalue, js_array_set, js_array_set_jsvalue, js_array_set_jsvalue_extend,
+    js_array_push_jsvalue, js_array_remove_value, js_array_set, js_array_set_jsvalue,
+    js_array_set_jsvalue_extend,
 };
 pub(crate) use self::push_pop::array_set_length_reflect;
 pub(crate) use self::push_pop::push_guard;
@@ -386,9 +383,9 @@ pub(crate) use self::push_pop::GrowInPlaceTestGuard;
 pub use self::push_pop::{
     js_array_delete, js_array_grow, js_array_grow_for_push, js_array_numeric_push_f64_unboxed,
     js_array_pop_f64, js_array_push_f64, js_array_push_f64_spec, js_array_push_hole,
-    js_array_push_list, js_array_push_spread_f64, js_array_push_u31_with_length,
-    js_array_push_variadic, js_array_set_length, js_array_set_length_strict, js_array_shift_f64,
-    js_array_unshift_f64, js_array_unshift_jsvalue, js_array_unshift_variadic,
+    js_array_push_list, js_array_push_u31_with_length, js_array_push_variadic, js_array_set_length,
+    js_array_set_length_strict, js_array_shift_f64, js_array_unshift_f64, js_array_unshift_jsvalue,
+    js_array_unshift_variadic,
 };
 pub(crate) use self::push_pop::{push_spec_declined, push_spec_if_plain};
 pub use self::reduce_right::js_array_reduce_right;
@@ -408,6 +405,13 @@ pub use self::splice_slice::{
     js_array_slice, js_array_slice_values, js_array_splice, js_array_splice_delete_count,
     js_array_splice_values,
 };
+pub(crate) use self::subclass::{
+    array_object_set_length, array_subclass_fast_index_get, array_subclass_fast_index_set,
+    array_subclass_fast_length, array_subclass_tail_descriptors_are_plain,
+    clear_packed_subclass_numeric_proof, drop_packed_subclass_numeric_proof_record,
+    is_array_subclass_class_id, is_array_subclass_value, note_array_subclass_index_write,
+    note_packed_subclass_spill_store, ARRAY_EXOTIC_BRAND,
+};
 
 pub(crate) use self::alloc::array_length_from_property_value_or_throw;
 #[cfg(feature = "regex-engine")]
@@ -417,7 +421,7 @@ pub(crate) use self::alloc::{
 };
 pub(crate) use self::flat_clone::{
     dense_number_prefix, dense_spread_copy, dense_spread_source, flattenable_array_ptr,
-    plain_call_spread_source,
+    number_prefix_resolved, plain_call_spread_source,
 };
 pub(crate) use self::header::{
     array_byte_size, array_byte_size_within_ceiling, array_gc_header,

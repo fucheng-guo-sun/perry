@@ -246,10 +246,12 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         | Cons::DeleteKeyed { .. }
         | Cons::ElemUndef { .. }
         | Cons::LenIndex { .. }
+        | Cons::RestLen { .. }
         | Cons::LenPermuted { .. }
         | Cons::CopyLen { .. }
         | Cons::ArrayLenArg { .. }
         | Cons::CaseMap { .. }
+        | Cons::TextOp { .. }
         | Cons::ConsoleFormat { .. }
         | Cons::Raise { .. } | Cons::HandRaise { .. }
         | Cons::Identity { .. }
@@ -330,6 +332,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         | Cons::Captures { .. }
         | Cons::ObjTagProbe { .. }
         | Cons::StrReplace { .. }
+        | Cons::StrSplit { .. }
         | Cons::StrIndex { .. }
         | Cons::StrSubstring { .. }
         | Cons::StrAt { .. }

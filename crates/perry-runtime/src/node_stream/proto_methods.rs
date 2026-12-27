@@ -1002,7 +1002,10 @@ impl Prop {
             Prop::ReadableHwm => data(StateData::ReadableHwm),
             Prop::ReadableObjectMode => slot(Slot::ReadableObjectMode),
             Prop::ReadableFlowing => slot(Slot::ReadableFlowing),
-            Prop::Readable => slot(Slot::Readable),
+            Prop::Readable => match slot(Slot::Readable) {
+                on if on.to_bits() == TAG_TRUE => flag(!stream_destroyed(stream)),
+                other => other,
+            },
             Prop::ReadableEnded => slot(Slot::EndEmitted),
             Prop::ReadableDidRead => slot(Slot::Disturbed),
             Prop::ReadableEncoding => slot(Slot::ReadableEncoding),
@@ -1015,7 +1018,12 @@ impl Prop {
             Prop::WritableLength => data(StateData::WritableLength),
             Prop::WritableNeedDrain => slot(Slot::WritableNeedDrain),
             Prop::WritableCorked => data(StateData::WritableCorked),
-            Prop::Writable => slot(Slot::Writable),
+            Prop::Writable => match slot(Slot::Writable) {
+                on if on.to_bits() == TAG_TRUE => {
+                    flag(!writable_destroyed(stream) && !stream_errored(stream))
+                }
+                other => other,
+            },
             Prop::WritableEnded => slot(Slot::WritableEnded),
             Prop::WritableFinished => slot(Slot::WritableFinished),
             Prop::WritableBuffer => match buffered_writable_writes(stream) {

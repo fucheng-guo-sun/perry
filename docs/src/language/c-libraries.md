@@ -92,6 +92,7 @@ Two things follow from the names being the C names:
 | `Structs<Point>` parameter `p` | `struct Point *p, uint32_t p_length` |
 | a `Uint32Array` field | `struct perry_array_u32`: `uint32_t *data`, then `uint32_t length` |
 | `Arena` | `struct perry_arena *`, contents not shown |
+| `Thread` | `struct perry_thread *`, contents not shown |
 | `export const LIMIT = 64` | `#define LIMIT 64` |
 | no result | `void` |
 
@@ -182,6 +183,15 @@ what they must be.
   return an object that has the array as a field, and export a function that
   frees it.
 
+## Calling C from the library
+
+A native file of the library can call functions of C that it declares, see
+[Calling C](native-files.md#calling-c). The library then needs these functions
+where it is loaded or linked. Those of the C library of the system are always
+there. A shared library is linked with nothing else, so a function of another
+library fails the link. An archive leaves the name open, and the program that
+links the archive links the other library too.
+
 ## Nothing is checked
 
 As in every native file, the library does not check its arguments. A wrong
@@ -195,13 +205,18 @@ program ends.
 
 ## Threads
 
-Loading the library runs no code. It has no locks and no hidden state, so any
-number of threads can call it at the same time as long as they work on different
-objects and arrays.
+Loading the library runs no code, and the library has no lock, no thread and no
+state that your TypeScript does not create. So any number of threads can call it
+at the same time as long as they work on different objects and arrays.
 
 A top-level `let` of a native file is one piece of memory for all threads, like a
 global variable in C, and so is an object that two threads share. The library
-does not protect them: the caller uses a lock. A `const` is always safe.
+does not protect them: the caller uses a lock, or the library uses `Atomics`. A
+`const` is always safe.
+
+A library can start [threads](native-files.md#threads) of its own. Do not unload
+a library whose threads still run. A program that links the static library on
+Linux links with `-pthread` if the library has threads.
 
 ## Which processors
 
@@ -405,13 +420,13 @@ Against clang 23 with `-O2 -march=x86-64-v3 -ffp-contract=off`:
 roundings. Without `-march=x86-64-v3` the C compiler may not use AVX2, and
 Perry's loops over arrays were up to 1.8 times as fast as C's.
 
-On macOS with Apple silicon (M1 Max, clang 23 with `-O2 -ffp-contract=off`), 23 of the
-27 functions have the same instructions, and a call takes between 0.98 and 1.01
-times what the C library takes. Where they differ, Perry's function has the
-same number of instructions or one fewer, because it keeps no frame pointer in
-functions that call another. That machine
-was not quiet, and single runs spread by a tenth either way. Call cost has not
-been measured on Linux with ARM processors yet.
+On macOS with Apple silicon (an M1 with nothing else running, clang 23 with
+`-O2 -ffp-contract=off`), 25 of the 27 functions have the same instructions, and
+the other two have the same number of instructions. A call takes between 0.998
+and 1.002 times what the C library takes. Perry keeps the frame pointer where
+clang does, on 64-bit ARM in every function that calls another, so a profiler
+shows a function of the library under its caller, as it shows a C function.
+Call cost has not been measured on Linux with ARM processors yet.
 
 ## What is refused
 

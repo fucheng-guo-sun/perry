@@ -78,6 +78,18 @@
       "why": "TriggerInput<u8> stores only the fixed-cost floor of the nursery-cap ladder in quarters (NURSERY_CAP_SCALE_MIN at start, moved by retune_fixed_cost_scale); a small integer, never an address or NaN-boxed value."
     },
     {
+      "file": "crates/perry-runtime/src/node_stream_rooted_values.rs",
+      "name": "ELEMENTS_COPIED",
+      "verdict": "test_only",
+      "why": "Test-only count of elements appended to rooted arrays."
+    },
+    {
+      "file": "crates/perry-runtime/src/gc/types.rs",
+      "name": "FORWARDING_EPOCH",
+      "verdict": "not_a_gc_pointer",
+      "why": "Counts the forwardings installed on this thread; a small integer, never an address or NaN-boxed value."
+    },
+    {
       "file": "crates/perry-runtime/src/object/global_this/async_generator_state.rs",
       "name": "BIRTH_SHAPE",
       "verdict": "not_a_gc_pointer",
@@ -174,6 +186,12 @@
       "why": "Count of this thread's enabled hooks that also see promises; the callbacks are in HOOKS, which is scanned."
     },
     {
+      "file": "crates/perry-runtime/src/string/slice_range.rs",
+      "name": "WORK",
+      "verdict": "test_only",
+      "why": "Test-only work counter; holds a count, never an address."
+    },
+    {
       "file": "crates/perry-runtime/src/v8.rs",
       "name": "PROMISE_HOOKS_ACTIVE",
       "verdict": "not_a_gc_pointer",
@@ -202,6 +220,12 @@
       "name": "FOREIGN_FINALIZER_OWNERS",
       "verdict": "not_a_gc_pointer",
       "why": "node-api-host only: addresses of foreign-backed buffer cells (non-moving, born old) that still owe a Node-API finalizer, so shutdown can release them. Used only as keys to re-find the cell for enqueue_foreign_finalizer; the finalizer record itself lives in the cell. An entry leaves when the finalizer runs, which the BufferSideTables finalize hook does when the cell is swept. Holds no edge the collector must trace: it must NOT keep the buffer alive."
+    },
+    {
+      "file": "crates/perry-runtime/src/gc/full_trace.rs",
+      "name": "HANDLE_TRACE_OWED",
+      "verdict": "not_a_gc_pointer",
+      "why": "A flag: a handle registry asked for a full trace and none has begun since."
     },
     {
       "file": "crates/perry-runtime/src/buffer/pool.rs",
@@ -1084,6 +1108,12 @@
       "name": "OBJECT_URL_REGISTRY",
       "verdict": "not_a_gc_pointer",
       "why": "blob: URL string -> Blob HANDLE ID (a fetch-band small integer), not an address."
+    },
+    {
+      "file": "crates/perry-stdlib/src/readline/test_support.rs",
+      "name": "LINE_BUFFER_BYTES",
+      "verdict": "test_only",
+      "why": "Test-only byte counter; holds a count, never an address."
     },
     {
       "file": "crates/perry-stdlib/src/streams/reader.rs",
@@ -2502,10 +2532,6 @@
       "name": "NEXT_STREAM_ITER_ID"
     },
     {
-      "file": "crates/perry-runtime/src/fs/filehandle.rs",
-      "name": "NEXT_WRITER_ID"
-    },
-    {
       "file": "crates/perry-runtime/src/fs/mod.rs",
       "name": "DIR_REGISTRY"
     },
@@ -2983,6 +3009,16 @@
       "name": "WARN_NULL_PTR_STATE"
     },
     {
+      "file": "crates/perry-runtime/src/object/field_get_set/class_object_props.rs",
+      "name": "EVALUATION_PROTOTYPE_SLOT",
+      "why": "A ShapeId and a slot number; no heap address."
+    },
+    {
+      "file": "crates/perry-runtime/src/object/field_get_set/ic_miss/private_evaluation_cache.rs",
+      "name": "EVALUATED_PROOF_CACHE",
+      "why": "Identity serials, a ShapeId, a class id, a slot number, a &'static str and the address of a name in the image; no heap address."
+    },
+    {
       "file": "crates/perry-runtime/src/object/field_get_set/ic_miss/private_member_access.rs",
       "name": "PRIVATE_METHOD_OWNER_HINT",
       "why": "RefCell<Option<(u32, String)>>: a declaring class_id plus an OWNED Rust String naming the private method. Neither field is, or is derived from, a heap address, so a copying collection cannot invalidate it and there is nothing for a scanner to visit."
@@ -3397,14 +3433,6 @@
     {
       "file": "crates/perry-stdlib/src/fetch/mod.rs",
       "name": "PENDING_FETCH_BODY_CONTENT_TYPE"
-    },
-    {
-      "file": "crates/perry-stdlib/src/readline/mod.rs",
-      "name": "CLOSE_FIRED"
-    },
-    {
-      "file": "crates/perry-stdlib/src/readline/mod.rs",
-      "name": "NEXT_READLINE_HANDLE"
     },
     {
       "file": "crates/perry-stdlib/src/streams/gc.rs",

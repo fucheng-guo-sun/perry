@@ -119,12 +119,15 @@ struct TempFilePolicy {
     debug_symbols: bool,
     /// `-O3` for this input, whatever the size-oriented default is.
     for_speed: bool,
+    /// `-fsanitize=` for this input.
+    sanitizer: Option<crate::native_mode::Sanitizer>,
 }
 
 impl TempFilePolicy {
     fn from_env() -> Self {
         Self {
             for_speed: false,
+            sanitizer: None,
             keep: env::var_os("PERRY_LLVM_KEEP_IR").is_some(),
             debug_symbols: env::var_os("PERRY_DEBUG_SYMBOLS").is_some(),
         }
@@ -390,6 +393,18 @@ fn application_opt_flag_from_env() -> &'static str {
     )
 }
 
+/// Whether this build makes code whose only purpose is run-time speed. A debug
+/// build (`-O0`) does not: a source function is lowered to one body, that body
+/// is called where it is called, and the text passes that only save
+/// instructions stay out. Asked where such code is decided, never where it is
+/// used, so every consumer sees a function without a specialization, which is
+/// what most functions are in every build. Code a call or the runtime needs is
+/// not decided here. The level keys the object and build caches
+/// (`PERRY_LL_OPT_LEVEL`).
+pub(crate) fn builds_for_speed() -> bool {
+    application_opt_flag_from_env() != "-O0"
+}
+
 fn size_function_attrs_for_opt_flag(flag: &str) -> &'static str {
     match flag {
         "-Os" => " optsize",
@@ -407,6 +422,14 @@ pub(crate) fn application_size_function_attrs() -> &'static str {
 }
 
 impl ClangCompilePlan {
+    /// Clang runs the passes of a sanitizer when it is told `-fsanitize=`, and
+    /// the backend inside the compiler when it reads the same argument.
+    fn watch_with(&mut self, sanitizer: crate::native_mode::Sanitizer) {
+        for args in [&mut self.clang_args, &mut self.analysis_clang_args] {
+            args.push(sanitizer.clang_flag());
+        }
+    }
+
     fn optimize_for_speed(&mut self) {
         for args in [&mut self.clang_args, &mut self.analysis_clang_args] {
             for arg in args.iter_mut().filter(|arg| arg.starts_with("-O")) {
@@ -851,8 +874,13 @@ pub fn host_triple() -> String {
 }
 
 /// The object of a native file: optimized for speed, with no garbage-collector
-/// step. `PERRY_LL_OPT_LEVEL` still wins.
-pub fn compile_native_mode_object(ll_text: String, target_triple: Option<&str>) -> Result<Vec<u8>> {
+/// step. `PERRY_LL_OPT_LEVEL` still wins. With a sanitizer, its passes run on
+/// the functions whose attribute asks for them.
+pub fn compile_native_mode_object(
+    ll_text: String,
+    target_triple: Option<&str>,
+    sanitizer: Option<crate::native_mode::Sanitizer>,
+) -> Result<Vec<u8>> {
     let tmp_dir = env::temp_dir();
     reap_stale_llvm_scratch_once(&tmp_dir);
     compile_input_to_object_in_with_retention(
@@ -861,6 +889,7 @@ pub fn compile_native_mode_object(ll_text: String, target_triple: Option<&str>) 
         target_triple,
         TempFilePolicy {
             for_speed: env::var_os("PERRY_LL_OPT_LEVEL").is_none(),
+            sanitizer,
             ..TempFilePolicy::from_env()
         },
         false,
@@ -1056,6 +1085,9 @@ fn compile_ll_inprocess_in(
     );
     if policy.for_speed {
         plan.optimize_for_speed();
+    }
+    if let Some(sanitizer) = policy.sanitizer {
+        plan.watch_with(sanitizer);
     }
     // #7131 parity: the module identifier is the content-addressed basename,
     // the only name that can reach the object bytes.
@@ -1340,6 +1372,9 @@ fn compile_input_to_object_in_with_retention(
     );
     if policy.for_speed {
         plan.optimize_for_speed();
+    }
+    if let Some(sanitizer) = policy.sanitizer {
+        plan.watch_with(sanitizer);
     }
 
     // Pre-flight probe: capture clang's default Target: line once per process,

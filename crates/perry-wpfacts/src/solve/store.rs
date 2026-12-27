@@ -21,13 +21,15 @@ impl Model {
         self.store_flows.entry((f, i, reach, via, key)).or_default();
         if self.store_out_done.insert((src, f, i, reach, via, key, to)) {
             let reason = self.reason("stored into another unit's value");
+            let (named, key) = key.parts();
             self.cons(
                 src,
                 Cons::StoreOut {
                     f,
                     dst: i,
                     reach,
-                    via,
+                    via: via.into(),
+                    named,
                     key,
                     reason,
                     at: t,
@@ -1563,7 +1565,13 @@ impl Model {
             }
             // Rule R-SPREAD-REST: so does the store of a positional spread's
             // values into the elements (`rest_spread_sites`).
-            match slot.is_some() || fixed.is_some() || self.rest_spread_sites.contains(&site) {
+            // Rule R-IDX-SELF: and the store of `a[i] = f(a[i])`, whose
+            // slots take the call per slot (`idx_self_store`).
+            match slot.is_some()
+                || fixed.is_some()
+                || self.rest_spread_sites.contains(&site)
+                || self.idx_self_store(t, elem, src, site)
+            {
                 true => self.arr_written_at(t),
                 false => self.arr_written(t),
             }

@@ -195,6 +195,14 @@ pub fn native_parent_ctor_named(
         // Its runtime reads can reach the hook independently of captureStackTrace.
         let reason = m.reason("Error subclass stack accessor may invoke the formatter");
         stack_hook_escape(m, reason);
+        // The text it builds without a formatter (error_subclass_stack.rs
+        // `error_subclass_stack_head`): Get `name` and Get `message` of the
+        // instance, ToString of each, whoever reads `stack`.
+        let own = m.node_l("subclass-stack-receiver");
+        m.add_tok(own, inst);
+        for key in ["name", "message"] {
+            string_methods::read_prim(m, own, key, "Error subclass stack text");
+        }
         error_parent_args(m, call, inst, site);
     }
     for k in native_parent_keys(name) {
@@ -2333,32 +2341,43 @@ pub(crate) fn unresolved_namespace(m: &mut Model) -> Tok {
 }
 
 pub(crate) fn anon_tmpl(m: &mut Model, what: &'static str) -> Tok {
-    anon_tmpl_kind(m, what, false)
+    let site = m.anon_birth_site(what);
+    let kind = TmplKind::BObj {
+        module: u32::MAX,
+        site,
+        what,
+    };
+    anon_tmpl_kind(m, what, kind)
+}
+
+/// A runtime-born ordinary object (OrdinaryObjectCreate, ECMA-262 10.1.12),
+/// what `Object.create` makes, one per model; the caller gives its chain.
+pub(super) fn anon_ordinary_tmpl(m: &mut Model, what: &'static str) -> Tok {
+    let site = m.anon_birth_site(what);
+    let kind = TmplKind::ObjCreate {
+        module: u32::MAX,
+        site,
+    };
+    anon_tmpl_kind(m, what, kind)
 }
 
 /// A runtime-born ordinary Array (`TmplKind::Arr`), one per model.
 pub(super) fn anon_arr_tmpl(m: &mut Model, what: &'static str) -> Tok {
-    anon_tmpl_kind(m, what, true)
+    let site = m.anon_birth_site(what);
+    let kind = TmplKind::Arr {
+        module: u32::MAX,
+        site,
+        hole_free: false,
+        plain: false,
+    };
+    anon_tmpl_kind(m, what, kind)
 }
 
-fn anon_tmpl_kind(m: &mut Model, what: &'static str, arr: bool) -> Tok {
-    let site = m.anon_birth_site(what);
+fn anon_tmpl_kind(m: &mut Model, what: &'static str, kind: TmplKind) -> Tok {
     let tm = m.tmpls.len() as TmplId;
+    let open = matches!(kind, TmplKind::ObjCreate { .. });
     m.tmpls.push(Template {
-        kind: if arr {
-            TmplKind::Arr {
-                module: u32::MAX,
-                site,
-                hole_free: false,
-                plain: false,
-            }
-        } else {
-            TmplKind::BObj {
-                module: u32::MAX,
-                site,
-                what,
-            }
-        },
+        kind,
         display: what.to_string(),
         birth_keys: vec![],
         definite: vec![],
@@ -2370,7 +2389,8 @@ fn anon_tmpl_kind(m: &mut Model, what: &'static str, arr: bool) -> Tok {
         ctor: None,
         native_parent: None,
         accessor_keys: vec![],
-        has_computed_members: false,
+        // Open, as `Object.create`'s layout.
+        has_computed_members: open,
         named_writes: false,
         field_init: None,
         proto_members: vec![],

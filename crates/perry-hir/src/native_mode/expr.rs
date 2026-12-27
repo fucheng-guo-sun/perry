@@ -337,6 +337,7 @@ impl<'a> Body<'a> {
                 }
             }
             expr if self.write_element(expr, false, out)?.is_some() => {}
+            expr if self.atomic(expr, false, out)?.is_some() => {}
             Expr::PropertySet { .. } | Expr::PutValueSet { .. } => {
                 self.write_property(self.store(expr)?, out)?;
             }
@@ -688,6 +689,10 @@ impl<'a> Body<'a> {
                 })
             }
             Expr::Call { .. } | Expr::StaticMethodCall { .. } => {
+                let mut before = Vec::new();
+                if let Some(value) = self.atomic(expr, true, &mut before)? {
+                    return Ok(Self::after(before, value));
+                }
                 if let Some(value) = self.memory_call(expr)? {
                     return Ok(value);
                 }
@@ -1256,6 +1261,7 @@ impl<'a> Body<'a> {
             if let Expr::ExternFuncRef { name, .. } = &**callee {
                 match self.file.memory_functions.get(name).map(String::as_str) {
                     Some("free") => return self.free(args),
+                    Some("join") => return self.join(args),
                     Some(_) => {
                         lower_bail!(self.span(), "`{name}` is not available in native code yet")
                     }
@@ -1286,6 +1292,9 @@ impl<'a> Body<'a> {
                 params.len(),
                 args.len()
             );
+        }
+        if let Callee::External(index) = target {
+            return self.call_external(*index, signature, args);
         }
         let mut values: Vec<Value> = this.into_iter().collect();
         for (arg, ty) in args.iter().zip(params) {

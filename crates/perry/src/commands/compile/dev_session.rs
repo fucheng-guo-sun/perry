@@ -3,7 +3,9 @@
 //! Beside the parsed sources a session keeps the record of every module's
 //! collection ([`record`]). The next build asks the recorded questions again
 //! and takes over each stage whose answers are the same. A one-shot compile
-//! has no session: it records nothing and takes nothing over.
+//! has no session: it records nothing and takes nothing over. The passes over
+//! the finished program keep their results per module the same way
+//! ([`super::pass_results`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,6 +16,8 @@ use anyhow::Result;
 use super::collect_modules::record::{
     differences, finished_as_recorded, ModuleRecord, StageKey, WalkRecords,
 };
+use super::collect_modules::reexport_prune::scan::KeptTexts;
+use super::pass_results::KeptPasses;
 use super::types::CompilationContext;
 use super::ParseCache;
 
@@ -26,6 +30,13 @@ pub struct DevSession {
 impl DevSession {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For one build that keeps nothing and is compared with another session's.
+    pub fn for_one_build() -> Self {
+        let mut session = Self::default();
+        session.walks.given_up = true;
+        session
     }
 
     pub fn parse_cache(&mut self) -> &mut ParseCache {
@@ -47,8 +58,7 @@ impl DevSession {
         let large = super::dev_memory::too_large()?;
         // What `PERRY_DEV_VERIFY` compares of the last build stays.
         self.parse_cache = ParseCache::default();
-        self.walks.records = HashMap::new();
-        self.walks.given_up = true;
+        self.walks.give_up();
         Some(large)
     }
 }
@@ -117,8 +127,11 @@ pub(super) struct KeptWalks {
     /// The units of the last build, with `PERRY_DEV_VERIFY`.
     units: UnitNames,
     records: HashMap<StageKey, ModuleRecord>,
+    texts: KeptTexts,
+    passes: Arc<KeptPasses>,
     summary: Option<String>,
-    /// The program is too large to be kept: no build records it any more.
+    /// The program is too large to be kept, or is built once: no build records
+    /// it any more.
     given_up: bool,
 }
 
@@ -130,6 +143,14 @@ impl KeptWalks {
         perry_hir::lowering_notes::begin_build();
         self.summary = None;
         self.units = UnitNames::default();
+    }
+
+    /// No later build takes anything over.
+    fn give_up(&mut self) {
+        self.records = HashMap::new();
+        self.texts = KeptTexts::default();
+        self.passes = Arc::default();
+        self.given_up = true;
     }
 
     /// Collect the program into `ctx`, and with `PERRY_DEV_VERIFY` a second
@@ -145,43 +166,57 @@ impl KeptWalks {
             return collect(ctx);
         }
         let earlier = std::mem::take(&mut self.records);
-        let verify = verify_requested() && !earlier.is_empty();
-        ctx.walk_records = Some(Box::new(WalkRecords::after(earlier)));
+        let mut records = WalkRecords::after(earlier);
+        records.texts = std::mem::take(&mut self.texts);
+        ctx.walk_records = Some(Box::new(records));
+        ctx.pass_results = Some(Arc::clone(&self.passes));
         let collected = collect(ctx);
-        let Some(records) = ctx.walk_records.take() else {
-            self.given_up = true;
+        let Some(mut records) = ctx.walk_records.take() else {
+            ctx.pass_results = None;
+            self.give_up();
             return collected;
         };
         self.summary = Some(records.summary());
-        let checked = match verify {
-            true => Self::compare(&records, collected.is_ok(), &mut collect, anew),
+        ctx.walked = records.walked().filter(|_| collected.is_ok());
+        let checked = match verify_requested() {
+            true => records.texts.verified().and_then(|()| {
+                Self::compare(&records, collected.as_ref().err(), &mut collect, anew)
+            }),
             false => Ok(()),
         };
+        let texts = std::mem::take(&mut records.texts);
         self.records = records.for_next(collected.is_ok());
+        self.texts = texts.for_next(collected.is_ok());
         checked?;
         collected
     }
 
-    /// Fail when a collection from nothing differs from `records`.
+    /// Fail when a collection from nothing differs from `records`: also after
+    /// the first build, whose records the next one takes over, and after one
+    /// that failed, for the stages it reached. That collection has no
+    /// [`KeptPasses`]: a kept result which is another one now already failed
+    /// the session's build (`PassResults::result`), and is not shared.
     fn compare<R>(
         records: &WalkRecords,
-        succeeded: bool,
+        failed: Option<&anyhow::Error>,
         collect: &mut impl FnMut(&mut CompilationContext) -> Result<R>,
         anew: impl FnOnce() -> Result<CompilationContext>,
     ) -> Result<()> {
         perry_parser::reads::begin_build();
         perry_hir::lowering_notes::begin_build();
         let mut ctx = anew()?;
-        ctx.walk_records = Some(Default::default());
+        ctx.walk_records = Some(Box::new(WalkRecords::reference()));
         let full = collect(&mut ctx);
-        if full.is_ok() != succeeded {
-            let error = full.err().map(|error| format!("{error:#}"));
-            anyhow::bail!(
-                "dev session: a full collection {} and the session's does not",
-                error.map_or("succeeds".into(), |error| format!("fails ({error})"))
-            );
+        match (full, failed) {
+            (Ok(_), Some(error)) => anyhow::bail!(
+                "dev session: a full collection succeeds and the session's fails ({error:#})"
+            ),
+            (Err(error), None) => anyhow::bail!(
+                "dev session: a full collection fails ({error:#}) and the session's does not"
+            ),
+            _ => {}
         }
-        let Some(full) = ctx.walk_records.take().filter(|_| succeeded) else {
+        let Some(full) = ctx.walk_records.take() else {
             return Ok(());
         };
         let found = differences(records, &full);
@@ -197,7 +232,7 @@ impl KeptWalks {
     }
 }
 
-/// `PERRY_DEV_VERIFY=1`: compare every rebuild with one that starts anew.
+/// `PERRY_DEV_VERIFY=1`: compare every build with one that starts anew.
 pub fn verify_requested() -> bool {
     std::env::var("PERRY_DEV_VERIFY").is_ok_and(|value| value.trim() == "1")
 }
@@ -205,4 +240,49 @@ pub fn verify_requested() -> bool {
 /// `PERRY_DEV_SESSION=0`: collect every module in every rebuild.
 pub(super) fn is_on() -> bool {
     std::env::var("PERRY_DEV_SESSION").map_or(true, |value| value.trim() != "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_collection_to_compare_with_takes_no_pass_results_over() {
+        let mut asked = 0;
+        let compared = KeptWalks::compare(
+            &WalkRecords::default(),
+            None,
+            &mut |ctx: &mut CompilationContext| {
+                asked += 1;
+                assert!(ctx.pass_results.is_none());
+                Ok(())
+            },
+            || Ok(CompilationContext::new(PathBuf::from("/nowhere"))),
+        );
+        compared.unwrap();
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_failed_build_keeps_the_pass_results_and_a_given_up_one_does_not() {
+        let mut walks = KeptWalks::default();
+        let before = Arc::clone(&walks.passes);
+        let anew = || anyhow::bail!("not compared here");
+        let mut ctx = CompilationContext::new(PathBuf::from("/nowhere"));
+        let failed: Result<()> = walks.collect(&mut ctx, |_| anyhow::bail!("syntax"), anew);
+        assert!(failed.is_err());
+        assert!(Arc::ptr_eq(&walks.passes, &before));
+
+        let given_up = walks.collect(
+            &mut ctx,
+            |ctx| {
+                ctx.walk_records = None;
+                Ok(())
+            },
+            anew,
+        );
+        given_up.unwrap();
+        assert!(ctx.pass_results.is_none());
+        assert!(walks.given_up && !Arc::ptr_eq(&walks.passes, &before));
+    }
 }
