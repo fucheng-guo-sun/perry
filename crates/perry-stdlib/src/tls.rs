@@ -14,14 +14,14 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use crate::common::string_from_header;
 use perry_ext_net::{
-    listen_args, throw_option_error, Choice, PeerIssuers, ServerOptions, ServerTls,
+    Choice, PeerIssuers, ServerOptions, ServerTls, listen_args, throw_option_error,
 };
-use perry_runtime::agent::{current_agent, AgentId, PRIMARY_AGENT};
+use perry_runtime::agent::{AgentId, PRIMARY_AGENT, current_agent};
 use perry_runtime::{
-    js_array_alloc, js_array_is_array, js_array_push, js_closure_call2,
-    js_get_string_pointer_unified, js_nanbox_pointer, js_object_alloc, js_object_get_field_by_name,
-    js_object_set_field_by_name, js_string_from_bytes, ClosureHeader, JSValue, ObjectHeader,
-    StringHeader,
+    ClosureHeader, JSValue, ObjectHeader, StringHeader, js_array_alloc, js_array_is_array,
+    js_array_push, js_closure_call2, js_get_string_pointer_unified, js_nanbox_pointer,
+    js_object_alloc, js_object_get_field_by_name, js_object_set_field_by_name,
+    js_string_from_bytes,
 };
 
 const TAG_UNDEFINED_BITS: u64 = 0x7FFC_0000_0000_0001;
@@ -181,7 +181,15 @@ enum PendingTlsEvent {
     SocketClose(i64),
     /// The socket was closed before a listener could hear it.
     SocketGone(i64),
-    SocketError(i64, String),
+    SocketError(i64, SocketFailure),
+}
+
+/// Why a secure connection failed.
+enum SocketFailure {
+    /// The call and the error code of the transport.
+    Net(&'static str, &'static str),
+    /// The message and the code of the TLS session.
+    Tls(String, Option<&'static str>),
 }
 
 fn undefined() -> f64 {
@@ -248,10 +256,6 @@ unsafe fn set_field(obj: *mut ObjectHeader, key: &str, value: f64) {
     js_object_set_field_by_name(obj, key_ptr, value);
 }
 
-unsafe fn set_str_field(obj: *mut ObjectHeader, key: &str, value: &str) {
-    set_field(obj, key, nanbox_str(value));
-}
-
 fn type_name(value: f64) -> &'static str {
     let jsv = JSValue::from_bits(value.to_bits());
     if jsv.is_undefined() {
@@ -281,8 +285,7 @@ fn throw_plain_type_error(message: &str) -> ! {
 }
 
 fn is_closure_value(value: f64) -> bool {
-    let js = JSValue::from_bits(value.to_bits());
-    js.is_pointer() && perry_runtime::closure::is_closure_ptr(js.as_pointer::<u8>() as usize)
+    !perry_runtime::closure::extract_closure_ptr(value).is_null()
 }
 
 fn throw_error(message: &str, code: &'static str) -> ! {

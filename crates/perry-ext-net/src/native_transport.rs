@@ -250,9 +250,6 @@ impl NativeIo<'_> {
             let _ = tl::link_deadline_cancel(&mut self.payload.core, self.link);
         }
     }
-    pub fn park_deadline(&mut self) {
-        let _ = tl::link_deadline_park(&mut self.payload.core, self.link);
-    }
     /// Stop (`false`) or restart (`true`) the transport's multishot read.
     pub fn set_reading(&mut self, reading: bool) -> bool {
         if reading {
@@ -368,11 +365,6 @@ pub unsafe fn core(owner: f64) -> Result<*mut TransportCore, PayloadMiss> {
         let window = transport_window(owner)?;
         Ok(std::ptr::addr_of_mut!((*window.payload).core))
     }
-}
-/// # Safety
-/// Same projection contract as `core`, for a listener.
-pub unsafe fn listener_core(owner: f64) -> Result<*mut TransportCore, PayloadMiss> {
-    unsafe { p::server_core(p::server_link(owner)?) }
 }
 
 /// The result is a JS value; root it before allocating or running JS.
@@ -527,6 +519,10 @@ pub fn has_ref(owner: f64) -> bool {
 
 pub fn destroy(owner: f64) {
     socket::destroy(owner, p::undefined());
+}
+/// `socket.destroy(error)`.
+pub fn destroy_with(owner: f64, error: f64) {
+    socket::destroy(owner, error);
 }
 /// Destroy a socket whose name did not resolve, after its `'lookup'` event.
 pub fn destroy_lookup_error(owner: f64, code: &str, message: &str) {

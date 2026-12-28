@@ -56,8 +56,8 @@ pub extern "C" fn js_typed_array_for_of_admits(value: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_for_of_to_array(val_f64: f64) -> f64 {
-    use crate::gc::{GcHeader, GC_HEADER_SIZE, GC_TYPE_LAZY_ARRAY, GC_TYPE_MAP, GC_TYPE_SET};
-    use crate::value::{js_nanbox_pointer, JSValue};
+    use crate::gc::{GC_HEADER_SIZE, GC_TYPE_LAZY_ARRAY, GC_TYPE_MAP, GC_TYPE_SET, GcHeader};
+    use crate::value::{JSValue, js_nanbox_pointer};
 
     let jsv = JSValue::from_bits(val_f64.to_bits());
     if let Some(entries) = entries_array_for_small_handle_value(val_f64) {
@@ -198,9 +198,9 @@ fn is_callable_value(value: f64) -> bool {
 }
 
 fn named_field(value: f64, name: &[u8]) -> f64 {
-    use crate::object::{js_object_get_field_by_name, ObjectHeader};
+    use crate::object::{ObjectHeader, js_object_get_field_by_name};
     use crate::string::js_string_from_bytes;
-    use crate::value::{js_nanbox_get_pointer, TAG_UNDEFINED};
+    use crate::value::{TAG_UNDEFINED, js_nanbox_get_pointer};
 
     let ptr = js_nanbox_get_pointer(value);
     if ptr == 0 {
@@ -913,7 +913,7 @@ fn spread_values_into(
     value: f64,
     dest: Option<&crate::gc::RuntimeHandle<'_>>,
 ) -> (*mut ArrayHeader, bool) {
-    use crate::value::{js_nanbox_get_pointer, JSValue, POINTER_MASK};
+    use crate::value::{JSValue, POINTER_MASK, js_nanbox_get_pointer};
 
     // #7498: the spread receiver is a GC-managed value, and this function
     // carries it across a dozen classification probes AND the whole
@@ -1653,23 +1653,6 @@ fn drain_iterator_into(dest: *mut ArrayHeader, iter_f64: f64) -> *mut ArrayHeade
     }
 
     read_result()
-}
-
-/// `BindingRestElement` / `AssignmentRestElement` iterator drain for
-/// destructuring (`let [...rest] = src`, `method([...rest]) {}`). Spec §8.5.3
-/// ArrayBindingPattern step for a rest element: if the iterator is already
-/// done, the rest is an empty array; otherwise drain the remaining values into
-/// a fresh array (which leaves the iterator exhausted). `done_f64` carries the
-/// destructuring `[[Done]]` flag so a rest after an exhausted iterator
-/// (`let [a, b, ...r] = [1]`) yields `[]` without re-invoking `next()`.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_iterator_rest_to_array(iter_f64: f64, done_f64: f64) -> f64 {
-    if crate::value::js_is_truthy(done_f64) != 0 {
-        let arr = js_array_alloc(0);
-        return crate::value::js_nanbox_pointer(arr as i64);
-    }
-    let arr = js_iterator_to_array(iter_f64);
-    crate::value::js_nanbox_pointer(arr as i64)
 }
 
 /// The %AsyncFromSyncIteratorPrototype% reactions this module parks on a

@@ -4,7 +4,7 @@
 //! string join sets; every other string birth is any string (`STRS_TOP`),
 //! the default of `add_prim`. A set past `STRS_K` atoms is any string.
 use crate::model::*;
-use crate::pts::{mix, FxHashMap};
+use crate::pts::{FxHashMap, mix};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -649,11 +649,7 @@ impl Model {
             }
         }
         let s = self.str_set_hashed(&v, hash);
-        if s >= STRS_SET0 {
-            s | run
-        } else {
-            s
-        }
+        if s >= STRS_SET0 { s | run } else { s }
     }
 
     /// Joins `s` into `n`'s strings; true when they grew.
@@ -1989,10 +1985,19 @@ impl Model {
         toks: crate::solve::Tokens<'_>,
     ) -> Vec<Tok> {
         let mut rest = Vec::new();
-        let mut routed = false;
+        // Every rule of `n` is applied to each object of `n`, so a rule of
+        // a key node that has a side node is the side node's as well.
+        let mut routed = self.objkey_routed(n);
+        let whole = toks.len() == self.nodes[n as usize].pts.len();
+        let (mut general, mut open) = (None, Vec::new());
         for &t in toks {
             if self.objkey_done.contains(&(n, t)) {
                 routed = true;
+                continue;
+            }
+            if self.objkey_never(t) {
+                general = Some(t);
+                rest.push(t);
                 continue;
             }
             match self.object_tag_chain_of(t, true) {
@@ -2024,14 +2029,98 @@ impl Model {
                     }
                     routed = true;
                 }
-                None => rest.push(t),
+                None => {
+                    open.push(t);
+                    rest.push(t);
+                }
             }
+        }
+        if whole {
+            let set = self.nodes[n as usize].pts.set_id();
+            self.objkey_memo.insert(
+                n,
+                crate::model::ObjKeyMemo {
+                    len: toks.len() as u32,
+                    set,
+                    general,
+                    open,
+                },
+            );
         }
         if routed {
             let k = self.objkey_node[&n];
             self.cons(k, *c);
         }
         rest
+    }
+
+    /// Key node `n` has a side node (rule R-KEY-OBJECT).
+    pub(crate) fn objkey_routed(&self, n: NodeId) -> bool {
+        !matches!(self.key_replay_sabotage, 1 | 3) && self.objkey_node.contains_key(&n)
+    }
+
+    /// `t` is never the side node's key object (`object_tag_chain_of` with
+    /// `key` is `None` for it from now on): ⊤, a marker, no ordinary
+    /// program object, or itself escaped, hardened, relinked or opened.
+    /// Each of these only ever becomes true.
+    fn objkey_never(&self, t: Tok) -> bool {
+        if t == TOP || self.is_marker(t) {
+            return true;
+        }
+        let ordinary = match self.toks[t as usize] {
+            TokKind::Obj(tm, _) => matches!(
+                self.tmpls[tm as usize].kind,
+                TmplKind::Class { .. }
+                    | TmplKind::Lit { .. }
+                    | TmplKind::FnInst { .. }
+                    | TmplKind::ObjCreate { .. }
+            ),
+            _ => false,
+        };
+        !ordinary
+            || self.is_escaped(t)
+            || self.hard.contains_key(&t)
+            || self.super_relink.contains(&t)
+            || self.objkey_open.contains(&t)
+    }
+
+    /// Rule KEY-REPLAY (ECMA-262 7.1.19 ToPropertyKey): the replay of a
+    /// computed read's key rule (`Cons::IdxKey`) on key node `n`. The rule
+    /// reads of its key objects only whether there is one that may be any
+    /// key (`apply_idx_key`: every use of the tokens is "none or some"),
+    /// and R-KEY-OBJECT (`key_objects`) takes the others to the side node,
+    /// a pair (key node, object) once and for good. So a replay on a set
+    /// that was looked at whole needs one object that is surely any key
+    /// (`objkey_never`), the objects whose chain decided so far (looked at
+    /// again, as before), and the side node; the objects of the side node
+    /// are not walked again. A key node whose set changed since is replayed
+    /// in full. `PERRY_FACTS_SABOTAGE=keyreplay`: every replay in full.
+    pub(crate) fn key_replay_memo(&mut self, n: NodeId, c: &Cons, toks: &mut Vec<Tok>) -> bool {
+        if self.key_replay_sabotage == 1
+            || !matches!(c, Cons::IdxKey { .. })
+            || !c.converts_key_at(n)
+            || self.key_object_sabotage
+            || self.to_prim_ret_nodes.contains(&n)
+        {
+            return false;
+        }
+        let pts = &self.nodes[n as usize].pts;
+        let Some(m) = self.objkey_memo.get(&n) else {
+            return false;
+        };
+        let same = m.len as usize == pts.len() && m.set == pts.set_id();
+        if !same && self.key_replay_sabotage != 5 {
+            return false;
+        }
+        if self.key_replay_sabotage != 2 {
+            toks.extend(m.general);
+        }
+        if self.key_replay_sabotage != 4 {
+            toks.extend_from_slice(&m.open);
+        }
+        toks.sort_unstable();
+        self.key_replays += 1;
+        true
     }
 
     /// Rule R-KEY-OBJECT: ToPropertyKey of object `t` may be any key: every
@@ -2230,6 +2319,14 @@ impl Model {
     fn excl_plus(&mut self, l: NodeId, r: NodeId) -> Option<(StrSet, bool)> {
         let (lp, lg) = self.excl_parts(l)?;
         let (rp, rg) = self.excl_parts(r)?;
+        self.charge_step(lp.len() as u64 * rp.len() as u64);
+        // An operand holding a set a rule made of several strings (rule
+        // M5b, below).
+        let many_run = |m: &Self, n: NodeId| {
+            let x = &m.nodes[n as usize];
+            x.strs & STRS_RUN != 0 && (m.str_atoms(x.strs).len() > 1 || m.strs_has_span(x.strs))
+        };
+        let join = many_run(self, l) || many_run(self, r);
         if lp.iter().chain(rp.iter()).all(|p| p.is_ok()) {
             // Rule OBJECT-TO-STRING: constants beside an object's
             // "[object Object]" (`excl_parts`) are the concatenations of
@@ -2241,18 +2338,23 @@ impl Model {
             {
                 return None;
             }
-            let mut out = Vec::new();
-            for a in lp.iter() {
-                for b in rp.iter() {
-                    if let (&Ok(c), &Ok(t)) = (a, b) {
-                        let k = format!("{}{}", self.txt(c), self.txt(t));
-                        out.push(self.atom(&k));
+            // Under rule M5b's bound too: a sum beside its own earlier
+            // results (`m = {}; m = m + " u"` in a loop) would spell one
+            // longer text every round. Such a sum takes the entries below.
+            if !join {
+                let mut out = Vec::new();
+                for a in lp.iter() {
+                    for b in rp.iter() {
+                        if let (&Ok(c), &Ok(t)) = (a, b) {
+                            let k = format!("{}{}", self.txt(c), self.txt(t));
+                            out.push(self.atom(&k));
+                        }
                     }
                 }
+                out.sort_unstable();
+                out.dedup();
+                return Some((self.str_set(&out), lg || rg));
             }
-            out.sort_unstable();
-            out.dedup();
-            return Some((self.str_set(&out), lg || rg));
         }
         // Rule M5b's bound on rule M8: beside an operand holding a set a
         // rule made (`STRS_RUN`) of several strings, the entries of one
@@ -2264,11 +2366,6 @@ impl Model {
         // a `+` beside its own earlier results would mint more every round.
         // Joined, the mask of a suffix only shrinks from round to round, so
         // loops end.
-        let many_run = |m: &Self, n: NodeId| {
-            let x = &m.nodes[n as usize];
-            x.strs & STRS_RUN != 0 && (m.str_atoms(x.strs).len() > 1 || m.strs_has_span(x.strs))
-        };
-        let join = many_run(self, l) || many_run(self, r);
         let alone = lp.len() == 1;
         let mut out = Vec::new();
         for &a in lp.iter() {
@@ -3156,6 +3253,7 @@ impl Model {
     fn m3_products(&mut self, ls: StrSet, rs: StrSet, right: &SumRight) -> (StrSet, bool) {
         let (rparts, rgated) = (right.parts.as_deref(), right.gated);
         let left = self.str_atoms(ls).to_vec();
+        self.charge_step(left.len() as u64 + self.str_atoms(rs).len() as u64);
         let mut gated = false;
         let e_r = rparts.map_or(0, |ps| {
             ps.iter().fold(!0u128, |m, &p| match p {
@@ -3200,6 +3298,9 @@ impl Model {
         let mut out: Vec<Atom> = Vec::new();
         let mut past = PastLimit::default();
         for a in left.iter().copied() {
+            if self.stopped() {
+                break;
+            }
             // Rule PREFIX-AND-FREE: `p X s + r` starts with `p`, followed by
             // `X s` and ToString(r): with each part of r known, `p X (s t)`
             // (an empty `s` or one (E, s)), `p (X s) t` or `p (X s Y) s2`

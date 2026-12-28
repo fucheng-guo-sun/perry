@@ -99,10 +99,11 @@ pub(crate) fn native_host_builds_web_object(
     }
 }
 
+pub use expr_member::is_native_dispatch_member;
 pub(crate) use expr_member::{
-    is_classic_stream_getter_name, is_fetch_response_getter_name,
+    PRIV_OP_READ, PRIV_OP_WRITE, is_classic_stream_getter_name, is_fetch_response_getter_name,
     is_http_incoming_message_runtime_property_name, is_http_server_response_runtime_property_name,
-    private_storage_property, unwrap_transparent, wrap_private_guard, PRIV_OP_READ, PRIV_OP_WRITE,
+    private_storage_property, unwrap_transparent, wrap_private_guard,
 };
 mod expr_misc;
 pub(crate) use expr_misc::drop_super_value;
@@ -130,7 +131,7 @@ pub(crate) use for_head::{
     rewrite_collection_view_for_of,
 };
 mod collection_walk;
-pub(crate) use collection_walk::{collection_item_type, CollectionView, CollectionWalk};
+pub(crate) use collection_walk::{CollectionView, CollectionWalk, collection_item_type};
 pub(crate) mod for_of_guard;
 pub(crate) use for_of_guard::{lower_body_literal_for_of, lower_stmt_for_of};
 pub(crate) mod stmt_loops;
@@ -181,7 +182,7 @@ pub(crate) use widget_decl::*;
 // transitively when downstream files reach into `crate::lower::Name`,
 // so spelling them out keeps the public-and-internal API stable.
 mod jump_targets;
-pub(crate) use jump_targets::{jump_frame_kind, label_lowered_loop, JumpFrameKind};
+pub(crate) use jump_targets::{JumpFrameKind, jump_frame_kind, label_lowered_loop};
 mod lowering_context;
 pub(crate) use lowering_context::{
     DeferredNamedImport, LoweringContext, MixinFn, PrivKind, PrivMember, PrivateScope, WithEnvFrame,
@@ -208,7 +209,9 @@ pub use lower_module_fn::{
     lower_module_with_class_id, lower_module_with_class_id_and_types,
     lower_module_with_class_id_types_and_seed, lower_module_with_class_id_types_seed_and_entry,
 };
-pub(crate) use module_strict::{module_has_module_goal, module_has_strict_mode};
+pub(crate) use module_strict::{
+    is_sloppy_commonjs_wrap_import, module_has_module_goal, module_has_strict_mode,
+};
 
 mod lower_expr;
 pub(crate) use lower_expr::{
@@ -225,6 +228,8 @@ pub(crate) use crate::lower_decl::*;
 pub(crate) use crate::lower_patterns::*;
 pub(crate) use crate::lower_types::*;
 
+#[cfg(test)]
+mod builtin_alias_dead_zone_tests;
 #[cfg(test)]
 mod builtin_proto_alias_tests;
 #[cfg(test)]
@@ -243,6 +248,8 @@ mod for_of_counter_tests;
 mod late_assigned_client_request_tests;
 #[cfg(test)]
 mod module_lexical_ids_tests;
+#[cfg(test)]
+mod new_builtin_class_dead_zone_tests;
 #[cfg(test)]
 mod optional_delete_tests;
 #[cfg(test)]

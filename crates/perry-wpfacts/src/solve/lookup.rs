@@ -402,10 +402,16 @@ impl Model {
             true => m.defined_from(src, dst),
             false => m.edge(src, dst),
         };
+        // The own field of an ordinary object: rule R-SHARED-RELAY
+        // (`solve/load_relay.rs`).
+        let own_field = |m: &mut Self, src: NodeId| match closed {
+            true => m.defined_from(src, dst),
+            false => m.load_relay_edge(origin, t, key, src, dst),
+        };
         match key {
             Key::Named(a) if stop => {
                 let f = self.field_r(t, a);
-                own(self, f);
+                own_field(self, f);
                 self.note_own_stopped(origin, t, a, ChainAct::Load(dst, self.read_region()));
                 return;
             }
@@ -424,12 +430,12 @@ impl Model {
                 }
                 None => {
                     let f = self.field_r(t, a);
-                    own(self, f);
+                    own_field(self, f);
                 }
             },
             Key::Any(_) => {
                 let all = self.key_fields(t, key);
-                own(self, all);
+                own_field(self, all);
             }
         }
         // A private field is the object's own: its read consults no
@@ -957,10 +963,17 @@ impl Model {
         n
     }
 
-    /// Descriptors which still end an OrdinaryGet at this prototype.
+    /// Descriptors which still end an OrdinaryGet at this prototype (ECMA-262
+    /// 10.1.8.1 steps 1-3): the members it was born with, until it escapes or
+    /// a mark that is no definition reaches it (R-STOP-OWN, `stop_lost`;
+    /// only OrdinaryDelete, 10.1.10, removes an own property). A definition
+    /// of such a member changes what the property holds, and the value or
+    /// the accessors it gives are read at this prototype as before.
     fn stopping_members(&self, q: Tok) -> &[Atom] {
         match self.toks[q as usize] {
-            TokKind::Proto(tm) if !self.hard.contains_key(&q) && !self.escaped.contains_key(&q) => {
+            TokKind::Proto(tm)
+                if !self.stop_lost.contains(&q) && !self.escaped.contains_key(&q) =>
+            {
                 &self.tmpls[tm as usize].proto_members
             }
             _ => &[],
@@ -972,7 +985,7 @@ impl Model {
     }
 
     /// OrdinaryGet continues only for keys without an own descriptor
-    /// (10.1.8.1). On a hard or escaped prototype the stopped lookup is
+    /// (10.1.8.1). On an escaped or `stop_lost` prototype the stopped lookup is
     /// replayed with every original alternative (`resume_stopped`).
     pub(super) fn unshadowed_chain_key(&mut self, q: Tok, key: Key) -> Option<Key> {
         let Key::Any(s) = key else {
@@ -997,7 +1010,7 @@ impl Model {
     /// A builtin sync iterator (`members::Family::Iterator`, but not the
     /// async-from-sync wrapper, whose `next` settles a promise).
     fn sync_builtin_iterator(&self, t: Tok) -> bool {
-        use builtins::members::{bobj_family, Family, ASYNC_FROM_SYNC_ITERATOR};
+        use builtins::members::{ASYNC_FROM_SYNC_ITERATOR, Family, bobj_family};
         matches!(self.toks[t as usize], TokKind::Obj(tm, _)
             if matches!(self.tmpls[tm as usize].kind,
                 TmplKind::BObj { what, .. }

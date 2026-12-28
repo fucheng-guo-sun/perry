@@ -28,7 +28,7 @@ pub extern "C" fn js_is_truthy(value: f64) -> i32 {
     }
 
     // Check for NaN-boxed string (empty string is falsy)
-    if (bits & TAG_MASK) == STRING_TAG {
+    if crate::value::is_heap_string_bits(bits) {
         let str_ptr = (bits & POINTER_MASK) as *const crate::string::StringHeader;
         if str_ptr.is_null() {
             return 0;
@@ -78,9 +78,8 @@ pub extern "C" fn js_is_truthy(value: f64) -> i32 {
     // Check for SHORT_STRING_TAG (inline SSO strings): falsy iff length is 0.
     // Without this branch SSO empties would fall through to the f64 path,
     // produce a non-zero non-NaN value, and report truthy.
-    if (bits & TAG_MASK) == SHORT_STRING_TAG {
-        let len = (bits & SHORT_STRING_LEN_MASK) >> SHORT_STRING_LEN_SHIFT;
-        return if len == 0 { 0 } else { 1 };
+    if is_short_tag_bits(bits) {
+        return i32::from(short_tag_has_text(bits));
     }
 
     // A word with clear top 16 bits is a Number (a denormal double, or +0),

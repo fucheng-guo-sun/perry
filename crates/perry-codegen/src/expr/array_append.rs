@@ -6,7 +6,7 @@ use anyhow::Result;
 use perry_hir::Expr;
 
 use super::FnCtx;
-use crate::types::{DOUBLE, I1, I16, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I16, I32, I64};
 
 #[cfg(test)]
 #[path = "array_append_tests.rs"]
@@ -331,10 +331,11 @@ fn emit_plain_layout_transition(
     let bits = blk.bitcast_double_to_i64(stored);
     let top = blk.lshr(I64, &bits, "48");
     let object = blk.icmp_eq(I64, &top, crate::nanbox::POINTER_TAG_TOP16_I64);
+    // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
     let string = blk.icmp_eq(I64, &top, crate::nanbox::STRING_TAG_TOP16_I64);
-    let bigint = blk.icmp_eq(I64, &top, crate::nanbox::BIGINT_TAG_TOP16_I64);
+    let growing_or_bigint = super::nanbox_inline::emit_is_growing_string_or_bigint(blk, &bits);
     let tagged = blk.or(I1, &object, &string);
-    let tagged = blk.or(I1, &tagged, &bigint);
+    let tagged = blk.or(I1, &tagged, &growing_or_bigint);
     let payload = blk.and(I64, &bits, crate::nanbox::POINTER_MASK_I64);
     let nonnull = blk.icmp_ne(I64, &payload, "0");
     let tagged_pointer = blk.and(I1, &tagged, &nonnull);

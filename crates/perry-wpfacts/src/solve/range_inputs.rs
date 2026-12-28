@@ -78,7 +78,11 @@ pub(crate) fn grow_crange(node: &mut Node, iv: Iv) -> bool {
     }
     node.csteps = node.csteps.saturating_add(1);
     node.crange = crate::model::range::CodeIv::from(
-        if joined.is_top() || node.csteps <= crate::model::range::WIDEN_STEPS {
+        if joined.is_top()
+            || node.csteps <= crate::model::range::WIDEN_STEPS
+            // A shared relay widens nothing of its own (`Node::relay`).
+            || node.shared_relay()
+        {
             joined
         } else if joined.within(crate::model::range::CHAR_ANY) {
             crate::model::range::CHAR_ANY
@@ -95,7 +99,7 @@ pub(crate) fn grow_range(node: &mut Node, iv: Iv) -> bool {
     if joined == node.range {
         return false;
     }
-    use crate::model::range::{widen, WIDEN_LIMIT, WIDEN_STEPS};
+    use crate::model::range::{WIDEN_LIMIT, WIDEN_STEPS, widen};
     node.rsteps = node.rsteps.saturating_add(1);
     node.range = if node.rsteps > WIDEN_LIMIT {
         Iv::TOP
@@ -127,7 +131,7 @@ pub(crate) fn grow_range(node: &mut Node, iv: Iv) -> bool {
 /// it still climbs the ladder (a backstop that bounds even a cycle the
 /// argument missed).
 pub(crate) fn grow_rule_range(node: &mut Node, iv: Iv) -> bool {
-    use crate::model::range::{widen, WIDEN_LIMIT};
+    use crate::model::range::{WIDEN_LIMIT, widen};
     let joined = node.range.join(iv);
     if joined == node.range {
         return false;

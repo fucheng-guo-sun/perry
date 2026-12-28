@@ -2,10 +2,9 @@
 //! Public and private state uses the ordinary property shape and GC barriers.
 
 use crate::{
-    js_array_alloc, js_array_get, js_array_length, js_array_push_f64, js_nanbox_pointer,
-    js_object_alloc, js_object_get_field, js_object_get_field_by_name_f64,
-    js_object_set_field_by_name, js_string_from_bytes, ArrayHeader, JSValue, ObjectHeader,
-    StringHeader,
+    ArrayHeader, JSValue, ObjectHeader, StringHeader, js_array_alloc, js_array_get,
+    js_array_length, js_array_push_f64, js_nanbox_pointer, js_object_alloc, js_object_get_field,
+    js_object_get_field_by_name_f64, js_object_set_field_by_name, js_string_from_bytes,
 };
 #[cfg(test)]
 mod birth_tests;
@@ -636,18 +635,6 @@ fn listener_record_callback(record: f64) -> f64 {
     } else {
         callback
     }
-}
-
-fn listener_record_capture(record: f64) -> bool {
-    #[cfg(test)]
-    NAMED_READS.fetch_add(1, Relaxed);
-    let Some(record_ptr) = listener_record_object(record) else {
-        return false;
-    };
-    crate::value::js_is_truthy(js_object_get_field_by_name_f64(
-        record_ptr,
-        key(b"_capture"),
-    )) != 0
 }
 
 fn listener_record_once(record: f64) -> bool {
@@ -1371,11 +1358,7 @@ unsafe fn dispatch_records(
 /// Runtime predicate used by the Node `events` module helpers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_event_target_is_event_target(target: *const ObjectHeader) -> i32 {
-    if is_event_target(target) {
-        1
-    } else {
-        0
-    }
+    if is_event_target(target) { 1 } else { 0 }
 }
 
 /// `events.getEventListeners(target, type)` for EventTarget receivers.

@@ -97,7 +97,7 @@ fn integral_number(value: f64) -> Option<i64> {
 /// [`RuntimeHandleScope`]: crate::gc::RuntimeHandleScope
 #[inline]
 pub(crate) fn property_key_coercion_is_inert(key: f64) -> bool {
-    (key.to_bits() & 0xFFFF_0000_0000_0000) == crate::value::STRING_TAG
+    crate::value::is_heap_string_bits(key.to_bits())
 }
 
 /// `ToPropertyKey(key)` performed inside an existing `scope`, with both the
@@ -132,6 +132,9 @@ unsafe fn ordinary_to_primitive_string_key(value: f64) -> Option<f64> {
     }
     if extract_obj_ptr(value).is_null() {
         return None;
+    }
+    if let Some(primitive) = crate::value::to_string_array::array_to_primitive(value, 2, true) {
+        return Some(primitive);
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let value_handle = scope.root_nanbox_f64(value);
@@ -370,7 +373,9 @@ unsafe fn shaped_super_get(home: f64, key_bits: u64, receiver: f64) -> Option<f6
     let key = crate::value::JSValue::from_bits(key_bits).as_string_ptr();
     let name =
         std::slice::from_raw_parts(crate::string::string_data(key), (*key).byte_len as usize);
-    if crate::object::field_get_set::canonical_array_index_bytes(name).is_some() {
+    if name.first().is_some_and(u8::is_ascii_digit)
+        && crate::object::field_get_set::canonical_array_index_bytes(name).is_some()
+    {
         return None;
     }
     let base = layout_probe::native_row::super_base(home)?;
@@ -997,8 +1002,8 @@ mod property_key_tests {
                     f64::from_bits(crate::value::TAG_UNDEFINED),
                 )
                 .to_bits(),
-                base.get_nanbox_f64().to_bits(),
-                "public Reflect.get retains its target-default behavior"
+                crate::value::TAG_UNDEFINED,
+                "Reflect.get preserves an explicitly undefined receiver"
             );
         }
     }

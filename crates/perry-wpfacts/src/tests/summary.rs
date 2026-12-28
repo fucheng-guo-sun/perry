@@ -111,8 +111,18 @@ fn store_through_a_helper_reaches_only_its_receiver() {
         const h1 = setv(new H1(), new A()); const h2 = setv(new H2(), new B());
         console.log(h1.v.a, h2.v.b);"
     ));
-    exact(&pf, "a", 1);
-    exact(&pf, "b", 1);
+    // Beside the class each field may still hold the `0` it is born with.
+    for (key, class) in [("a", "t.ts:A"), ("b", "t.ts:B")] {
+        for s in sites(&pf, key) {
+            let objects: Vec<_> = s
+                .receivers
+                .iter()
+                .filter(|r| !r.starts_with("primitive:"))
+                .collect();
+            assert_eq!(objects, [class], "{key}");
+            assert!(!s.top, "{key}");
+        }
+    }
 }
 
 #[test]
@@ -277,9 +287,9 @@ fn callback_instance_per_passing_call() {
 
 #[test]
 fn body_encoding_is_inert_and_does_not_snapshot_incoming_values() {
-    use crate::model::{Cons, Key, TokKind, NO_NODE};
-    use crate::summary::body::{encode_body, BodyCons, BodyInput, CallOperand, Operand};
+    use crate::model::{Cons, Key, NO_NODE, TokKind};
     use crate::summary::SLOT;
+    use crate::summary::body::{BodyCons, BodyInput, CallOperand, Operand, encode_body};
     let mut m = marker_model();
     let param = m.node_l("parameter");
     let constant = m.node_l("constant");

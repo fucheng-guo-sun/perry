@@ -11,11 +11,12 @@ fn run_web_source_then(source: &str, after_boot: &str) -> String {
     run_web_source_with_dom(source, STUB_DOM, after_boot)
 }
 
-/// The runtime injects a `<style>` at load, so `document` must exist even for
+/// The runtime adopts a style sheet at load, so `document` must exist even for
 /// programs that never build a widget.
 const STUB_DOM: &str = r#"
 const stub = {appendChild() {}, style: {}};
-globalThis.document = {createElement: () => ({...stub}), getElementById: () => null, head: stub, body: stub};
+globalThis.document = {createElement: () => ({...stub}), getElementById: () => null, head: stub, body: stub, adoptedStyleSheets: []};
+globalThis.CSSStyleSheet = class { replaceSync() {} };
 "#;
 
 /// Enough of the DOM for a perry/ui widget to be built, inspected and sent an
@@ -45,7 +46,8 @@ class FakeElement {
     return found;
   }
 }
-globalThis.document = {createElement: tag => new FakeElement(tag), getElementById: () => null, head: new FakeElement("head"), body: new FakeElement("body")};
+globalThis.document = {createElement: tag => new FakeElement(tag), getElementById: () => null, head: new FakeElement("head"), body: new FakeElement("body"), adoptedStyleSheets: []};
+globalThis.CSSStyleSheet = class { replaceSync() {} };
 "#;
 
 /// `run_web_source_then` against `WIDGET_DOM`; `after_boot` finds the widgets in
@@ -1098,7 +1100,9 @@ console.log(click("next"));
     let modified = "next=false next=false next=false next=false next=false\nnext=false\n";
     assert_eq!(
         run("http://h.test/a", "console.log('push ' + path);"),
-        format!("push http://h.test/next\nroute /a\nnext=true mail=false tel=false file=false frag=false top=false\n{modified}push http://h.test/next\nroute /a\nnext=true\nnext=false")
+        format!(
+            "push http://h.test/next\nroute /a\nnext=true mail=false tel=false file=false frag=false top=false\n{modified}push http://h.test/next\nroute /a\nnext=true\nnext=false"
+        )
     );
     for (page, push) in [
         ("file:///a/index.html", "console.log('push ' + path);"),
@@ -1106,7 +1110,9 @@ console.log(click("next"));
     ] {
         assert_eq!(
             run(page, push),
-            format!("next=false mail=false tel=false file=false frag=false top=false\n{modified}next=false\nnext=false")
+            format!(
+                "next=false mail=false tel=false file=false frag=false top=false\n{modified}next=false\nnext=false"
+            )
         );
     }
 }

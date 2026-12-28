@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::collectors::{collect_let_ids, collect_ref_ids_in_stmts};
-use perry_hir::{infer_refinable_expr_type, WithSetFallback};
+use perry_hir::{WithSetFallback, infer_refinable_expr_type};
 
 /// Determine which local ids in the given statement sequence need
 /// heap-boxed storage. An id gets boxed when:
@@ -1227,7 +1227,7 @@ fn collect_outer_writes_in_expr(expr: &perry_hir::Expr, out: &mut HashSet<u32>) 
             fallback,
             ..
         } => {
-            if let WithSetFallback::Local(id) | WithSetFallback::SloppyImplicit(id) = fallback {
+            if let WithSetFallback::Local(id) = fallback {
                 out.insert(*id);
             }
             collect_outer_writes_in_expr(object, out);
@@ -1441,7 +1441,7 @@ fn collect_write_ids_in_expr(expr: &perry_hir::Expr, out: &mut HashSet<u32>) {
             fallback,
             ..
         } => {
-            if let WithSetFallback::Local(id) | WithSetFallback::SloppyImplicit(id) = fallback {
+            if let WithSetFallback::Local(id) = fallback {
                 out.insert(*id);
             }
             collect_write_ids_in_expr(object, out);
@@ -1844,8 +1844,8 @@ fn collect_closure_let_types_in_expr(
 /// exists. Conservative: most generic runtime facts come from the shared HIR
 /// type-analysis spine; only codegen-specific/native escape facts remain here.
 fn refine_type_from_init_simple(init: &perry_hir::Expr) -> Option<perry_hir::types::Type> {
-    use perry_hir::types::Type;
     use perry_hir::Expr;
+    use perry_hir::types::Type;
     match init {
         // `String.prototype.matchAll` returns an iterator, but the current
         // codegen collector only tracks broad escape-hatch value facts here.

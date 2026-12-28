@@ -7,9 +7,9 @@
 
 use super::*;
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64,
 };
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
 #[cfg(windows)]
 use std::collections::HashMap;
@@ -189,6 +189,7 @@ fn pending_exit_code_or(code: i32) -> i32 {
 /// more, and clearing `process.exitCode` keeps the status `exit` was given.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_run_exit_sequence() {
+    crate::mimalloc_os_tag::keep_allocator_through_exit();
     crate::os_hook_slots::rearm_process_exit_event();
     let code = js_process_pending_exit_code();
     let mut finished = false;
@@ -329,11 +330,7 @@ fn coerce_exit_code_string(code: f64) -> Option<f64> {
         return None;
     }
     let n = js_number_coerce_string(&s);
-    if n.is_nan() {
-        None
-    } else {
-        Some(n)
-    }
+    if n.is_nan() { None } else { Some(n) }
 }
 
 /// JS `Number(s)` semantics for an exit-code string: trim ASCII

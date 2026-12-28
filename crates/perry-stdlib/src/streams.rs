@@ -699,8 +699,9 @@ pub(crate) unsafe fn alloc_uint8array_from_bytes(bytes: &[u8]) -> u64 {
 }
 
 unsafe fn read_bytes_from_chunk(chunk_bits: u64) -> Option<Vec<u8>> {
+    let chunk_bits = perry_runtime::value::flat_string_bits(chunk_bits);
     let top = chunk_bits >> 48;
-    let addr = if top == 0x7FFD || top == 0x7FFF {
+    let addr = if top == 0x7FFD || perry_runtime::value::is_heap_string_bits(chunk_bits) {
         (chunk_bits & POINTER_MASK) as usize
     } else if top == 0
         && perry_runtime::value::addr_class::is_above_handle_band(chunk_bits as usize)
@@ -721,8 +722,9 @@ unsafe fn read_bytes_from_chunk(chunk_bits: u64) -> Option<Vec<u8>> {
 }
 
 unsafe fn raw_pointer_addr(bits: u64) -> Option<usize> {
+    let bits = perry_runtime::value::flat_string_bits(bits);
     let top = bits >> 48;
-    if top == 0x7FFD || top == 0x7FFF {
+    if top == 0x7FFD || perry_runtime::value::is_heap_string_bits(bits) {
         Some((bits & POINTER_MASK) as usize)
     } else if top == 0 && perry_runtime::value::addr_class::is_above_handle_band(bits as usize) {
         Some(bits as usize)
@@ -844,11 +846,7 @@ fn readable_high_water_mark(hwm: f64, is_byte_stream: bool) -> f64 {
     // With highWaterMark 0, a byte stream's default, only a waiting read
     // calls `pull()`.
     if hwm.is_nan() {
-        if is_byte_stream {
-            0.0
-        } else {
-            1.0
-        }
+        if is_byte_stream { 0.0 } else { 1.0 }
     } else {
         hwm.max(0.0)
     }

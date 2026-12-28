@@ -21,14 +21,14 @@
 //! focused compatibility work.
 
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_get_capture_ptr,
-    js_closure_set_capture_f64, js_closure_set_capture_ptr, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_get_capture_ptr,
+    js_closure_set_capture_f64, js_closure_set_capture_ptr,
 };
+#[cfg(test)]
+use crate::object::ObjectHeader;
 #[cfg(test)]
 use crate::object::js_object_get_field_by_name_f64;
 use crate::object::js_object_set_field_by_name;
-#[cfg(test)]
-use crate::object::ObjectHeader;
 use crate::utf8_stream_decoder::{Grouping, Utf8StreamDecoder};
 use crate::value::JSValue;
 
@@ -38,12 +38,12 @@ mod readable_from_promises;
 
 #[path = "node_stream_event_emitter.rs"]
 mod event_emitter;
+pub(crate) use event_emitter::{RootedArgs, emit_stream_event_rooted};
 use event_emitter::{
     add_stream_listener_for_event, call_listener_args, call_method, emit_stream_event,
     emit_stream_event_from_array, emit_stream_event_via_method, is_callable_value, ns_once2,
     remove_stream_listener_for_event, stream_listener_count_for_event,
 };
-pub(crate) use event_emitter::{emit_stream_event_rooted, RootedArgs};
 
 /// Dispatch `event` to the listeners registered on `stream` through node:stream's
 /// own emitter registry.
@@ -60,12 +60,12 @@ pub(crate) fn emit_to_stream_listeners(stream: f64, event: &[u8], args: &[f64]) 
 
 // #3049 — `process.setMaxListeners` reuses the EventEmitter setter
 // validation (TypeError/RangeError + fractional/Infinity storage).
-pub(crate) use event_emitter::validate_max_listeners;
+pub use event_emitter::validate_max_listeners;
 // node EventEmitter instance state (EventEmitter.init) and the prototype defaults.
 pub(crate) use event_emitter::{
-    init_event_emitter_capture, init_event_emitter_state, init_event_emitter_state_with_presence,
-    install_event_emitter_prototype_state, new_events_object, new_stream_events_object,
-    set_shape_mode, StreamEvents,
+    StreamEvents, init_event_emitter_capture, init_event_emitter_state,
+    init_event_emitter_state_with_presence, install_event_emitter_prototype_state,
+    new_events_object, new_stream_events_object, set_shape_mode,
 };
 pub use event_emitter::{
     js_node_stream_method_event_names, js_node_stream_method_get_max_listeners,
@@ -848,37 +848,13 @@ fn push_value(stream: f64, chunk: f64, encoding: i32) -> Option<f64> {
     let stream = scope.root_nanbox_f64(stream);
     let chunk = readable_string_as_bytes(&stream, chunk, encoding);
     let stream = stream.get_nanbox_f64();
-    let chunk = decode_readable_chunk_for_encoding(stream, chunk)?;
+    let chunk = match decode_readable_chunk_for_encoding(stream, chunk) {
+        Some(chunk) => chunk,
+        // Every push is a chunk in object mode, also one the decoder holds.
+        None if readable_object_mode(stream) => string_value(b""),
+        None => return None,
+    };
     Some(append_readable_output_chunk(stream, chunk))
-}
-
-/// The tag of `js_encoding_tag_from_value` for UTF-8.
-const UTF8_TAG: i32 = 0;
-
-/// The tag of the second argument of `push()` and `unshift()`.
-fn chunk_encoding_tag(encoding: f64) -> i32 {
-    if JSValue::from_bits(encoding.to_bits()).is_any_string() {
-        crate::buffer::js_encoding_tag_from_value(encoding)
-    } else {
-        UTF8_TAG
-    }
-}
-
-/// A string that goes into a byte stream is its bytes, unless the stream gives
-/// strings of that same encoding.
-fn readable_string_as_bytes(
-    stream: &crate::gc::RuntimeHandle<'_>,
-    chunk: f64,
-    encoding: i32,
-) -> f64 {
-    if !JSValue::from_bits(chunk.to_bits()).is_any_string()
-        || readable_object_mode(stream.get_nanbox_f64())
-        || readable_encoding_tag(stream.get_nanbox_f64()) == Some(encoding)
-    {
-        return chunk;
-    }
-    let text = crate::value::js_get_string_pointer_unified(chunk) as *const crate::StringHeader;
-    box_pointer(crate::buffer::js_buffer_from_string(text, encoding) as *const u8)
 }
 
 fn append_readable_output_chunk(stream: f64, chunk: f64) -> f64 {
@@ -1139,7 +1115,7 @@ extern "C" fn ns_push2(
     encoding: f64,
 ) -> f64 {
     let stream = readable_push_receiver(this, closure);
-    let encoding = chunk_encoding_tag(encoding);
+    let encoding = chunk_encoding_tag(stream, chunk, encoding);
     follow_replaced_state(stream);
     if get_hidden_value(stream, hidden_readable_flag_key()).is_some() {
         return push_chunk_as(stream, chunk, encoding);
@@ -1244,11 +1220,8 @@ extern "C" fn ns_unshift2(
     chunk: f64,
     encoding: f64,
 ) -> f64 {
-    unshift_chunk(
-        this_value(closure, this),
-        chunk,
-        chunk_encoding_tag(encoding),
-    )
+    let stream = this_value(closure, this);
+    unshift_chunk(stream, chunk, chunk_encoding_tag(stream, chunk, encoding))
 }
 
 /// `readable.compose(stream)` (#1539): the instance-method form of
@@ -1951,11 +1924,8 @@ pub extern "C" fn js_node_stream_method_push_encoded(
     chunk: f64,
     encoding: f64,
 ) -> f64 {
-    push_chunk_as(
-        stream_value_from_handle(stream_handle),
-        chunk,
-        chunk_encoding_tag(encoding),
-    )
+    let stream = stream_value_from_handle(stream_handle);
+    push_chunk_as(stream, chunk, chunk_encoding_tag(stream, chunk, encoding))
 }
 
 pub fn js_node_stream_method_push(stream_handle: i64, chunk: f64) -> f64 {
@@ -1968,11 +1938,8 @@ pub extern "C" fn js_node_stream_method_unshift_encoded(
     chunk: f64,
     encoding: f64,
 ) -> f64 {
-    unshift_chunk(
-        stream_value_from_handle(stream_handle),
-        chunk,
-        chunk_encoding_tag(encoding),
-    )
+    let stream = stream_value_from_handle(stream_handle);
+    unshift_chunk(stream, chunk, chunk_encoding_tag(stream, chunk, encoding))
 }
 
 /// `stream.readableHighWaterMark` property getter on a typed instance
@@ -2350,8 +2317,8 @@ mod state_record;
 pub(crate) use constructors::instance_birth;
 pub(crate) use file_stream::{adopt_file_stream_overrides, file_stream_id, set_file_stream_id};
 pub(crate) use proto_methods::{
-    build_legacy_stream_prototype, build_passthrough_prototype, build_stream_prototype,
-    is_builtin_stream_method, stream_prototype_value, user_hook_value, StreamProto,
+    StreamProto, build_legacy_stream_prototype, build_passthrough_prototype,
+    build_stream_prototype, is_builtin_stream_method, stream_prototype_value, user_hook_value,
 };
 use state_record::*;
 pub(crate) use state_record::{

@@ -8,28 +8,7 @@
       "category": "untriaged",
       "reason": ""
     },
-    "node-suite/readline/async-iterator/done": {
-      "status": "parity_fail",
-      "issue": null,
-      "added": "2026-12-23",
-      "category": "untriaged",
-      "reason": ""
-    },
     "node-suite/readline/async-iterator/input-error": {
-      "status": "parity_fail",
-      "issue": null,
-      "added": "2026-12-23",
-      "category": "untriaged",
-      "reason": ""
-    },
-    "node-suite/readline/async-iterator/nested": {
-      "status": "parity_fail",
-      "issue": null,
-      "added": "2026-12-23",
-      "category": "untriaged",
-      "reason": ""
-    },
-    "node-suite/readline/async-iterator/values": {
       "status": "parity_fail",
       "issue": null,
       "added": "2026-12-23",
@@ -218,13 +197,6 @@
       "category": "untriaged",
       "reason": ""
     },
-    "node-suite/readline/lifecycle/close-idempotent": {
-      "status": "parity_fail",
-      "issue": null,
-      "added": "2026-12-23",
-      "category": "untriaged",
-      "reason": ""
-    },
     "node-suite/readline/lifecycle/cursor-position": {
       "status": "parity_fail",
       "issue": null,
@@ -240,20 +212,6 @@
       "reason": ""
     },
     "node-suite/readline/lifecycle/pause-resume-order": {
-      "status": "parity_fail",
-      "issue": null,
-      "added": "2026-12-23",
-      "category": "untriaged",
-      "reason": ""
-    },
-    "node-suite/readline/lifecycle/recursive-write": {
-      "status": "parity_fail",
-      "issue": null,
-      "added": "2026-12-23",
-      "category": "untriaged",
-      "reason": ""
-    },
-    "node-suite/readline/lifecycle/write-while-paused": {
       "status": "parity_fail",
       "issue": null,
       "added": "2026-12-23",
@@ -289,13 +247,6 @@
       "reason": ""
     },
     "node-suite/readline/promises/readline-constructor-validation": {
-      "status": "parity_fail",
-      "issue": null,
-      "added": "2026-12-23",
-      "category": "untriaged",
-      "reason": ""
-    },
-    "node-suite/readline/question/pre-aborted": {
       "status": "parity_fail",
       "issue": null,
       "added": "2026-12-23",

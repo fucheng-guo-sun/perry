@@ -7,7 +7,7 @@
 //! sequence expression of individual assignments).
 
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
@@ -15,8 +15,8 @@ use crate::ir::{BinaryOp, CompareOp, Expr, LogicalOp, Stmt, UnaryOp, WithSetFall
 use crate::lower_patterns::{expr_ident_name, lower_assign_target_to_expr};
 
 use super::{
-    lower_expr, lower_expr_assignment, strict_global_assign_existing_or_throw,
-    with_set_fallback_for_ident, LoweringContext,
+    LoweringContext, lower_expr, lower_expr_assignment, strict_global_assign_existing_or_throw,
+    with_set_fallback_for_ident,
 };
 
 fn assignment_target_inferred_name(target: &ast::AssignTarget) -> Option<String> {
@@ -614,7 +614,7 @@ pub(crate) fn lower_ident_assignment(
                 sloppy_global_store(name.clone(), Box::new(value_again), byte_offset),
                 &with_envs[..],
             ),
-            Some(WithSetFallback::Local(id) | WithSetFallback::SloppyImplicit(id)) => {
+            Some(WithSetFallback::Local(id)) => {
                 let stored = ctx.guard_store(id, &name, value_again, byte_offset);
                 (Expr::LocalSet(id, Box::new(stored)), &with_envs[..])
             }
@@ -792,6 +792,7 @@ fn sloppy_global_store(name: String, value: Box<Expr>, byte_offset: u32) -> Expr
 }
 
 fn assignment_is_certainly_non_array_object(value: &Expr) -> bool {
+    let value = crate::tdz_check::without_checks(value);
     matches!(
         value,
         Expr::This

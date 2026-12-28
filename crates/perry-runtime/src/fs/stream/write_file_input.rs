@@ -9,7 +9,9 @@
 use super::*;
 
 mod deferred;
-pub(crate) use deferred::{close_after_writes, try_start_deferred_write_file};
+pub(crate) use deferred::{
+    close_after_writes, hold_for_writer, is_closing, release_writer, try_start_deferred_write_file,
+};
 
 fn write_file_data_type_error(value: f64) -> f64 {
     let message = format!(
@@ -101,7 +103,7 @@ fn write_file_chunk_bytes(value: f64, encoding_tag: i32) -> Result<ReadLease, f6
 }
 
 fn write_file_raw_ptr_from_value(value: f64) -> usize {
-    let bits = value.to_bits();
+    let bits = crate::value::flat_string_bits(value.to_bits());
     let js = JSValue::from_bits(bits);
     if js.is_pointer() || js.is_string() || js.is_bigint() {
         return (bits & crate::value::POINTER_MASK) as usize;

@@ -2,8 +2,8 @@
 //! results, property definition, descriptors, JSON values, error objects,
 //! runtime glue, CommonJS factory slots).
 
-use crate::model::*;
 use crate::r#gen::{Fx, Gen, StepSlot};
+use crate::model::*;
 use perry_hir::Expr;
 
 impl<'a> Gen<'a> {
@@ -30,7 +30,13 @@ impl<'a> Gen<'a> {
     /// [[Get]], getters run. The values of `value`, `get` and `set`, the keys
     /// a definition uses.
     pub(crate) fn descriptor_reads(&mut self, desc: NodeId) -> [NodeId; 3] {
-        crate::builtins::object_statics::descriptor_reads(&mut self.m, desc, |m| {
+        let [value, get, set, _] = self.descriptor_fields(desc);
+        [value, get, set]
+    }
+
+    /// `descriptor_reads`, and the value of `enumerable`.
+    fn descriptor_fields(&mut self, desc: NodeId) -> [NodeId; 4] {
+        crate::builtins::object_statics::descriptor_fields(&mut self.m, desc, |m| {
             let n = m.node_l("load");
             m.own(n);
             n
@@ -64,7 +70,7 @@ impl<'a> Gen<'a> {
         // GLOBK3: a computed key `kn` decides at the solve, by receiver and
         // key (`Cons::DefineAnyKey`, `Model::define_computed_key`).
         if let (None, Some((kn, sym))) = (&key, kn) {
-            let [v, dget, dset] = self.descriptor_reads(desc);
+            let [v, dget, dset, en] = self.descriptor_fields(desc);
             let [get, set] = [(dget, own[0]), (dset, own[1])].map(|(r, own)| own.unwrap_or(r));
             let site = match accessor {
                 true => u32::MAX,
@@ -82,7 +88,9 @@ impl<'a> Gen<'a> {
                 site,
                 reason: r,
                 accessor,
+                annexb: false,
                 desc: NO_NODE,
+                en,
             });
             for n in [o, kn, get, set] {
                 self.m.cons(n, c);
@@ -114,6 +122,7 @@ impl<'a> Gen<'a> {
             }
             return;
         }
+        let [v, dget, dset, en] = self.descriptor_fields(desc);
         match &key {
             Some(k) => {
                 let ka = self.m.atom(k);
@@ -123,6 +132,7 @@ impl<'a> Gen<'a> {
                         key: ka,
                         data: !accessor,
                         reason: r,
+                        en,
                     },
                 );
             }
@@ -134,7 +144,6 @@ impl<'a> Gen<'a> {
                 },
             ),
         }
-        let [v, dget, dset] = self.descriptor_reads(desc);
         // An accessor descriptor has no value: the getter is the read.
         if !accessor {
             let k = match &key {
@@ -194,15 +203,16 @@ impl<'a> Gen<'a> {
         own: [Option<NodeId>; 2],
     ) {
         self.m.for_in_defines.insert(fx.f);
+        let [v, dget, dset, en] = self.descriptor_fields(desc);
         self.m.cons(
             kn,
             Cons::DefineKeyed {
                 o,
                 reason: r,
                 accessor,
+                en,
             },
         );
-        let [v, dget, dset] = self.descriptor_reads(desc);
         if !accessor {
             let site = self.store_site(fx.module, fx.f, "defineProperty".into(), None, false);
             self.m.cons(

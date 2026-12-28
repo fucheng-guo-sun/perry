@@ -75,9 +75,9 @@
 //! `front=0|1`, or `refused=<rule>:<detail>`.
 
 use crate::bindings::{ModuleBindings, Rep};
-use crate::model::{FnIdx, Model, NodeId, ThisArg, Tok, TokKind, NO_FN};
-use crate::pts::{FxHashMap, FxHashSet};
 use crate::r#gen::Gen;
+use crate::model::{FnIdx, Model, NO_FN, NodeId, ThisArg, Tok, TokKind};
+use crate::pts::{FxHashMap, FxHashSet};
 
 /// `PERRY_FACTS_HELD_LENGTHS=0` turns the fact off.
 pub fn enabled() -> bool {
@@ -385,7 +385,7 @@ fn rule_holders(
     let mut plain_fn: FxHashMap<FnIdx, bool> = FxHashMap::default();
     // A shared set is judged once per verdict of its holder.
     let mut seen: FxHashSet<usize> = FxHashSet::default();
-    for (n, node) in m.nodes.iter().enumerate() {
+    for (n, node) in m.value_holders() {
         let storage = node.pts.storage_id();
         if storage.is_some_and(|id| seen.contains(&id)) {
             continue;

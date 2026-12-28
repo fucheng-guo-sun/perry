@@ -379,17 +379,12 @@ fn bigint_to_bigint_arg(value: f64) -> f64 {
         if crate::typedarray::lookup_typed_array_kind(addr).is_some() {
             return crate::bigint_coerce::to_bigint(value);
         }
-        // Array → ToPrimitive finds no `valueOf` override and falls to
-        // `Array.prototype.toString` = `join(",")`, then ToBigInt on that string
-        // (`[] => "" => 0n`, `[10n] => "10" => 10n`, `[1,2] => "1,2" => throws`).
-        // `js_to_primitive` doesn't apply array join, so handle it first —
-        // mirrors the array arm in `js_number_coerce`. #2378.
-        const TAG_TRUE_BITS: u64 = 0x7FFC_0000_0000_0004;
-        if crate::array::js_array_is_array(value).to_bits() == TAG_TRUE_BITS {
-            let arr_ptr = jv.as_pointer::<crate::array::ArrayHeader>();
-            let comma = crate::string::js_string_from_bytes(b",".as_ptr(), 1);
-            let joined = crate::array::js_array_join(arr_ptr, comma);
-            return bigint_to_bigint_arg(crate::value::js_nanbox_string(joined as i64));
+        // Array → ToPrimitive(number), then ToBigInt (`[] => "" => 0n`,
+        // `[10n] => "10" => 10n`, `[1,2] => "1,2" => throws`). #2378.
+        if let Some(primitive) =
+            unsafe { crate::value::to_string_array::array_to_primitive(value, 1, false) }
+        {
+            return bigint_to_bigint_arg(primitive);
         }
         // Object: ToPrimitive("number") then re-coerce. Try a custom
         // [Symbol.toPrimitive] first, then OrdinaryToPrimitive
@@ -481,9 +476,7 @@ pub(crate) extern "C" fn json_parse_thunk(
     let text_ptr = crate::value::js_get_string_pointer_unified(text) as *const crate::StringHeader;
     let reviver_value = JSValue::from_bits(reviver.to_bits());
     let parsed = unsafe {
-        if reviver_value.is_pointer()
-            && crate::closure::is_closure_ptr(reviver_value.as_pointer::<u8>() as usize)
-        {
+        if reviver_value.is_pointer() {
             crate::json::js_json_parse_with_reviver(
                 text_ptr,
                 reviver_value.as_pointer::<crate::closure::ClosureHeader>() as i64,
@@ -569,9 +562,17 @@ pub(crate) extern "C" fn reflect_get_thunk(
     _this: crate::closure::JsThis,
     target: f64,
     key: f64,
-    receiver: f64,
+    rest: f64,
 ) -> f64 {
+    let receiver = rest_first(rest).unwrap_or(target);
     crate::proxy::js_reflect_get(target, key, receiver)
+}
+
+/// The argument a rest array starts with: a call that passes `undefined` there
+/// differs from one that passes nothing.
+fn rest_first(rest: f64) -> Option<f64> {
+    let rest = crate::value::js_nanbox_get_pointer(rest) as *const crate::array::ArrayHeader;
+    (crate::array::js_array_length(rest) > 0).then(|| crate::array::js_array_get_f64(rest, 0))
 }
 
 pub(crate) extern "C" fn reflect_set_thunk(
@@ -580,8 +581,9 @@ pub(crate) extern "C" fn reflect_set_thunk(
     target: f64,
     key: f64,
     value: f64,
-    receiver: f64,
+    rest: f64,
 ) -> f64 {
+    let receiver = rest_first(rest).unwrap_or(target);
     // R-INTERP-NS: called by interpreted code, it writes for that code.
     crate::dyn_eval_hooks::interp_write_scope(
         crate::object::builtin_proto::interp_target(closure, target),
@@ -891,7 +893,7 @@ pub(crate) extern "C" fn typed_array_from_thunk(
     // `ToLength(length)`, and each element is read when its turn comes. A
     // throwing user iterator/getter propagates (test262 from/arylk-*-error).
     let source_h = scope.root_nanbox_f64(source);
-    use crate::typedarray_hook_slots::{typed_array_from_source, TypedArraySource};
+    use crate::typedarray_hook_slots::{TypedArraySource, typed_array_from_source};
     let (len, listed) = match unsafe { typed_array_from_source(source) } {
         TypedArraySource::Values(raw) => (raw.len(), Some(scope.root_nanbox_f64_slice(&raw))),
         TypedArraySource::ArrayLike(len) => (len as usize, None),

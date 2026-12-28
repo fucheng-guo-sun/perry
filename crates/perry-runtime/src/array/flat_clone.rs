@@ -378,6 +378,7 @@ pub extern "C" fn js_array_clone_for_spread(boxed: f64) -> *mut ArrayHeader {
 /// Also handles Sets (via registry check) — converts Set to Array transparently.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
+    let src = crate::value::flat_string_bits(src as u64) as *const ArrayHeader;
     // Strip a NaN-box tag for the registry/string checks below; the
     // raw_addr path is reused for typed-array / Buffer / string
     // detection. Plain-pointer call sites already pass a clean ptr.
@@ -417,8 +418,7 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
     // OR via the GC header's obj_type byte when the receiver arrived
     // as a raw pointer (e.g. through a typed-Any local).
     let is_string_src = {
-        let top16 = (src as u64) >> 48;
-        if top16 == 0x7FFF {
+        if crate::value::is_heap_string_bits(src as u64) {
             true
         } else if crate::value::addr_class::is_above_handle_band(raw_addr) {
             unsafe {

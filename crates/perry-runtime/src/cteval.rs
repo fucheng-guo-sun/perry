@@ -200,10 +200,10 @@ struct Verify {
 
 impl Verify {
     fn split(bits: u64) -> (u64, usize) {
-        use crate::value::{BIGINT_TAG, POINTER_MASK, POINTER_TAG, STRING_TAG, TAG_MASK};
+        use crate::value::TAG_MASK;
         let tag = bits & TAG_MASK;
-        if tag == POINTER_TAG || tag == STRING_TAG || tag == BIGINT_TAG {
-            (tag, (bits & POINTER_MASK) as usize)
+        if crate::value::is_heap_ref_bits(bits) {
+            (tag, crate::value::heap_ref_addr(bits))
         } else {
             (0, bits as usize)
         }
@@ -258,7 +258,7 @@ impl Verify {
     }
 
     fn cell(&mut self, path: &str, ai: usize, af: usize) {
-        use crate::gc::{GcHeader, GC_HEADER_SIZE};
+        use crate::gc::{GC_HEADER_SIZE, GcHeader};
         let (hi, hf) = (ai - GC_HEADER_SIZE, af - GC_HEADER_SIZE);
         // SAFETY: both are cell user addresses (see `word`).
         let (gi, gf) = unsafe { (&*(hi as *const GcHeader), &*(hf as *const GcHeader)) };

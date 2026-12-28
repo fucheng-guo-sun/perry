@@ -9,8 +9,8 @@
 use crate::types::{FuncId, GlobalId, LocalId, Type, TypeParam};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::ir::*;
 use crate::ClassAccessorNames;
+use crate::ir::*;
 
 /// Binding names whose class registration was created by the binding's own
 /// class-expression initializer (see `LoweringContext::inferred_class_bindings`).
@@ -463,6 +463,10 @@ pub struct LoweringContext {
     /// Home-object local for object-literal methods while their bodies are
     /// lowered. Used to preserve `super` in object methods.
     pub(crate) object_super_home_stack: Vec<LocalId>,
+    /// The bindings of enclosing methods that hold the evaluation of their
+    /// class, for the private names a nested class reads, each with the length
+    /// of `private_scopes` in that method.
+    pub(crate) private_brand_stack: Vec<(LocalId, usize)>,
     /// Extern function types: name -> (param_types, return_type)
     /// Stores type information for declare function statements (FFI)
     pub(crate) extern_func_types: Vec<(String, Vec<Type>, Type)>,
@@ -502,6 +506,10 @@ pub struct LoweringContext {
     /// function/class rhs. This slot is set only while lowering that rhs.
     /// The function or class it names takes it, so nothing inside is named.
     pub(crate) assignment_inferred_name: Option<String>,
+    /// The class about to be lowered is a destructuring or parameter default.
+    /// It takes the target's name, but the target may hold another value, so
+    /// the name must not resolve to this class. The class takes the flag.
+    pub(crate) class_is_default: bool,
     /// The NamedEvaluation name of the value an expression-bodied arrow
     /// returns: set by a lowering that wraps a named position in an arrow.
     pub(crate) arrow_result_name: Option<String>,
@@ -888,6 +896,9 @@ pub struct LoweringContext {
     pub(crate) type_only_import_names: HashSet<String>,
     /// Names whose `export default` exports a type (`type_only_names::find`).
     pub(crate) type_only_names: HashSet<String>,
+    /// Names of the module that are only namespaces of types
+    /// (`type_only_names::find`): an export of one exports nothing.
+    pub(crate) type_only_namespaces: HashSet<String>,
     /// Local names the module's `import` declarations bind to a value, native
     /// modules included; see `LoweringContext::import_is_shadowed`.
     pub(crate) import_declaration_names: HashSet<String>,
@@ -920,9 +931,10 @@ pub struct LoweringContext {
     /// The `function*` declarations, `true` for an `async` one. A call of such
     /// a `FuncRef` does return a generator.
     pub(crate) generator_func_ids: HashMap<FuncId, bool>,
-    /// Names of nested `function*` declarations that are referenced by an
-    /// EARLIER sibling statement in the same enclosing function/IIFE body
-    /// (forward reference). Such a generator cannot use the top-level-Function
+    /// Names of nested `function*` declarations that can be read before their
+    /// own position: by an EARLIER sibling statement in the same enclosing
+    /// function/IIFE body, or by another (hoisted) function declaration of it
+    /// wherever that one stands. Such a generator cannot use the top-level-Function
     /// hoist path — its `FuncRef` name binding is only registered while lowering
     /// its own declaration, too late for the earlier reference, which would fall
     /// through to a `globalThis` read (`ReferenceError: <name> is not defined`).

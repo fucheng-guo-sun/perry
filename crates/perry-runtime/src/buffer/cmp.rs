@@ -10,11 +10,7 @@ pub fn unbox_buffer_ptr(bits: u64) -> usize {
     } else {
         bits
     };
-    if raw < 0x1000 {
-        0
-    } else {
-        raw as usize
-    }
+    if raw < 0x1000 { 0 } else { raw as usize }
 }
 
 /// Compare two buffers for equality
@@ -319,7 +315,7 @@ fn buffer_search_needle_with_encoding(
     if buf.is_null() {
         return None;
     }
-    let needle_bits = needle.to_bits();
+    let needle_bits = crate::value::flat_string_bits(needle.to_bits());
     let top16 = needle_bits >> 48;
     let is_number = crate::value::JSValue::from_bits(needle_bits).is_number();
     // #11430: an SSO short string carries its bytes inline (no heap header),
@@ -343,7 +339,7 @@ fn buffer_search_needle_with_encoding(
                 .map(<[u8]>::to_vec)
         });
     }
-    if top16 == 0x7FFF {
+    if crate::value::is_heap_string_bits(needle_bits) {
         let str_ptr = (needle_bits & 0x0000_FFFF_FFFF_FFFF) as *const StringHeader;
         if !str_ptr.is_null() {
             return unsafe {
@@ -387,7 +383,7 @@ pub(crate) fn buffer_index_of_in(
     if buf.is_null() {
         return -1;
     }
-    let needle_bits = needle.to_bits();
+    let needle_bits = crate::value::flat_string_bits(needle.to_bits());
     let top16 = needle_bits >> 48;
     let is_number = crate::value::JSValue::from_bits(needle_bits).is_number();
     if let Some(bytes) = sso_needle_bytes(needle, encoding) {
@@ -412,7 +408,7 @@ pub(crate) fn buffer_index_of_in(
         });
     }
     // String needle (STRING_TAG-boxed)
-    if top16 == 0x7FFF {
+    if crate::value::is_heap_string_bits(needle_bits) {
         let str_ptr = (needle_bits & 0x0000_FFFF_FFFF_FFFF) as *const StringHeader;
         if !str_ptr.is_null() {
             unsafe {
@@ -470,30 +466,6 @@ pub(crate) fn buffer_last_index_of_in(
         false,
         value.is_any_string(),
     )
-}
-
-/// `buf.includes(needle, start?)` — boolean i32.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_buffer_includes(buf_ptr: f64, needle: f64, start: i64) -> i32 {
-    if js_buffer_index_of(buf_ptr, needle, start) >= 0 {
-        1
-    } else {
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_buffer_includes_enc(
-    buf_ptr: f64,
-    needle: f64,
-    start: i64,
-    encoding: i32,
-) -> i32 {
-    if js_buffer_index_of_enc(buf_ptr, needle, start, encoding) >= 0 {
-        1
-    } else {
-        0
-    }
 }
 
 #[unsafe(no_mangle)]

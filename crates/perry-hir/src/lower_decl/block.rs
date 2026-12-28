@@ -1,11 +1,11 @@
 use crate::types::{LocalId, Type};
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use swc_ecma_ast as ast;
 
 use crate::analysis::*;
 use crate::destructuring::*;
 use crate::ir::*;
-use crate::lower::{dead_zone, LoweringContext};
+use crate::lower::{LoweringContext, dead_zone};
 
 use super::*;
 
@@ -19,8 +19,8 @@ mod hoisting_tests;
 mod switch_case_tdz;
 mod var_names;
 
-pub(crate) use closure_ident_scan::cic_function;
-use closure_ident_scan::{cic_expr, cic_pat, cic_stmt, class_binding_reads_stmt, reads_class};
+use closure_ident_scan::{cic_expr, cic_pat, class_binding_reads_stmt, expr_reads, reads_class};
+pub(crate) use closure_ident_scan::{cic_function, cic_stmt};
 use early_reach::early_reached_classes;
 pub(crate) use early_reach::early_reached_decls;
 pub(crate) use forward_class_bindings::{
@@ -526,6 +526,126 @@ fn push_nested_block_stmt_lists<'a>(
     }
 }
 
+/// Whether evaluating `default` only makes a value, so that no closure of the
+/// parameter list can run meanwhile.
+fn only_makes_a_value(default: &ast::Expr) -> bool {
+    match default {
+        ast::Expr::Lit(_) | ast::Expr::Ident(_) | ast::Expr::Arrow(_) | ast::Expr::Fn(_) => true,
+        ast::Expr::Paren(e) => only_makes_a_value(&e.expr),
+        ast::Expr::TsAs(e) => only_makes_a_value(&e.expr),
+        // `+`, `-` and `~` convert an object by its own methods.
+        ast::Expr::Unary(e) => match e.op {
+            ast::UnaryOp::Bang | ast::UnaryOp::TypeOf | ast::UnaryOp::Void => {
+                only_makes_a_value(&e.arg)
+            }
+            _ => matches!(&*e.arg, ast::Expr::Lit(_)),
+        },
+        ast::Expr::Array(array) => array
+            .elems
+            .iter()
+            .flatten()
+            .all(|e| e.spread.is_none() && only_makes_a_value(&e.expr)),
+        ast::Expr::Object(object) => object.props.is_empty(),
+        _ => false,
+    }
+}
+
+/// Give each parameter name that code of an earlier default can read its box
+/// before any default runs: the parameters share one scope, and a read before
+/// the name is bound is in its dead zone (10.2.11, 9.1.1.1.6). For a name of a
+/// pattern that is any read (`(f = () => a, [a])`). A plain parameter needs the
+/// box only when a closure that reads it can run by then (`(x = (() => b)(),
+/// b)`): `default_guard` turns the direct reads into the throw. Returns the
+/// boxes to allocate.
+pub(crate) fn pre_register_forward_params(
+    ctx: &mut LoweringContext,
+    pats: &[&ast::Pat],
+) -> Vec<LocalId> {
+    fn leaf(
+        ctx: &mut LoweringContext,
+        name: &ast::Ident,
+        reads: &std::collections::HashSet<String>,
+        boxes: &mut Vec<LocalId>,
+    ) {
+        if reads.contains(name.sym.as_ref()) {
+            let id = ctx.define_local(name.sym.to_string(), Type::Any);
+            ctx.mark_forward_lexical(id, ast::VarDeclKind::Let, name.span.lo.0);
+            ctx.lexical_forward_decls.insert(name.span.lo.0, id);
+            boxes.push(id);
+        }
+    }
+    fn walk(
+        ctx: &mut LoweringContext,
+        pat: &ast::Pat,
+        top: bool,
+        reads: &mut std::collections::HashSet<String>,
+        boxes: &mut Vec<LocalId>,
+    ) {
+        match pat {
+            ast::Pat::Ident(name) if !top => leaf(ctx, &name.id, reads, boxes),
+            ast::Pat::Assign(assign) => {
+                expr_reads(&assign.right, reads);
+                walk(ctx, &assign.left, top, reads, boxes);
+            }
+            ast::Pat::Array(array) => {
+                for element in array.elems.iter().flatten() {
+                    walk(ctx, element, false, reads, boxes);
+                }
+            }
+            ast::Pat::Object(object) => {
+                for prop in &object.props {
+                    match prop {
+                        ast::ObjectPatProp::KeyValue(entry) => {
+                            if let ast::PropName::Computed(key) = &entry.key {
+                                expr_reads(&key.expr, reads);
+                            }
+                            walk(ctx, &entry.value, false, reads, boxes);
+                        }
+                        ast::ObjectPatProp::Assign(entry) => {
+                            if let Some(default) = &entry.value {
+                                expr_reads(default, reads);
+                            }
+                            leaf(ctx, &entry.key, reads, boxes);
+                        }
+                        ast::ObjectPatProp::Rest(rest) => walk(ctx, &rest.arg, false, reads, boxes),
+                    }
+                }
+            }
+            ast::Pat::Rest(rest) => walk(ctx, &rest.arg, top, reads, boxes),
+            _ => {}
+        }
+    }
+    let mut boxes = Vec::new();
+    let mut reads = std::collections::HashSet::new();
+    // The names the closures made so far read, and those of them that a closure
+    // can have read already.
+    let mut captured = std::collections::HashSet::new();
+    let mut exposed = std::collections::HashSet::new();
+    for pat in pats {
+        walk(ctx, pat, true, &mut reads, &mut boxes);
+        cic_pat(pat, &mut captured);
+        let (target, inert) = match pat {
+            ast::Pat::Assign(assign) => (&*assign.left, only_makes_a_value(&assign.right)),
+            ast::Pat::Rest(rest) => (&*rest.arg, true),
+            _ => (*pat, true),
+        };
+        let ast::Pat::Ident(name) = target else {
+            exposed.extend(captured.drain());
+            continue;
+        };
+        if !inert {
+            exposed.extend(captured.drain());
+        }
+        if exposed.contains(name.id.sym.as_ref()) {
+            if let Some(id) = ctx.lookup_local(name.id.sym.as_ref()) {
+                ctx.mark_forward_lexical(id, ast::VarDeclKind::Let, name.id.span.lo.0);
+                boxes.push(id);
+            }
+        }
+    }
+    boxes
+}
+
 pub(crate) fn collect_pat_forward_idents(pat: &ast::Pat, out: &mut Vec<(String, u32)>) {
     match pat {
         ast::Pat::Ident(i) => out.push((i.id.sym.to_string(), i.id.span.lo.0)),
@@ -697,9 +817,7 @@ fn lower_fn_body_block_stmt_inner(
     // FnDecl arm). Scope the set to this body and restore on every exit.
     let saved_nested_gen_fwd = std::mem::take(&mut ctx.nested_generator_forward_referenced);
     ctx.nested_generator_forward_referenced =
-        crate::lower_decl::forward_referenced_nested_generators(stmts)
-            .into_iter()
-            .collect();
+        crate::lower_decl::forward_referenced_nested_generators(stmts);
     // Boundary between outer-scope locals (+ this function's params, defined by
     // the caller before entry) and locals defined while lowering THIS body.
     // Used by the Phase 1.6 forward `let`/`const` pre-registration so a const

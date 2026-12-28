@@ -1,6 +1,6 @@
 //! Named [[Set]] answered by the receiver shape, independent of a store site.
 
-use super::{shapes, ObjectHeader};
+use super::{ObjectHeader, shapes};
 
 /// Traced Array named-property holder (a function's store is reached through
 /// `closure::props`); ordinary-band ids already prove ObjectHeaders.
@@ -794,8 +794,10 @@ pub(crate) unsafe fn try_store_with_refresh(
     value: f64,
     may_move: &mut bool,
 ) -> Option<f64> {
-    use crate::value::{POINTER_MASK, POINTER_TAG, STRING_TAG, TAG_MASK};
-    if target.to_bits() & TAG_MASK != POINTER_TAG || key.to_bits() & TAG_MASK != STRING_TAG {
+    use crate::value::{POINTER_MASK, POINTER_TAG, TAG_MASK};
+    if target.to_bits() & TAG_MASK != POINTER_TAG
+        || !crate::value::is_heap_string_bits(key.to_bits())
+    {
         return None;
     }
     let key_ptr = (key.to_bits() & POINTER_MASK) as *const crate::StringHeader;

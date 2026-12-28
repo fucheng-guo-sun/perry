@@ -1,7 +1,7 @@
 //! What a debug build checks.
 
 use super::ir::NativeModule;
-use super::{lower_program, native_module, SourceFile};
+use super::{SourceFile, lower_program, native_module};
 
 #[test]
 fn only_a_debug_build_checks() {
@@ -56,7 +56,7 @@ pub(super) fn debug(body: &str) -> NativeModule {
         imports: vec![None; module.imports.len()],
         place: Some(Box::new(|at| format!("a.ts:{at}"))),
     };
-    lower_program(&[source], None).unwrap_or_else(|(_, error)| panic!("{body}\n{error}"))
+    lower_program(&[source], None, 4).unwrap_or_else(|(_, error)| panic!("{body}\n{error}"))
 }
 
 #[test]

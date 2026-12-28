@@ -424,59 +424,6 @@ pub enum Shared {
     NativeProto(String),
 }
 
-/// What a unit's solve can observe of the [`Shared`] objects: the ones its
-/// code reaches (their fields, members, prototype lookups), and the keys of
-/// its lookups that still pass a native prototype or read a program-owned
-/// global (`Model::native_missing`), which a write of ⊤ under the key would
-/// turn opaque. The driver solves a unit again only for a write it can see
-/// (`units::run`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SharedReads {
-    /// The shared objects it reads fields of, by key (`None`: under a
-    /// computed key, so every key).
-    pub objects: std::collections::BTreeMap<Shared, Option<std::collections::BTreeSet<String>>>,
-    pub keys: std::collections::BTreeSet<String>,
-}
-
-impl SharedReads {
-    /// It reads `s` under key `k` (`None`: a computed write, any key).
-    fn reads(&self, s: &Shared, k: Option<&String>) -> bool {
-        match (self.objects.get(s), k) {
-            (None, _) => false,
-            (Some(None), _) | (Some(Some(_)), None) => true,
-            (Some(Some(ks)), Some(k)) => ks.contains(k),
-        }
-    }
-
-    pub fn sees(&self, w: &SharedWrite) -> bool {
-        match w {
-            SharedWrite::Handed(_) => false,
-            // E23: every lookup.
-            SharedWrite::Accessor(Shared::ObjectProto, _) => true,
-            SharedWrite::Store(Shared::Top, k) => match k {
-                Some(k) => self.keys.contains(k),
-                None => !self.keys.is_empty(),
-            },
-            SharedWrite::Accessor(Shared::Top, k) => self.keys.contains(k),
-            SharedWrite::Accessor(s, k) => self.reads(s, Some(k)) || self.keys.contains(k),
-            SharedWrite::Store(s, k) => {
-                self.reads(s, k.as_ref())
-                    || match k {
-                        Some(k) => self.keys.contains(k),
-                        None => !self.keys.is_empty(),
-                    }
-            }
-            SharedWrite::Unmodeled(s) => self.objects.contains_key(s) || !self.keys.is_empty(),
-            // Every chain reaches Object.prototype.
-            SharedWrite::Hard(Shared::ObjectProto, _) => true,
-            // DECISIONS 234: a key may be gone from any escaped object.
-            SharedWrite::Hard(Shared::Top, Hard::E5DefineProperty) => true,
-            SharedWrite::Removed(_) => true,
-            SharedWrite::Hard(s, _) => self.objects.contains_key(s),
-        }
-    }
-}
-
 /// What a unit does to a [`Shared`] object that other units' lookups can
 /// see: published by every unit (`ProgramFacts::shared_out`) and replayed in
 /// every unit's solve (`Model::replay_shared`), as whole-program facts see
@@ -819,8 +766,14 @@ pub struct DefineAny {
     pub site: SiteId,
     pub reason: u32,
     pub accessor: bool,
+    /// A define of `__defineGetter__` / `__defineSetter__` (rule
+    /// R-ANNEXB-ANY, `Model::unknown_annexb_accessor`).
+    pub annexb: bool,
     /// The descriptor node of a value call (`NO_NODE`: the direct call).
     pub desc: NodeId,
+    /// The node of the direct call's descriptor's `enumerable` (`NO_NODE`:
+    /// not known; a value call reads it from `desc`).
+    pub en: NodeId,
 }
 
 impl Model {
@@ -840,7 +793,9 @@ impl Model {
             set: d.set,
             at: if d.accessor { d.reason } else { d.site },
             accessor: d.accessor,
-            desc: d.desc,
+            annexb: d.annexb,
+            by_value: d.desc != NO_NODE,
+            desc: if d.desc != NO_NODE { d.desc } else { d.en },
         }
     }
 
@@ -854,6 +809,8 @@ impl Model {
             set,
             at,
             accessor,
+            annexb,
+            by_value,
             desc,
         } = *c
         else {
@@ -872,7 +829,9 @@ impl Model {
             site,
             reason,
             accessor,
-            desc,
+            annexb,
+            desc: if by_value { desc } else { NO_NODE },
+            en: if by_value { NO_NODE } else { desc },
         })
     }
 }
@@ -1261,6 +1220,14 @@ pub enum NativeMiss {
     /// accessor (`builtins::getter_only`) and wrote nothing: once the key
     /// may be written natively (the accessor replaced), it is stored again.
     Store(NodeId, SiteId),
+}
+
+impl NativeMiss {
+    /// Is the answer made only of the accessors the reaching writes
+    /// installed (`NativeWrite::{accessor, getters, setters}`)?
+    pub(crate) fn reads_accessors_only(self) -> bool {
+        matches!(self, NativeMiss::Lookup(..) | NativeMiss::ShapedLookup(..))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2043,10 +2010,15 @@ node_flags! {
     /// its one source's values unchanged, so it holds its source's interval:
     /// a delivery grows it like a rule result (`solve::grow_rule_range`), with
     /// no widening of its own. The source widens where a cycle needs it.
+    /// A shared relay (`Node::shared_relay`) too: it holds the join of its
+    /// sources' intervals.
     23 relay set_relay;
     /// Rule R-THIS-CALLABLE: a method node whose `this` half runs
     /// (`Cons::ThisTo`): `Model::this_callable` lists the functions it holds.
     24 this_callee set_this_callee;
+    /// Rule R-SHARED-RELAY: the node of a relay (`Model::relay_node`). It
+    /// holds what its sources hold on the way to where they go.
+    25 shared_relay set_shared_relay;
 }
 
 /// A store site: where, and whether it is a construction-phase writer for
@@ -2093,6 +2065,9 @@ pub struct StoreSite {
     /// [[DefineOwnProperty]] that calls no setter, the `__proto__` accessor
     /// included (10.1.6.3): `Model::own_define_site`.
     pub copy_define: bool,
+    /// What `Reflect.set(target, key, value, receiver)` writes on its
+    /// receiver: a definition (10.1.9.2 step 2, `Model::own_define_site`).
+    pub reflect_receiver: bool,
     /// DECISIONS 217 (OPT2): the compiled program checks this [[Set]]
     /// site's key before the write: every site a [[Set]] node with a
     /// non-literal key makes (`perry_hir::proto_key::checked_set_key`, set in
@@ -2163,6 +2138,20 @@ pub struct WorkProfile {
 
 impl WorkProfile {
     pub const STEP: u64 = 5_000_000;
+
+    /// Work between two growth lines: `PERRY_FACTS_CURVE_STEP`, else `STEP`.
+    /// A line counts the rules and edges of every node, so on a large solve
+    /// a small step is most of the run's time.
+    pub fn step() -> u64 {
+        static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *S.get_or_init(|| {
+            std::env::var("PERRY_FACTS_CURVE_STEP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(Self::STEP)
+        })
+    }
 }
 
 /// An object literal with spreads: the keys it defines itself, and per
@@ -2196,19 +2185,70 @@ pub struct FnJoined {
 pub type NativeRun = (Tok, Tok);
 pub const NO_RUN: Tok = u32::MAX;
 
-/// Rule R-SHARED-RELAY: what a store name has (`Model::store_relays`).
-pub enum StoreRelay {
+/// Rule R-SHARED-RELAY: the relays of one store name (`Model::store_relays`).
+#[derive(Default)]
+pub struct StoreName {
+    /// The name's first receiver node: it is applied directly.
+    pub first: Option<NodeId>,
+    pub relays: Vec<StoreRelay>,
+    /// The relay that stores into an object (index into `relays`).
+    pub of_tok: FxHashMap<Tok, u32>,
+    /// The relay a receiver node grows: the first one it uses.
+    pub home: FxHashMap<NodeId, u32>,
+}
+
+/// Node `x` is stored into each object of `covered`, and every receiver node
+/// of `users` holds all of them.
+pub struct StoreRelay {
+    pub x: NodeId,
+    pub users: Vec<NodeId>,
+    pub is_user: crate::pts::FxHashSet<NodeId>,
+    pub covered: Vec<Tok>,
+    /// The store applications the relay's store into an object counted
+    /// (kind, template, key).
+    pub counts: FxHashMap<Tok, Box<[(u8, TmplId, Atom)]>>,
+}
+
+/// Rule KEY-REPLAY: the key objects of a key node's whole set (`len`
+/// tokens, interned set `set`) that are not the side node's: one that is
+/// surely any key (`general`), and those whose chain decides (`open`).
+pub struct ObjKeyMemo {
+    pub len: u32,
+    pub set: Option<u64>,
+    pub general: Option<Tok>,
+    pub open: Vec<Tok>,
+}
+
+/// Rule R-SHARED-RELAY (reads): what a read name has (`Model::load_relays`).
+pub enum LoadRelay {
     /// Applied once, directly.
     First,
-    /// Its set holds the unknown value: always direct.
+    /// A reader of the whole set could not take the relay: always direct.
     Never,
-    /// Node `x` is stored into each object of `covered` (sorted); `counts`
-    /// (sorted) are the store applications that run counted, by object.
-    Made {
-        x: NodeId,
-        covered: Box<[Tok]>,
-        counts: Box<[(Tok, u8, TmplId, Atom)]>,
-    },
+    /// Node `x` holds the own fields of `n` different source nodes.
+    Made { x: NodeId, n: u32 },
+}
+
+/// The relay scope of one application of a read rule
+/// (`Model::load_relay_fire`): the receiver's interned set, the read node,
+/// whether the application covers the whole set, and the keys it read.
+pub struct LoadRelayFire {
+    pub set: u64,
+    pub dst: NodeId,
+    pub whole: bool,
+    pub hint: usize,
+    pub keys: Vec<LoadRelayUse>,
+}
+
+/// One key of a relay scope: the relay `x` (`NO_NODE`: direct), whether
+/// this application makes it (`n` counts its sources) or confirms it
+/// (`n` is the relay's count, `seen` the sources confirmed).
+pub struct LoadRelayUse {
+    pub key: Key,
+    pub x: NodeId,
+    pub make: bool,
+    pub n: u32,
+    pub seen: Vec<NodeId>,
 }
 
 #[derive(Default)]
@@ -2580,6 +2620,9 @@ pub struct Model {
     pub rest_tmpls: crate::pts::FxHashSet<TmplId>,
     pub rest_refused: FxHashMap<TmplId, String>,
     pub max_work: u64,
+    /// The caller's stop flag (`FactsConfig::stop`), read with the bounds
+    /// (`Model::stopped`).
+    pub stop: Option<&'static std::sync::atomic::AtomicBool>,
     /// Work the compile's earlier passes over the same program already did
     /// (the activation pass, an earlier round, a restart): `max_work` is one
     /// budget for the whole facts phase (`Model::phase_work`).
@@ -3150,6 +3193,9 @@ pub struct Model {
     /// Sabotage `nonewtargetadder`: `Reflect.construct` of a collection with
     /// another new target calls no `set` / `add`.
     pub(crate) new_target_adder_sabotage: bool,
+    /// Sabotage `nobirthproto`: every builtin object counts as having the
+    /// prototype it was born with (`Model::birth_proto_kept`).
+    pub(crate) birth_proto_sabotage: bool,
     /// Negative control (`PERRY_FACTS_SABOTAGE=copyholes`): a species
     /// result that keeps its receiver's indices takes none of its holes.
     pub copy_holes_sabotage: bool,
@@ -3379,22 +3425,48 @@ pub struct Model {
     /// NUMAPP: a numeric name). Rule R-MAP-KEYS: a descriptor map whose
     /// every add is one of these holds the keys those stores name.
     pub adds_by_key: FxHashMap<TmplId, u32>,
-    /// Rule R-SHARED-RELAY (`solve/store_relay.rs`): the relay of each store
-    /// name (interned set of the receiver, key, site, throw region).
-    pub store_relays: FxHashMap<(u64, Key, SiteId, NodeId), StoreRelay>,
-    /// While a relay is made: the store applications `store_into` counted,
-    /// (object of the set, kind, template, key), and the object being
-    /// stored into.
-    pub store_relay_rec: Option<Vec<(Tok, u8, TmplId, Atom)>>,
-    pub store_relay_cur: Tok,
+    /// Rule R-SHARED-RELAY (`solve/store_relay.rs`): the relays of each store
+    /// name (key, site, throw region).
+    pub store_relays: FxHashMap<(Key, SiteId, NodeId), StoreName>,
+    /// While a relay is stored into an object: the store applications
+    /// `store_into` counted (kind, template, key).
+    pub store_relay_rec: Option<Vec<(u8, TmplId, Atom)>>,
     /// Relays made and store applications that went through one
     /// (`Stats::store_relays`, `Stats::store_relay_uses`).
     pub store_relay_made: u64,
     pub store_relay_uses: u64,
-    /// Negative control of rule R-SHARED-RELAY
-    /// (`PERRY_FACTS_SABOTAGE=storerelay`): every store application is
-    /// direct.
-    pub store_relay_sabotage: bool,
+    /// Negative controls of rule R-SHARED-RELAY (`PERRY_FACTS_SABOTAGE`):
+    /// `storerelay` (1: off, every application is direct),
+    /// `storerelay-nogrow` (2), `-nojoin` (3), `-early` (4), `-anyobj` (5),
+    /// `-noregion` (6), `-nosite` (7): one condition of the rule is left
+    /// out; `-held` (8): the relay is an ordinary node (`relay_node`).
+    pub store_relay_sabotage: u8,
+    /// Rule R-SHARED-RELAY for reads (`solve/load_relay.rs`): the relay of
+    /// each read name (interned set of the receiver, key), the scope of the
+    /// read rule being applied, relays made and uses
+    /// (`Stats::load_relays`, `Stats::load_relay_uses`).
+    pub load_relays: FxHashMap<(u64, Key), LoadRelay>,
+    pub load_relay_fire: Option<LoadRelayFire>,
+    pub load_relay_made: u64,
+    pub load_relay_uses: u64,
+    /// `PERRY_FACTS_SABOTAGE=loadrelay` (1: every read direct),
+    /// `loadrelay-noconfirm` (2) .. `loadrelay-noclause` (5),
+    /// `loadrelay-held` (6: the relay is an ordinary node, `relay_node`):
+    /// negative controls (`solve/load_relay.rs`).
+    pub load_relay_sabotage: u8,
+    /// The sources of each relay node, sorted (`load_relay_end`), and the
+    /// uses by an application that covered a part of its receiver's set
+    /// (`Stats::load_relay_part_uses`).
+    pub load_relay_srcs: FxHashMap<NodeId, Vec<NodeId>>,
+    pub load_relay_part_uses: u64,
+    /// Rule KEY-REPLAY (`Model::key_replay_memo`): per key node, what the
+    /// last look at its whole set found, and the replays it answered
+    /// (`Stats::key_replays`). `PERRY_FACTS_SABOTAGE=keyreplay` (1: off),
+    /// `keyreplay-nogeneral` (2), `keyreplay-noroute` (3),
+    /// `keyreplay-noopen` (4), `keyreplay-stale` (5): negative controls.
+    pub objkey_memo: FxHashMap<NodeId, ObjKeyMemo>,
+    pub key_replays: u64,
+    pub key_replay_sabotage: u8,
     /// The keys a named data descriptor created after birth on a template's
     /// objects (rule D2, ECMA-262 10.1.6.3 step 2): data under the
     /// descriptor's attributes (absent = false: non-writable, non-enumerable,
@@ -3664,6 +3736,20 @@ pub struct Model {
     /// Negative control (`FactsConfig::sabotage` = `submemo-marker`): rule
     /// SUBSET-MEMO skips a delivery also while a parameter marker is live.
     pub submemo_marker_sabotage: bool,
+    /// Rule OFFERED's epoch (`Model::later_changed`): the number of events
+    /// so far that change what an arrival does at a node that holds ⊤.
+    pub(crate) later_epoch: u64,
+    /// Negative controls of rule OFFERED (`FactsConfig::sabotage`):
+    /// `offered-marker` answers while a parameter marker is live,
+    /// `offered-other-node` keys a record by the target's set instead of the
+    /// target node, `offered-epoch` answers at a node that holds ⊤ and left
+    /// nothing out yet whatever happened since the record,
+    /// `offered-pop-late` asks and learns at a pop also when the node's set
+    /// changed after the pop took its delta.
+    pub offered_marker_sabotage: bool,
+    pub offered_node_sabotage: bool,
+    pub offered_epoch_sabotage: bool,
+    pub offered_pop_sabotage: bool,
     /// Negative controls of the copy edges' invariant (`tests::copy_edge`).
     pub copy_edge_sabotage: CopyEdgeSabotage,
     /// Pops of a node whose body waits in `Act::woken` (its edges are not
@@ -3772,6 +3858,10 @@ pub struct Model {
     /// R-FNPROTO-NOENUM: the functions born with an own `prototype`
     /// (`Model::born_proto_fn`), by the syntactic kind gen registers.
     pub born_proto_fns: crate::pts::FxHashSet<FnIdx>,
+    /// R-FN-CTOR: the methods and accessors of the program's classes and
+    /// object literals (`Module::non_constructor_funcs`): made without
+    /// MakeConstructor (ECMA-262 15.4.4).
+    pub method_fns: crate::pts::FxHashSet<FnIdx>,
     /// R-FNPROTO-NOENUM (b): the store sites `X[k] = v` in `for (k in X)`,
     /// `X` the one binding the loop enumerates (`Gen::enum_delete_subject`):
     /// the object stored into is the object enumerated
@@ -3943,6 +4033,9 @@ pub struct Model {
     /// 23.1.3.36 step 3): a callee without [[Call]] is no throw there, the
     /// result is the String of Object.prototype.toString (20.1.3.6).
     pub tostring_join_calls: crate::pts::FxHashSet<CallId>,
+    /// What the program put under `join` where `Array.prototype.toString`
+    /// looks it up on this array (`builtins::collections::arrays`).
+    pub array_program_join: crate::pts::FxHashMap<Tok, NodeId>,
     /// The runtime's own runs of a step closure: the first run of an async
     /// activation and each resume after an `await` or an async generator's
     /// queue (`Gen::async_callback`). No program call: the callee is the
@@ -4034,6 +4127,43 @@ pub struct Model {
     /// Shared chain unions that stopped at a declared member: resumed when
     /// that prototype is mutated.
     pub stopped_shared: FxHashMap<Tok, Vec<(Key, NodeId, bool)>>,
+    /// R-STOP-OWN: class prototypes a HARD mark other than a definition
+    /// reached. A definition (ECMA-262 10.1.6.3
+    /// ValidateAndApplyPropertyDescriptor) creates or changes a property and
+    /// removes none, so a prototype outside this set still has every member
+    /// it was born with (`stopping_members`).
+    pub stop_lost: crate::pts::FxHashSet<Tok>,
+    /// Wrong-fact control `stopown`: no HARD mark loses the stop.
+    pub stopown_sabotage: bool,
+    /// R-STOP-OWN: lookups that ended at an own member of this prototype
+    /// (`Model::stop_visit`). An accessor installed there later runs for
+    /// them (`visits_of_key`), as for the lookups of `visits`; apart from
+    /// `visits` because no walk starts again behind a stop
+    /// (`deferred_walks`).
+    pub stop_visits: FxHashMap<Tok, crate::pts::FxHashSet<(Tok, Key, ChainAct)>>,
+    /// Wrong-fact control `stopvisit`: a stopped lookup is not recorded.
+    pub stopvisit_sabotage: bool,
+    /// The definitions under a named key of class prototype `t`, by (`t`,
+    /// key): the node of each descriptor's `enumerable` (`NO_NODE`:
+    /// not known). Asked when needed (`Model::member_enumerable`): a value
+    /// the node gets later counts.
+    pub member_defs: FxHashMap<(Tok, Atom), Vec<NodeId>>,
+    /// The definitions whose descriptor held no true `enumerable` when they
+    /// were met: (token, key, the node of `enumerable`), looked at again in
+    /// `settle_enum_defs`.
+    pub enum_defs: crate::pts::FxHashSet<(Tok, Atom, NodeId)>,
+    /// Wrong-fact control `enumdefine`: no definition makes a key enumerable.
+    pub enumdefine_sabotage: bool,
+    /// `Model::define_enumerable`.
+    pub define_en: FxHashMap<(NodeId, Atom), NodeId>,
+    /// Wrong-fact control `forininst`: a member of a class prototype is
+    /// taken as not enumerable whatever was done to the prototype.
+    pub forininst_sabotage: bool,
+    /// The descriptors of R-DESCS-KEYED (map, key) whose `enumerable` is
+    /// `false` alone so far.
+    pub descs_hidden: crate::pts::FxHashSet<(Tok, Atom)>,
+    /// Wrong-fact control `namesdefine`: `proto_keys` lacks the defined names.
+    pub namesdefine_sabotage: bool,
     /// Keys some accessor may be defined under (known at generation): only
     /// lookups of these keys walk the chain per receiver.
     pub accessor_atoms: crate::pts::FxHashSet<Atom>,
@@ -4538,6 +4668,10 @@ pub struct Model {
     /// answer it may change (`builtins::native_protocol::reached`).
     /// `native_missing` holds the lookups no replay has seen yet.
     pub native_parked: std::collections::BTreeMap<(Atom, Tok), Vec<NativeMiss>>,
+    /// The accessor queries among them (`NativeMiss::reads_accessors_only`):
+    /// a plain store or a delete never answers one, so its replay leaves
+    /// them.
+    pub native_parked_accessors: std::collections::BTreeMap<(Atom, Tok), Vec<NativeMiss>>,
     /// The keys of [`Model::native_answer_nodes`], by (key, native
     /// prototype), with the same node: what a write may refill.
     pub native_answer_keys: std::collections::BTreeMap<(Atom, Tok), NodeId>,
@@ -4927,8 +5061,9 @@ pub struct Model {
     /// HARD), by `DefineAny::id`: two defines under one key node (one local
     /// key) each install their own descriptor.
     /// The second node holds the receivers whose HARD mark writes every
-    /// field.
-    pub define_any_old: crate::pts::FxHashMap<(NodeId, NodeId), (NodeId, NodeId)>,
+    /// field. The flag: the receivers of an Annex B define under an unknown
+    /// key (R-ANNEXB-ANY), which take none of its functions by name.
+    pub define_any_old: crate::pts::FxHashMap<((NodeId, NodeId), bool), (NodeId, NodeId)>,
     /// PROCON4: the receiver node of a computed-key data define on a host
     /// object whose own properties the realm declares, by `DefineAny::id`.
     /// One per key: `Some(key)` for each String constant of a key of
@@ -5767,7 +5902,7 @@ mod key_shape;
 #[path = "model/operations.rs"]
 mod operations;
 pub use key_shape::KeyShape;
-pub(crate) use key_shape::{INSPECT_CUSTOM_SF, SF_PREFIX, SYM_ANY, SY_PREFIX};
+pub(crate) use key_shape::{INSPECT_CUSTOM_SF, SF_PREFIX, SY_PREFIX, SYM_ANY};
 pub(crate) use operations::why_act;
 
 /// A property key as one whitespace-free token for the dump and the
@@ -5929,6 +6064,9 @@ pub enum CopyEdgeSabotage {
     /// `submemo-dropped`: a target that left a member out earlier counts as
     /// holding what it was sent (rule SUBSET-EDGE, `Model::subset_learn`).
     Dropped,
+    /// `submemo-size`: a delivery with as many members as the source's set
+    /// counts as that set (rule SUBSET-EDGE).
+    Size,
 }
 
 /// The source of a gate copy (`Model::gate_src`).

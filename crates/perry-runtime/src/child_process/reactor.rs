@@ -70,14 +70,14 @@ pub(crate) use streams::cp_release_loop_streams;
 pub(crate) use streams::on_stream_completion;
 #[cfg(not(unix))]
 use streams::{
-    cp_pipe_from_child_stderr, cp_pipe_from_child_stdout, cp_pipe_from_file, cp_spawn_reader,
-    CpPipe,
+    CpPipe, cp_pipe_from_child_stderr, cp_pipe_from_child_stdout, cp_pipe_from_file,
+    cp_spawn_reader,
 };
 mod exec_async;
 mod pipe_sockets;
 #[cfg(unix)]
 use exec_async::cp_exec_collect;
-use exec_async::{cp_abort_child, cp_exec_fire_close, CpExecOutput};
+use exec_async::{CpExecOutput, cp_abort_child, cp_exec_fire_close};
 pub(super) use exec_async::{cp_defer_exec_callback, cp_exec_async};
 #[cfg(not(unix))]
 use exec_async::{cp_exec_data, cp_is_exec};
@@ -568,7 +568,7 @@ pub(super) fn cp_register_windows_live_child(
 ) -> u64 {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE,
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
     };
 
     let super::windows_fork::WindowsForkChild {
@@ -1482,6 +1482,10 @@ pub(crate) fn cp_reactor_pump() {
     CP_PUMPING.with(|p| p.set(false));
 }
 
+/// Turns that a reaped child's output gets before its `exit`.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+const OUTPUT_TURNS: usize = 4;
+
 fn cp_reactor_pump_inner() {
     // --- Phase 0: emit `spawn` for newly-registered children. ---
     // Snapshot under a brief lock, then emit OUTSIDE the lock (emit calls user
@@ -1709,10 +1713,16 @@ fn cp_reactor_pump_inner() {
     // A reaped peer has closed its descriptors. Collect its socket completions
     // before onexit destroys stdin and cancels pending writes with a generic
     // error. Socket-backed stdio does not populate turnloop_proc's table.
+    // libuv gives the rest of the output and its end ahead of the exit. The bound
+    // is for a pipe that a grandchild keeps open.
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    if reaped_child {
+    for _ in 0..if reaped_child { OUTPUT_TURNS } else { 0 } {
+        crate::turnloop_net::poll_phase_begin();
         crate::event_pump::settle_loop_once();
         crate::promise::microtasks::js_promise_run_microtasks_checkpoint();
+        while crate::turnloop_net::deliver_parked_eof() {
+            crate::promise::microtasks::js_promise_run_microtasks_checkpoint();
+        }
     }
 
     // --- Phase B: emit `exit` once a child has exited, and `close` once every

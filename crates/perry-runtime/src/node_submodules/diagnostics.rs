@@ -9,11 +9,11 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use crate::array::{js_array_alloc, js_array_get_f64, js_array_length, js_array_push_f64};
-use crate::closure::{js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_get_capture_f64, js_closure_set_capture_f64};
 use crate::object::ObjectHeader;
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::thread::SerializedValue;
-use crate::value::{js_nanbox_get_pointer, JSValue};
+use crate::value::{JSValue, js_nanbox_get_pointer};
 
 use super::*;
 
@@ -324,15 +324,14 @@ pub(crate) fn boxed_ptr<T>(p: *const T) -> f64 {
 }
 
 pub(crate) fn decode_string_value(value: f64) -> Option<String> {
-    let bits = value.to_bits();
-    let tag = bits & crate::value::TAG_MASK;
-    if tag == crate::value::SHORT_STRING_TAG {
+    let bits = crate::value::flat_string_bits(value.to_bits());
+    if crate::value::is_short_string_bits(bits) {
         let js = crate::value::JSValue::from_bits(bits);
         let mut buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
         let len = js.short_string_to_buf(&mut buf);
         return Some(String::from_utf8_lossy(&buf[..len]).into_owned());
     }
-    if tag != crate::value::STRING_TAG {
+    if !crate::value::is_heap_string_bits(bits) {
         return None;
     }
     let ptr = crate::value::js_get_string_pointer_unified(value) as *const StringHeader;

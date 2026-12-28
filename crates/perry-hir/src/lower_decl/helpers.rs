@@ -8,7 +8,7 @@ use crate::types::{LocalId, Type};
 use swc_ecma_ast as ast;
 
 use crate::ir::*;
-use crate::lower::{throw_reference_error_expr, LoweringContext};
+use crate::lower::{LoweringContext, throw_reference_error_expr};
 use crate::lower_patterns::DestructuredParams;
 use crate::lower_types::*;
 use crate::walker::walk_expr_children_mut;
@@ -144,12 +144,17 @@ pub(crate) fn prepend_param_prologue(
     body: &mut Vec<Stmt>,
 ) -> usize {
     if !params.is_empty() {
-        assign_redeclared_params(params, body);
+        let bound = params.iter().map(|p| p.id);
+        let bound = bound.chain(destructured.forward.iter().copied()).collect();
+        assign_redeclared_params(&bound, body);
     }
     let mut out: Vec<Stmt> = Vec::new();
-    let mut guards_ahead = 0;
+    if !destructured.forward.is_empty() {
+        out.push(Stmt::PreallocateTdzBoxes(destructured.forward));
+    }
+    let mut guards_ahead = out.len();
     let mut bound = std::collections::HashSet::new();
-    let mut destructured = destructured.into_iter().peekable();
+    let mut destructured = destructured.bindings.into_iter().peekable();
     for (idx, param) in params.iter().enumerate() {
         if let Some(guard) = default_guard(params, idx) {
             let default = param.default.as_ref();
@@ -248,38 +253,40 @@ fn default_guard(params: &[Param], idx: usize) -> Option<Stmt> {
     })
 }
 
-fn assign_redeclared_params(params: &[Param], stmts: &mut [Stmt]) {
+fn assign_redeclared_params(bound: &std::collections::HashSet<LocalId>, stmts: &mut [Stmt]) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { id, init, .. } if params.iter().any(|p| p.id == *id) => {
+            Stmt::Let { id, init, .. } if bound.contains(id) => {
                 *stmt = Stmt::Expr(match init.take() {
                     Some(value) => Expr::LocalSet(*id, Box::new(value)),
                     None => Expr::Undefined,
                 });
             }
-            // The call gives a captured parameter its cell.
-            Stmt::PreallocateBoxes(ids) => ids.retain(|id| params.iter().all(|p| p.id != *id)),
+            // The call gives a captured parameter its cell, or the prologue does.
+            Stmt::PreallocateBoxes(ids) | Stmt::PreallocateTdzBoxes(ids) => {
+                ids.retain(|id| !bound.contains(id))
+            }
             Stmt::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                assign_redeclared_params(params, then_branch);
+                assign_redeclared_params(bound, then_branch);
                 if let Some(else_branch) = else_branch {
-                    assign_redeclared_params(params, else_branch);
+                    assign_redeclared_params(bound, else_branch);
                 }
             }
             Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                assign_redeclared_params(params, body)
+                assign_redeclared_params(bound, body)
             }
             Stmt::Labeled { body, .. } => {
-                assign_redeclared_params(params, std::slice::from_mut(body))
+                assign_redeclared_params(bound, std::slice::from_mut(body))
             }
             Stmt::For { init, body, .. } => {
                 if let Some(init) = init {
-                    assign_redeclared_params(params, std::slice::from_mut(init));
+                    assign_redeclared_params(bound, std::slice::from_mut(init));
                 }
-                assign_redeclared_params(params, body);
+                assign_redeclared_params(bound, body);
             }
             Stmt::Try {
                 body,
@@ -287,17 +294,17 @@ fn assign_redeclared_params(params: &[Param], stmts: &mut [Stmt]) {
                 finally,
                 ..
             } => {
-                assign_redeclared_params(params, body);
+                assign_redeclared_params(bound, body);
                 if let Some(catch) = catch {
-                    assign_redeclared_params(params, &mut catch.body);
+                    assign_redeclared_params(bound, &mut catch.body);
                 }
                 if let Some(finally) = finally {
-                    assign_redeclared_params(params, finally);
+                    assign_redeclared_params(bound, finally);
                 }
             }
             Stmt::Switch { cases, .. } => {
                 for case in cases {
-                    assign_redeclared_params(params, &mut case.body);
+                    assign_redeclared_params(bound, &mut case.body);
                 }
             }
             _ => {}
@@ -507,7 +514,7 @@ fn stmt_uses_arguments(stmt: &ast::Stmt) -> bool {
     }
 }
 
-fn expr_uses_arguments(expr: &ast::Expr) -> bool {
+pub(crate) fn expr_uses_arguments(expr: &ast::Expr) -> bool {
     match expr {
         ast::Expr::Ident(i) => i.sym.as_ref() == "arguments",
         ast::Expr::Call(c) => {
@@ -545,11 +552,16 @@ fn expr_uses_arguments(expr: &ast::Expr) -> bool {
         ast::Expr::Object(o) => o.props.iter().any(|p| match p {
             ast::PropOrSpread::Spread(s) => expr_uses_arguments(&s.expr),
             ast::PropOrSpread::Prop(p) => {
-                if let ast::Prop::KeyValue(kv) = p.as_ref() {
-                    expr_uses_arguments(&kv.value)
-                } else {
-                    false
-                }
+                let key = match p.as_ref() {
+                    ast::Prop::Shorthand(name) => return name.sym.as_ref() == "arguments",
+                    ast::Prop::KeyValue(kv) if expr_uses_arguments(&kv.value) => return true,
+                    ast::Prop::KeyValue(kv) => &kv.key,
+                    ast::Prop::Method(m) => &m.key,
+                    ast::Prop::Getter(g) => &g.key,
+                    ast::Prop::Setter(s) => &s.key,
+                    _ => return false,
+                };
+                matches!(key, ast::PropName::Computed(key) if expr_uses_arguments(&key.expr))
             }
         }),
         ast::Expr::New(n) => {
@@ -563,10 +575,13 @@ fn expr_uses_arguments(expr: &ast::Expr) -> bool {
         // If an inner arrow references `arguments`, the enclosing non-arrow
         // function must synthesize the binding so the arrow's closure
         // capture mechanism can see it via the scope chain.
-        ast::Expr::Arrow(a) => match &*a.body {
-            ast::ArrowFunctionBody::FunctionBody(b) => body_uses_arguments(&b.stmts),
-            ast::ArrowFunctionBody::Expr(e) => expr_uses_arguments(e),
-        },
+        ast::Expr::Arrow(a) => {
+            a.params.iter().any(param_pat_uses_arguments)
+                || match &*a.body {
+                    ast::ArrowFunctionBody::FunctionBody(b) => body_uses_arguments(&b.stmts),
+                    ast::ArrowFunctionBody::Expr(e) => expr_uses_arguments(e),
+                }
+        }
         // Sequence (comma) expressions: `return n.date = t, n.args = arguments, x`.
         // Minified bundlers (e.g. dayjs) hide `arguments` inside these, so the
         // synthetic-arguments pre-scan must descend through every operand.
@@ -732,7 +747,7 @@ pub fn params_use_arguments(params: &[ast::Param]) -> bool {
     params.iter().any(|p| param_pat_uses_arguments(&p.pat))
 }
 
-fn param_pat_uses_arguments(pat: &ast::Pat) -> bool {
+pub(crate) fn param_pat_uses_arguments(pat: &ast::Pat) -> bool {
     match pat {
         ast::Pat::Assign(a) => expr_uses_arguments(&a.right) || param_pat_uses_arguments(&a.left),
         ast::Pat::Array(arr) => arr.elems.iter().flatten().any(param_pat_uses_arguments),
@@ -774,6 +789,7 @@ pub fn append_synthetic_arguments_param(
         default: None,
         decorators: Vec::new(),
         is_rest: !has_user_rest,
+        optional: false,
         arguments_object: Some(ArgumentsObjectMeta {
             strict,
             simple_parameters,

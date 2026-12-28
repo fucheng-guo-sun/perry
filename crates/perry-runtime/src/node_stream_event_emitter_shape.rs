@@ -321,7 +321,7 @@ pub(super) fn shape_set(target: f64, key_bits: u64, bytes: &[u8], value: f64) ->
                 return false;
             }
             // The transition cache is keyed by the interned heap string.
-            let key = if key_bits & !crate::value::POINTER_MASK == crate::value::STRING_TAG {
+            let key = if crate::value::is_heap_string_bits(key_bits) {
                 (key_bits & crate::value::POINTER_MASK) as *const crate::StringHeader
             } else {
                 match crate::string::intern_lookup_bytes(bytes) {
@@ -741,7 +741,7 @@ fn add_absent_listener(view: &EmitterView, event: f64, listener: f64) -> bool {
     let key_bits = event.to_bits();
     let key = with_string_bytes(event, |bytes| {
         // The key-add edges are keyed by the interned heap string.
-        let heap = key_bits & !crate::value::POINTER_MASK == crate::value::STRING_TAG;
+        let heap = crate::value::is_heap_string_bits(key_bits);
         let ptr = (key_bits & crate::value::POINTER_MASK) as *const crate::StringHeader;
         // SAFETY: a heap string value's pointer names a live string header.
         if heap && unsafe { string_is_interned(ptr) } {
@@ -915,7 +915,7 @@ fn preset_listener_slot(word: u32, event: &[u8]) -> Option<u32> {
 /// `this._events[type]` for an emitter whose shapes answer it: the stored
 /// listener (a function or an array of them), `Some(undefined)` when none.
 pub(super) fn listeners_of_fast(target: f64, event: f64) -> Option<f64> {
-    use crate::object::runtime_layouts::{emitter_slot, INCOMING_MESSAGE, SERVER_RESPONSE};
+    use crate::object::runtime_layouts::{INCOMING_MESSAGE, SERVER_RESPONSE, emitter_slot};
     let (obj, flags) = ordinary_object(target)?;
     // SAFETY: the live emitter needs no count. HTTP layout descendants retain its
     // own data slot even after a program adds unrelated keys.

@@ -587,9 +587,9 @@ impl Model {
     /// kinds have none.
     pub(crate) fn typed_array_elem_range(&self, t: Tok) -> Option<crate::model::Iv> {
         use perry_hir::{
-            TYPED_ARRAY_KIND_INT16, TYPED_ARRAY_KIND_INT32, TYPED_ARRAY_KIND_INT8,
-            TYPED_ARRAY_KIND_UINT16, TYPED_ARRAY_KIND_UINT32, TYPED_ARRAY_KIND_UINT8,
-            TYPED_ARRAY_KIND_UINT8_CLAMPED,
+            TYPED_ARRAY_KIND_INT8, TYPED_ARRAY_KIND_INT16, TYPED_ARRAY_KIND_INT32,
+            TYPED_ARRAY_KIND_UINT8, TYPED_ARRAY_KIND_UINT8_CLAMPED, TYPED_ARRAY_KIND_UINT16,
+            TYPED_ARRAY_KIND_UINT32,
         };
         let TokKind::Obj(tm, _) = self.toks[t as usize] else {
             return None;
@@ -755,6 +755,10 @@ impl Model {
     }
 
     pub(crate) fn store_into(&mut self, t: Tok, key: Key, src: NodeId, site: SiteId) {
+        // One rule can store into every object there is (`apply_rule`).
+        if self.stopped() {
+            return;
+        }
         if self.is_native_value(t) {
             let region = self.store_region.unwrap_or(self.thrown);
             return self.native_value_set(t, key, src, region);
@@ -990,6 +994,30 @@ impl Model {
             };
             if proto && self.foreign_ctor.contains_key(&f) {
                 self.fn_touched.insert(t);
+            }
+        }
+        // An ordinary Receiver of `Reflect.set(target, ..)` may gain the key as
+        // its own (10.1.9.2 step 2.e), over the accessor its chain has. A Proxy
+        // Receiver forwards the definition to its target (10.5.6 step 7).
+        if matches!(self.toks[t as usize], TokKind::Obj(..))
+            && self
+                .stores
+                .get(site as usize)
+                .is_some_and(|s| s.reflect_receiver)
+        {
+            let reason = self.reason("E5 Reflect.set receiver");
+            match key {
+                Key::Named(key) => {
+                    let data = true;
+                    let define = Cons::DefineKey {
+                        key,
+                        data,
+                        reason,
+                        en: NO_NODE,
+                    };
+                    self.apply_define(NO_NODE, &define, Tokens::Slice(&[t]), 0);
+                }
+                Key::Any(_) => self.mark_hard_as(t, Hard::E5DefineProperty, reason, false),
             }
         }
         // The boundary's store for other units' code is theirs to publish.
@@ -1891,6 +1919,7 @@ impl Model {
             || self.stores.get(site as usize).is_some_and(|s| {
                 s.define_attrs.is_some()
                     || s.copy_define
+                    || s.reflect_receiver
                     || s.desc.starts_with("field ")
                     || s.desc.starts_with("define ")
             })

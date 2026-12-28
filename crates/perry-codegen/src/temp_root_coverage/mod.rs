@@ -24,12 +24,12 @@
 //! lowering-independent — so each test runs **unpinned under both lowerings**
 //! rather than picking one.
 
-use crate::testing::temp_slots::{
-    assert_no_temp_rooting, assert_rooted_across, first_call_result, slot_holding, slot_traffic,
-    SlotEvent,
-};
 use crate::testing::NativeRootsPin;
-use crate::{compile_module, AppMetadata, CompileOptions};
+use crate::testing::temp_slots::{
+    SlotEvent, assert_no_temp_rooting, assert_rooted_across, first_call_result, slot_holding,
+    slot_traffic,
+};
+use crate::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::{Expr, Module, ModuleInitKind, Stmt};
 
 mod builtin_ctor;
@@ -73,7 +73,7 @@ pub(crate) fn entry_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),

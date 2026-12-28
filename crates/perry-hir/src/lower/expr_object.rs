@@ -30,7 +30,7 @@ use crate::lower_decl::{
 use crate::lower_patterns::{get_pat_name, is_rest_param, lower_param_bindings};
 use crate::lower_types::{extract_param_type_with_ctx, extract_ts_type_with_ctx};
 
-use super::{lower_expr, LoweringContext};
+use super::{LoweringContext, lower_expr};
 
 /// Lower an object-literal property *value* with NamedEvaluation: when the
 /// value is an anonymous function / arrow / class expression and the property
@@ -282,6 +282,7 @@ fn lower_method_prop(
             default: None,
             decorators: Vec::new(),
             is_rest: is_rest_param(&param.pat),
+            optional: false,
             arguments_object: None,
         });
         param_pats.push(&param.pat);
@@ -581,6 +582,7 @@ fn lower_accessor_prop(
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             });
         }
@@ -592,7 +594,10 @@ fn lower_accessor_prop(
     // the setter's single identifier parameter is a simple parameter list.
     let user_has_arguments_param =
         setter_param.is_some_and(|pat| get_pat_name(pat).ok().as_deref() == Some("arguments"));
-    if !user_has_arguments_param && body.is_some_and(|b| body_uses_arguments(&b.stmts)) {
+    if !user_has_arguments_param
+        && (body.is_some_and(|b| body_uses_arguments(&b.stmts))
+            || setter_param.is_some_and(crate::lower_decl::param_pat_uses_arguments))
+    {
         let mapped = !accessor_strict;
         let mapped_parameter_ids = if mapped {
             mapped_argument_parameter_ids(
@@ -685,7 +690,7 @@ fn lower_accessor_prop(
         is_arrow: false,
         is_async: false,
         is_generator: false,
-        is_strict: ctx.current_strict,
+        is_strict: accessor_strict,
     };
     Ok(Some((accessor_key, closure)))
 }
@@ -1032,6 +1037,7 @@ pub(super) fn lower_object(ctx: &mut LoweringContext, obj: &ast::ObjectLit) -> R
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         };
 
@@ -1546,6 +1552,7 @@ pub(super) fn lower_object(ctx: &mut LoweringContext, obj: &ast::ObjectLit) -> R
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     };
     let mut body: Vec<Stmt> = Vec::with_capacity(computed_post_init.len() * 4 + 1);

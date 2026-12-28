@@ -23,12 +23,11 @@ use crate::native_value::{
     BoundsProof, BoundsState, BufferAccessMode, LoweredValue, MaterializationReason, NativeRep,
     SemanticKind,
 };
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
 use super::{
-    array_kind_fact, emit_typed_feedback_register_site, raw_f64_layout_fact,
-    typed_feedback_emission_enabled, FnCtx, PackedF64LoopFact, TypedFeedbackContract,
-    TypedFeedbackKind,
+    FnCtx, PackedF64LoopFact, TypedFeedbackContract, TypedFeedbackKind, array_kind_fact,
+    emit_typed_feedback_register_site, raw_f64_layout_fact, typed_feedback_emission_enabled,
 };
 
 /// Load one generic JavaScript array element through a handle admitted by a
@@ -1365,7 +1364,7 @@ pub(crate) fn lower_record_next(
 }
 #[cfg(test)]
 mod compact_read_tests {
-    use crate::{compile_module, CompileOptions};
+    use crate::{CompileOptions, compile_module};
     use perry_hir::types::Type;
     use perry_hir::{Expr, Function, Module, Param, Stmt};
 
@@ -1385,6 +1384,7 @@ mod compact_read_tests {
                     default: None,
                     decorators: vec![],
                     is_rest: false,
+                    optional: false,
                     arguments_object: None,
                 },
                 Param {
@@ -1395,6 +1395,7 @@ mod compact_read_tests {
                     default: None,
                     decorators: vec![],
                     is_rest: false,
+                    optional: false,
                     arguments_object: None,
                 },
             ],

@@ -36,7 +36,7 @@
 //! [`derive`]. The activation pass and the final pass run the same rules;
 //! the published set is the final pass's.
 
-use crate::model::{prim, BuiltinNs, Key, Model, Native, NodeId, TmplKind, Tok, TokKind, TOP};
+use crate::model::{BuiltinNs, Key, Model, Native, NodeId, TOP, TmplKind, Tok, TokKind, prim};
 use crate::pts::FxHashMap;
 use perry_runtime_manifest::families::{self, FamilySet, RUNTIME_FAMILIES};
 
@@ -597,7 +597,7 @@ fn observe_tok(m: &mut Model, t: Tok, key: Key) {
     let ix = index();
     let holder: std::borrow::Cow<'static, str> = match &m.toks[t as usize] {
         TokKind::Builtin(BuiltinNs::Other | BuiltinNs::GlobalThis) => {
-            return observe_global(m, key)
+            return observe_global(m, key);
         }
         TokKind::Builtin(_) => match m.native_shape(t) {
             Some(shape) => shape.name.into(),
@@ -610,7 +610,7 @@ fn observe_tok(m: &mut Model, t: Tok, key: Key) {
             _ => return,
         },
         TokKind::Func(..) | TokKind::Bound(_) | TokKind::BuiltinFn(_) => {
-            return observe_members(m, &ix.function_proto, key)
+            return observe_members(m, &ix.function_proto, key);
         }
         TokKind::ObjectProto => return observe_members(m, &ix.object_proto, key),
         _ => return,
@@ -1715,7 +1715,7 @@ pub(crate) fn derive_dispatch(g: &crate::r#gen::Gen, cfg: &crate::FactsConfig) -
 /// value of this one).
 fn unknown_value(m: &Model) -> Option<String> {
     let mut labels = std::collections::BTreeMap::<&str, (usize, usize)>::new();
-    for (i, n) in m.nodes.iter().enumerate() {
+    for (i, n) in m.value_holders() {
         if i as u32 != m.top_tok_node && n.pts.contains_tok(TOP) {
             let label = m.labels.get(i).copied().unwrap_or("?");
             labels.entry(label).or_insert((i, 0)).1 += 1;

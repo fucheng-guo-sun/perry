@@ -7,10 +7,13 @@ use perry_hir::native_mode::ir::{
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+#[path = "native_mode/checksum.rs"]
+mod checksum;
 #[path = "native_mode/debug.rs"]
 mod debug;
 #[path = "native_mode/external.rs"]
 mod external;
+mod join;
 
 fn ty(machine: Machine) -> &'static str {
     match machine {
@@ -177,13 +180,26 @@ impl Sanitizer {
     }
 }
 
-/// The IR of the native files of a program.
-pub fn emit(module: &NativeModule, triple: &str) -> String {
-    emit_watched(module, triple, None)
+/// Whether the lowest byte of a number comes first in memory. Perry has no
+/// target with the other order; one that is added is left alone.
+fn is_little_endian(triple: &str) -> bool {
+    let of = ["x86_64", "i686", "aarch64", "arm64", "armv7", "wasm32"];
+    of.iter().any(|name| triple.starts_with(name)) && !triple.starts_with("aarch64_be")
 }
 
-/// [`emit`], with every function the IR defines watched by `sanitizer`.
-pub fn emit_watched(module: &NativeModule, triple: &str, sanitizer: Option<Sanitizer>) -> String {
+/// The IR of the native files of a program.
+pub fn emit(module: &NativeModule, triple: &str) -> String {
+    emit_for(module, triple, None, false)
+}
+
+/// [`emit`], with every function the IR defines watched by `sanitizer`, for a
+/// processor that has the CRC-32C instruction or has none.
+pub fn emit_for(
+    module: &NativeModule,
+    triple: &str,
+    sanitizer: Option<Sanitizer>,
+    has_crc32c: bool,
+) -> String {
     let mut out = format!("target triple = \"{triple}\"\n\n");
     for (index, global) in module.globals.iter().enumerate() {
         let _ = writeln!(
@@ -206,6 +222,7 @@ pub fn emit_watched(module: &NativeModule, triple: &str, sanitizer: Option<Sanit
             c_convention: Convention::of_c(triple),
             convention: Convention::Native,
             has_jsconv,
+            joins_bytes: sanitizer.is_none() && is_little_endian(triple),
             to_int32: false,
             hides_zero: false,
             has_arenas: false,
@@ -230,6 +247,9 @@ pub fn emit_watched(module: &NativeModule, triple: &str, sanitizer: Option<Sanit
     }
     if hides_zero {
         out.push_str(MINUS_ZERO);
+    }
+    if module.has_crc32c {
+        checksum::emit(triple, has_crc32c, &mut out);
     }
     match &module.sites {
         Some(sites) => debug::emit(sites, &mut out),
@@ -328,6 +348,9 @@ fn emit_fields(module: &NativeModule, out: &mut String) {
 const DECLARATIONS: &str = "
 declare i32 @llvm.aarch64.fjcvtzs(double)
 declare i32 @llvm.ctlz.i32(i32, i1)
+declare i16 @llvm.bswap.i16(i16)
+declare i32 @llvm.bswap.i32(i32)
+declare i64 @llvm.bswap.i64(i64)
 declare i64 @llvm.fptosi.sat.i64.f64(double)
 declare double @llvm.fabs.f64(double)
 declare double @llvm.minimum.f64(double, double)
@@ -498,6 +521,8 @@ struct Emitter<'a> {
     /// How the function being written does.
     convention: Convention,
     has_jsconv: bool,
+    /// Neighbouring bytes are read together. A sanitizer names each access.
+    joins_bytes: bool,
     to_int32: bool,
     hides_zero: bool,
     has_arenas: bool,
@@ -745,6 +770,9 @@ impl Emitter<'_> {
     }
 
     fn value(&mut self, value: &Value) -> String {
+        if let Some(joined) = join::joined(value).filter(|_| self.joins_bytes) {
+            return self.joined(joined, value.machine());
+        }
         match value {
             Value::Int(_, value) => value.to_string(),
             Value::Float(value) => double(*value),
@@ -862,6 +890,23 @@ impl Emitter<'_> {
                 self.stmts(before);
                 self.value(value)
             }
+        }
+    }
+
+    /// The bytes of a number in one load.
+    fn joined(&mut self, joined: join::Joined<'_>, to: Machine) -> String {
+        let address = self.value(joined.first);
+        let tag = self.tag(Access::Number(Scalar::U8));
+        let bits = joined.bits;
+        let mut value = self.set(&format!("load i{bits}, ptr {address}, align 1{tag}"));
+        if joined.is_swapped {
+            value = self.set(&format!(
+                "call i{bits} @llvm.bswap.i{bits}(i{bits} {value})"
+            ));
+        }
+        match to.bits() == bits {
+            true => value,
+            false => self.set(&format!("zext i{bits} {value} to {}", ty(to))),
         }
     }
 
@@ -1017,6 +1062,7 @@ impl Emitter<'_> {
                 return self.set(&format!("call noalias nonnull ptr @calloc({texts})"));
             }
             Callee::NewArena => return self.set(&format!("call ptr @perry.new_arena({texts})")),
+            Callee::Crc32c => return self.set(&format!("call i32 @perry.crc32c({texts})")),
             Callee::ArenaAllocate => {
                 return self.set(&format!("call nonnull ptr @perry.arena_allocate({texts})"));
             }
@@ -1451,13 +1497,13 @@ mod tests {
     fn a_sanitizer_watches_what_the_ir_defines_and_nothing_else() {
         let triple = "x86_64-unknown-linux-gnu";
         let plain = emit(&module(true), triple);
-        assert_eq!(emit_watched(&module(true), triple, None), plain);
+        assert_eq!(emit_for(&module(true), triple, None, false), plain);
         assert!(!plain.contains("sanitize"), "{plain}");
         for (sanitizer, attribute) in [
             (Sanitizer::Thread, "sanitize_thread"),
             (Sanitizer::Address, "sanitize_address"),
         ] {
-            let ir = emit_watched(&module(true), triple, Some(sanitizer));
+            let ir = emit_for(&module(true), triple, Some(sanitizer), false);
             let (defined, declared) = attributes(&ir);
             let expected = format!(
                 "attributes #0 = {{ nounwind null_pointer_is_valid \"no-builtin-calloc\" {attribute} }}"

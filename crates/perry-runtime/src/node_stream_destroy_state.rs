@@ -1,13 +1,13 @@
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_get_capture_ptr,
-    js_closure_set_capture_f64, js_closure_set_capture_ptr, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_get_capture_ptr,
+    js_closure_set_capture_f64, js_closure_set_capture_ptr,
 };
 use crate::node_stream::Slot;
 use crate::value::JSValue;
 
 use super::{
-    get_hidden_value, has_truthy_hidden, held_readable_state, hidden_error_key, set_hidden_value,
-    stream_value_from_handle, this_value, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED,
+    TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED, get_hidden_value, has_truthy_hidden,
+    held_readable_state, hidden_error_key, set_hidden_value, stream_value_from_handle, this_value,
 };
 
 /// The tick that starts the flow is queued, and still hands out the buffer of
@@ -155,10 +155,13 @@ fn queue_destroy_events(stream: f64, err: f64, after_end: bool) {
         );
         return;
     }
+    let failed = err.get_nanbox_u64() != TAG_UNDEFINED && err.get_nanbox_u64() != TAG_NULL;
     if super::read_more::read_failed(stream.get_nanbox_f64())
         && super::async_iterator::loop_reads(stream.get_nanbox_f64())
+        || failed && super::async_iterator::left_by_loop(stream.get_nanbox_f64())
     {
-        // Behind the chunk that the loop got from the same `_read`.
+        // Behind the chunk that the loop got from the same `_read`, or what its
+        // own end wakes.
         crate::builtins::js_queue_next_tick(closure as i64);
     } else {
         crate::builtins::js_queue_microtask(closure as i64);

@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::model::{
-    prim, Cons, Key, Model, NodeId, StoreSite, Template, TmplKind, Tok, TokKind, NO_CTX,
+    Cons, Key, Model, NO_CTX, NodeId, StoreSite, Template, TmplKind, Tok, TokKind, prim,
 };
 
 fn arr(m: &mut Model, hole_free: bool) -> Tok {
@@ -65,6 +65,7 @@ fn site(m: &mut Model) -> u32 {
         proto_named: false,
         assign: false,
         copy_define: false,
+        reflect_receiver: false,
         proto_checked: false,
         proto_of: None,
         in_loop: None,
@@ -182,6 +183,7 @@ fn define_index_delete_and_escape_may_leave_a_hole() {
                     key,
                     data: true,
                     reason: r,
+                    en: crate::model::NO_NODE,
                 },
             ),
             "delete" => m.cons(n, Cons::DeleteKey { key, reason: r }),

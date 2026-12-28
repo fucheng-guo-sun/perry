@@ -20,7 +20,7 @@
 //!
 //! `PERRY_FACTS_INT_DEMAND=0` seeds nothing: no node has demand.
 
-use crate::model::{Cons, Model, NodeId, RangeOp, TokKind, NO_NODE};
+use crate::model::{Cons, Model, NO_NODE, NodeId, RangeOp, TokKind};
 
 /// `Model::bind_done`'s tag of a completed argument binding (`bind_args`).
 const BOUND: u32 = u32::MAX - 1;
@@ -264,6 +264,9 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies) {
         }
     }
     while let Some(d) = work.pop() {
+        if m.stopped() {
+            return;
+        }
         for s in preds.of(d) {
             let node = &mut m.nodes[s as usize];
             if !node.int_demand() {

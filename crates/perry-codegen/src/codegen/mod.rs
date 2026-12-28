@@ -44,7 +44,7 @@ use perry_hir::Module as HirModule;
 use crate::module::LlModule;
 use crate::runtime_decls;
 use crate::strings::StringPool;
-use crate::types::{LlvmType, DOUBLE, I32, I64};
+use crate::types::{DOUBLE, I32, I64, LlvmType};
 
 mod class_birth_tables;
 mod class_key_tables;
@@ -53,6 +53,7 @@ mod imported_class_stubs;
 mod method_abi_routes;
 mod method_signature_tables;
 mod module_constants;
+pub use module_constants::platform_number;
 mod typed_clone_sets;
 pub(super) use compile_progress::CompileProgress;
 
@@ -77,6 +78,7 @@ mod closure_captures;
 mod closure_collect;
 mod constructor_contracts;
 mod deferred_namespace;
+pub(crate) mod direct_body;
 #[cfg(test)]
 mod fetch_userland_tests;
 #[cfg(test)]
@@ -88,7 +90,7 @@ pub use constructor_contracts::{ConstructorContracts, ResolvedConstructorContrac
 mod ctor_arity;
 pub(crate) use ctor_arity::imported_parent_ctor;
 pub use ctor_arity::{
-    context_free_ctor_abi, context_free_ctor_param_count, CtorAbi, UNRESOLVED_PARENT_FWD_ARITY,
+    CtorAbi, UNRESOLVED_PARENT_FWD_ARITY, context_free_ctor_abi, context_free_ctor_param_count,
 };
 #[cfg(test)]
 mod buffer_alias_metadata_tests;
@@ -192,9 +194,9 @@ pub(crate) mod static_private_class;
 pub(crate) mod static_prototype;
 pub(crate) mod static_shape_ids;
 pub use static_shape_ids::{
-    assign_sparse_static_shape_ids, assign_static_shape_ids, decode_static_seed,
-    encode_static_seed, take_module_static_seeds, BirthProto, BirthShape, ConstFnBirth,
-    DefinedClassShape, ModuleBirth, ProgramClassShapeIds, TypedMasks, STATIC_SEED_FORMAT,
+    BirthProto, BirthShape, ConstFnBirth, DefinedClassShape, ModuleBirth, ProgramClassShapeIds,
+    STATIC_SEED_FORMAT, TypedMasks, assign_sparse_static_shape_ids, assign_static_shape_ids,
+    decode_static_seed, encode_static_seed, take_module_static_seeds,
 };
 pub(crate) use static_shape_ids::{
     compatible_final_layout_words, compatible_final_layouts, key_may_be_constfn_at,
@@ -211,7 +213,7 @@ pub(crate) fn string_pool_image_pointer(entry: &crate::strings::StringEntry) -> 
 #[cfg(test)]
 pub(crate) use string_pool::class_keys_cell_in;
 pub(crate) use string_pool::{
-    emit_image_record, image_record_symbol, image_record_symbol_of, KEY_MAX_BYTE_LEN,
+    KEY_MAX_BYTE_LEN, emit_image_record, image_record_symbol, image_record_symbol_of,
 };
 pub(crate) mod numeric_remainder;
 #[cfg(test)]
@@ -231,33 +233,34 @@ mod unknown_func_tests;
 pub use closed_targets::copied_frames_named;
 pub(crate) use closure::emit_typed_capture_guard;
 pub(crate) use function::arena_threaded_function_body_name;
+pub use helpers::{TARGET_NAMES, resolve_target_triple, target_os_of};
 pub(crate) use helpers::{
     decide_codegen_units, decide_full_outline_ic, default_target_triple, full_outline_ic_enabled,
     module_callable_count, set_full_outline_ic, write_barriers_enabled,
 };
-pub use helpers::{resolve_target_triple, target_os_of, TARGET_NAMES};
 pub use opts::{
-    cjs_class_ref_key, cjs_class_ref_namespace, imported_append_key, is_nextjs_runtime_module,
-    namespace_member_class_key, namespace_member_func_key, namespace_member_var_key, AppMetadata,
-    CompileOptions, ExportReceiver, ExportedObjectLiteralCapability, FpContractMode, ImportedClass,
-    ImportedObjectLiteral, ImportedObjectLiteralMethod, NamespaceEntry, NamespaceEntryKind,
-    ObjectLiteralMethodCandidate, UnlistedField,
+    AppMetadata, CompileOptions, ExportReceiver, ExportedObjectLiteralCapability, FpContractMode,
+    ImportedClass, ImportedObjectLiteral, ImportedObjectLiteralMethod, NamespaceEntry,
+    NamespaceEntryKind, ObjectLiteralMethodCandidate, UnlistedField, cjs_class_ref_key,
+    cjs_class_ref_namespace, imported_append_key, is_nextjs_runtime_module,
+    namespace_member_class_key, namespace_member_func_key, namespace_member_var_key,
 };
 pub(crate) use opts::{CrossModuleCtx, ImportedCtor, PerformanceClock, StdioUnlinked};
 pub(crate) use param_guard::scalar_descriptor_rep;
 pub(crate) use spec_abi::{
-    is_spec_entry, spec_abi_enabled, spec_entry_name, spec_function_name, SpecDispatch, SpecFnPlan,
+    SpecDispatch, SpecFnPlan, is_spec_entry, spec_abi_enabled, spec_entry_name, spec_function_name,
 };
 pub(crate) use typed_abi::{
-    emit_typed_arg_guard, emit_typed_arg_to_raw, emit_typed_f64_guard, emit_typed_i1_guard,
-    emit_typed_i32_plain_guard_and_raw, emit_typed_string_guard, generic_closure_body_name,
-    generic_function_body_name, generic_method_body_name, nonnegative_index_fast_array_method_name,
+    TypedParamRep, TypedReceiverMethodInfo, emit_typed_arg_guard, emit_typed_arg_to_raw,
+    emit_typed_f64_guard, emit_typed_i1_guard, emit_typed_i32_plain_guard_and_raw,
+    emit_typed_string_guard, generic_closure_body_name, generic_function_body_name,
+    generic_method_body_name, nonnegative_index_fast_array_method_name,
     nonnegative_index_fast_array_params, nonnegative_index_method_name,
     typed_arg_is_guard_candidate, typed_f64_closure_name, typed_f64_function_name,
     typed_f64_method_name, typed_f64_receiver_method_name, typed_i1_closure_name,
     typed_i1_function_name, typed_i1_method_name, typed_i32_closure_name, typed_i32_function_name,
     typed_i32_method_name, typed_param_reps_match_args, typed_string_closure_name,
-    typed_string_function_name, typed_string_method_name, TypedParamRep, TypedReceiverMethodInfo,
+    typed_string_function_name, typed_string_method_name,
 };
 
 use artifact_context::ModuleArtifactsCtx;
@@ -275,13 +278,6 @@ use helpers::{
 // module-wide pre-walk passes that consumed them moved into the
 // `boxed_locals` / `closure_collect` / `module_globals_emit` siblings, which
 // import them directly; the trunk no longer references them.
-
-pub(super) fn spec_function_length(params: &[perry_hir::Param]) -> usize {
-    params
-        .iter()
-        .take_while(|p| !p.is_rest && p.default.is_none())
-        .count()
-}
 
 pub(crate) fn static_method_registry_key(method_name: &str) -> String {
     format!("__perry_static__{}", method_name)
@@ -577,30 +573,9 @@ fn lower_module(
         }
     }
 
-    // Enum lookup table for `Expr::EnumMember`. Each (enum_name,
-    // member_name) maps to its EnumValue, which the codegen lowers
-    // to either a numeric or string constant. Built once here.
-    let mut enum_table: HashMap<(String, String), perry_hir::EnumValue> = hir
-        .enums
-        .iter()
-        .flat_map(|e| {
-            e.members
-                .iter()
-                .map(move |m| ((e.name.clone(), m.name.clone()), m.value.clone()))
-        })
-        .collect();
-
-    // ── Phase F: merge imported cross-module definitions ──────────
-    //
-    // Imported enums: add their members to the enum_table so
-    // `Expr::EnumMember` can resolve them in this module.
-    for (enum_name, members) in &opts.imported_enums {
-        for (member_name, value) in members {
-            enum_table
-                .entry((enum_name.clone(), member_name.clone()))
-                .or_insert_with(|| value.clone());
-        }
-    }
+    // Enum lookup table for `Expr::EnumMember`, which codegen lowers to a
+    // numeric or string constant: the module's own enums and the imported.
+    let enum_table = crate::EnumTable::new(&hir.enums, std::mem::take(&mut opts.imported_enums));
 
     let imported_class_stubs::ImportedClassStubs {
         imported_class_stubs,
@@ -2224,7 +2199,7 @@ fn lower_module(
 }
 
 mod emit_lowered;
-use emit_lowered::{emit_lowered_module, EmissionOptions, LoweredModule};
+use emit_lowered::{EmissionOptions, LoweredModule, emit_lowered_module};
 
 #[cfg(test)]
 mod memory_ownership_tests;

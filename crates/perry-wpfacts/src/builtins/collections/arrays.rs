@@ -3,12 +3,12 @@
 use super::calls::{
     cb_call, cb_call_read, maybe_absent, recv_call, shared_result_to_prim, to_prim,
 };
-use super::iteration::{entry_pairs, iter_over, WK_CONCAT_SPREADABLE, WK_ITERATOR};
+use super::iteration::{WK_CONCAT_SPREADABLE, WK_ITERATOR, entry_pairs, iter_over};
 use super::species::species_from;
 use crate::builtins::effects;
 use crate::builtins::*;
-use crate::model::{ArgList, CallSite, RecordOf, NO_NODE};
-use crate::solve::{index_copy_sabotage, ConcatItem, IndexCopySrc};
+use crate::model::{ArgList, CallSite, NO_NODE, RecordOf};
+use crate::solve::{ConcatItem, IndexCopySrc, index_copy_sabotage};
 
 /// What iterating `t` yields: each index below the length, `undefined` at
 /// a hole (`Model::hole`), and at any index of an array-like (ArrayIterator
@@ -82,24 +82,53 @@ fn non_array_this(m: &mut Model, t: Tok, name: &str, call: CallId) {
         }
     };
     if name == "toString" {
-        let ja = m.atom("join");
-        let jc = recv_call(m, call, ja, ThisArg::Tok(t), 0, recv, move |m, tg, jc| {
-            let f = m.node_l("array-like-join");
-            m.cons(
-                tg,
-                Cons::Load {
-                    key: Key::Named(ja),
-                    dst: f,
-                    region: m.thrown,
-                },
-            );
-            m.tostring_join_calls.insert(jc);
-            m.cons(f, Cons::Call { call: jc });
-        });
-        let r = m.calls[jc as usize].ret;
-        let ret = m.calls[call as usize].ret;
-        m.edge(r, ret);
+        let f = m.node_l("array-like-join");
+        let key = Key::Named(m.atom("join"));
+        let region = m.thrown;
+        m.cons(
+            recv,
+            Cons::Load {
+                key,
+                dst: f,
+                region,
+            },
+        );
+        invoke_join(m, t, f, call);
     }
+}
+
+/// The Invoke of `join` that `Array.prototype.toString` (ECMA-262 23.1.3.36)
+/// makes on its receiver `t` while it runs for `call`: `join` holds what
+/// Get(t, "join") gives. A value that is not callable is no throw there
+/// (`Model::tostring_join_calls`).
+fn invoke_join(m: &mut Model, t: Tok, join: NodeId, call: CallId) {
+    let ja = m.atom("join");
+    let jc = recv_call(m, call, ja, ThisArg::Tok(t), 0, join, |m, tg, jc| {
+        m.tostring_join_calls.insert(jc);
+        m.cons(tg, Cons::Call { call: jc });
+    });
+    let r = m.calls[jc as usize].ret;
+    let ret = m.calls[call as usize].ret;
+    m.edge(r, ret);
+}
+
+/// The program's functions `Array.prototype.toString` finds under `join` on
+/// array `t` (Get(array, "join"), 23.1.3.36 step 2): its own fields, an
+/// accessor's result, and its program prototypes'. The built-in `join` is not
+/// among them: its effects are `array_method_at`'s own, and the runtime
+/// refuses to replace it (`locked_chain_read`). One node per array.
+fn program_join(m: &mut Model, t: Tok) -> NodeId {
+    if let Some(&n) = m.array_program_join.get(&t) {
+        return n;
+    }
+    let n = m.per_token_nodes(|m| {
+        let n = m.node_l("array-program-join");
+        let join = m.atom("join");
+        m.load_program_key(t, join, n);
+        n
+    });
+    m.array_program_join.insert(t, n);
+    n
 }
 
 /// The call-free part of `non_array_this` for (`t`, `name`): the index
@@ -918,6 +947,10 @@ fn array_method_at(
                 },
             );
             implicit_args(m, call, "join separator", Protocol::ToPrimitive);
+            if array_chain(m, t) {
+                let join = program_join(m, t);
+                invoke_join(m, t, join, call);
+            }
             ret_prim(m, call, prim::STR);
         }
         Some("keys") => {

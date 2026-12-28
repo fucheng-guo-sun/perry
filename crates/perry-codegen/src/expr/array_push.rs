@@ -51,10 +51,10 @@
 //! may have rebound the binding an unconditional store lands on the wrong array
 //! ([`PushReceiverHome::IfStillBound`]).
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use perry_hir::Expr;
 
-use super::array_push_own::{method_tiers_enabled, push_entry, OwnPushJoin};
+use super::array_push_own::{OwnPushJoin, method_tiers_enabled, push_entry};
 use crate::block::LlBlock;
 use crate::nanbox::double_literal;
 use crate::native_value::{
@@ -63,16 +63,15 @@ use crate::native_value::{
 };
 use crate::rooting::{self, Repr};
 use crate::type_analysis::is_numeric_expr;
-use crate::types::{DOUBLE, I1, I16, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I16, I32, I64};
 
 use super::{
-    array_store_needs_layout_note, array_store_needs_write_barrier,
-    emit_array_numeric_write_note_on_block, emit_layout_note_slot_on_block,
-    emit_may_carry_heap_pointer_check, emit_root_nanbox_store_on_block,
-    emit_typed_feedback_register_site, emit_write_barrier_slot_generation_tested,
-    expr_has_numeric_pointer_free_array_layout, lower_expr, lower_expr_native,
-    nanbox_pointer_inline, raw_f64_layout_fact, unbox_to_i64, FnCtx, TypedFeedbackContract,
-    TypedFeedbackKind,
+    FnCtx, TypedFeedbackContract, TypedFeedbackKind, array_store_needs_layout_note,
+    array_store_needs_write_barrier, emit_array_numeric_write_note_on_block,
+    emit_layout_note_slot_on_block, emit_may_carry_heap_pointer_check,
+    emit_root_nanbox_store_on_block, emit_typed_feedback_register_site,
+    emit_write_barrier_slot_generation_tested, expr_has_numeric_pointer_free_array_layout,
+    lower_expr, lower_expr_native, nanbox_pointer_inline, raw_f64_layout_fact, unbox_to_i64,
 };
 
 /// Runtime entry the inline push tier calls when only room failed: grows the
@@ -236,6 +235,7 @@ fn emit_dynamic_pointer_push_bookkeeping(
         let blk = ctx.block();
         let top16 = blk.lshr(I64, &value_bits, "48");
         let is_object_pointer = blk.icmp_eq(I64, &top16, crate::nanbox::POINTER_TAG_TOP16_I64);
+        // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
         let is_heap_string = blk.icmp_eq(I64, &top16, crate::nanbox::STRING_TAG_TOP16_I64);
         let payload = blk.and(I64, &value_bits, crate::nanbox::POINTER_MASK_I64);
         let payload_valid = blk.icmp_uge(I64, &payload, "4096");

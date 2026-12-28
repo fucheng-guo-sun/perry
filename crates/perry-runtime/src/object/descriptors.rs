@@ -73,6 +73,10 @@ fn property_name_array_index(name: &str) -> Option<u32> {
 }
 
 pub(crate) fn sort_property_names_ecma(names: &mut Vec<String>) {
+    let may_be_index = |name: &String| name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    if !names.iter().any(may_be_index) {
+        return;
+    }
     let mut indexed = Vec::new();
     let mut rest = Vec::new();
     for name in names.drain(..) {
@@ -124,18 +128,9 @@ fn boxed_string_payload(value: f64) -> Option<f64> {
     crate::builtins::boxed_primitive_payload(value).map(|(_, payload)| payload)
 }
 
-pub(crate) unsafe fn string_value_utf16_len(str_value: f64) -> Option<u32> {
-    let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    let (ptr, blen) = crate::string::str_bytes_from_jsvalue(str_value, &mut scratch)?;
-    if ptr.is_null() {
-        return Some(0);
-    }
-    Some(crate::string::compute_utf16_len(ptr, blen))
-}
-
 unsafe fn boxed_string_own_property_names(obj_value: f64, str_value: f64) -> f64 {
     let mut names: Vec<String> = Vec::new();
-    let utf16_len = string_value_utf16_len(str_value).unwrap_or(0);
+    let utf16_len = crate::value::string_value_utf16_len(str_value).unwrap_or(0);
     for i in 0..utf16_len {
         names.push(i.to_string());
     }
@@ -610,7 +605,11 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                 let method_name = match String::from_utf8(method_name_bytes.clone()) {
                     Ok(name) => name,
                     Err(_) => {
-                        return class_ref_wtf8_own_property(obj_value, class_id, &method_name_bytes)
+                        return class_ref_wtf8_own_property(
+                            obj_value,
+                            class_id,
+                            &method_name_bytes,
+                        );
                     }
                 };
                 if super::class_registry::class_static_key_deleted(class_id, &method_name) {
@@ -1381,6 +1380,8 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                     names.push(key);
                 }
             }
+            // An added array index precedes the builtin slots of an Error.
+            sort_property_names_ecma(&mut names);
             return names_array(&names);
         }
         if let Some(class_id) = class_ref_id(obj_value) {

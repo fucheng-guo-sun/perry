@@ -27,7 +27,7 @@ impl Model {
         }
         p.at = (n, wt, phase);
         if wt >= p.next_curve {
-            p.next_curve = (wt / WorkProfile::STEP + 1) * WorkProfile::STEP;
+            p.next_curve = (wt / WorkProfile::step() + 1) * WorkProfile::step();
             let cons: usize = self.nodes.iter().map(|n| n.cons.len()).sum();
             let succ: usize = self.nodes.iter().map(|n| n.succ.len()).sum();
             let stored_entries = self
@@ -63,7 +63,11 @@ impl Model {
         let in_pops: u64 = p.node.iter().sum();
         eprintln!(
             "perry: wpfacts work total={} in pops={in_pops} phases={ph:?} steps pop-charge={} fast-copy={} copy={} copy-extra={}",
-            self.work_total(), p.step[0], p.step[1], p.step[2], p.step[3]
+            self.work_total(),
+            p.step[0],
+            p.step[1],
+            p.step[2],
+            p.step[3]
         );
         let [sites, shaped, no_ctor] = self.key_shape_census;
         eprintln!(
@@ -81,6 +85,11 @@ impl Model {
         eprintln!(
             "perry: wpfacts subset memo learnt={learnt} hits={hits} emptied={emptied} most={most} bytes<={}",
             most.next_power_of_two().max(4) * 8 / 7 * 17
+        );
+        let [learnt, hits, emptied, most, at_pops] = self.sets.offered_stats;
+        eprintln!(
+            "perry: wpfacts offered memo learnt={learnt} hits={hits} at_pops={at_pops} emptied={emptied} most={most} bytes<={}",
+            (most * 8 / 7).next_power_of_two().max(4) * 17
         );
         let mut natives: Vec<_> = p.natives.iter().collect();
         natives.sort_by(|a, b| a.0.cmp(b.0));
@@ -114,7 +123,7 @@ impl Model {
             }
         }
         let mut ks: Vec<_> = p.kind.iter().collect();
-        ks.sort_by(|a, b| (b.1 .1 + b.1 .3).cmp(&(a.1 .1 + a.1 .3)));
+        ks.sort_by(|a, b| (b.1.1 + b.1.3).cmp(&(a.1.1 + a.1.3)));
         for (k, (n, w, rn, rw)) in ks.iter().take(25) {
             eprintln!(
                 "perry: wpfacts kindwork {k} applies={n} work={w} attach={rn} attachwork={rw}"

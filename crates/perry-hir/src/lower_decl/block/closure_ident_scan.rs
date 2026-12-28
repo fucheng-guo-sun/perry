@@ -40,7 +40,7 @@
 
 use std::collections::HashSet;
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{noop_visit_type, Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
 /// What a direct `eval(..)` adds to the collected names, in a closure or not
 /// (the eval itself can create the closure that reads a class): no identifier
@@ -360,7 +360,7 @@ fn body_declared_names(body: &[ast::Stmt], out: &mut HashSet<String>) {
     }
 }
 
-pub(super) fn cic_stmt(s: &ast::Stmt, in_cl: bool, out: &mut HashSet<String>) {
+pub(crate) fn cic_stmt(s: &ast::Stmt, in_cl: bool, out: &mut HashSet<String>) {
     s.visit_with(&mut ClosureRefs {
         in_cl,
         targets: false,
@@ -408,6 +408,18 @@ pub(super) fn cic_expr(e: &ast::Expr, in_cl: bool, out: &mut HashSet<String>) {
 pub(super) fn cic_pat(p: &ast::Pat, out: &mut HashSet<String>) {
     p.visit_with(&mut ClosureRefs {
         in_cl: false,
+        targets: false,
+        hidden_members: false,
+        own: Vec::new(),
+        shadowing: true,
+        out,
+    });
+}
+
+/// Every name `e` reads, now or in a closure it creates.
+pub(super) fn expr_reads(e: &ast::Expr, out: &mut HashSet<String>) {
+    e.visit_with(&mut ClosureRefs {
+        in_cl: true,
         targets: false,
         hidden_members: false,
         own: Vec::new(),

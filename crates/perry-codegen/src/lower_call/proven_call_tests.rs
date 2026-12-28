@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use crate::codegen::{ElisionFacts, FactsBody, ProgramFactsView};
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::{Expr, Module, Stmt};
 
 fn lower(src: &str) -> Module {
@@ -468,4 +468,86 @@ fn a_source_is_tested_again_only_after_an_operand_that_can_collect() {
     assert_eq!(tests("__counted("), 1, "{ir}");
     assert_eq!(tests("__own$this("), 1, "{ir}");
     assert_eq!(tests("__made("), 2, "{ir}");
+}
+
+const SPREAD: &str = r#"
+    const add = (x: number, y: number) => x + y;
+    function call(g: (x: number, y: number) => number, list: any) { return g(...list); }
+    function counted(g: (x: number, y: number) => number, list: any) {
+        let i = 0;
+        try { return g(...list, i++); } catch { return i; }
+    }
+    console.log(call(add, [1, 2]), counted(add, 5));
+"#;
+
+#[test]
+fn a_proven_one_body_spread_call_is_a_direct_call() {
+    let m = lower(SPREAD);
+    let add = FactsBody {
+        func_id: closure_id(&m, "add"),
+        closure: true,
+        params: 2,
+    };
+    for name in ["call", "counted"] {
+        let without = ir(&m, ElisionFacts::default());
+        assert!(
+            body(&without, name).contains("@js_closure_call_apply_with_spread"),
+            "{without}"
+        );
+        let with = ir(&m, facts_for(param_id(&m, name, 0), vec![add.clone()]));
+        let with = body(&with, name);
+        // Inside a `try` the call is an `invoke`.
+        assert!(with.contains(" double @perry_closure_"), "{with}");
+        assert!(with.contains("\nsdispatch.stack."), "{with}");
+        // A refused source that is the last operand is read in place by the
+        // call of the function object. `i++` waits for the iteration of a
+        // refused source, in the vector form.
+        let waits = name == "counted";
+        let apply = "@js_closure_call_apply_with_spread";
+        assert_eq!(with.contains("\nsdispatch.refused."), waits, "{with}");
+        assert_eq!(with.contains("@js_array_spread_append("), waits, "{with}");
+        assert_eq!(with.matches(apply).count(), usize::from(!waits), "{with}");
+    }
+}
+
+const SPREAD_ALIAS: &str = r#"
+    function two(a: any, b: any) { return a; }
+    function plain(list: any, value: any) { const h = two; return h(...list, value); }
+    console.log(plain([1], 2));
+"#;
+
+#[test]
+fn a_spread_call_of_a_local_bound_to_a_function_is_the_call_of_the_function() {
+    let ir = ir(&lower(SPREAD_ALIAS), ElisionFacts::default());
+    let body = body(&ir, "plain");
+    assert!(
+        !body.contains("@js_closure_call_apply_with_spread"),
+        "{body}"
+    );
+    assert!(body.contains("sdispatch.stack"), "{body}");
+}
+
+/// The reads of a variable that throw while its declaration has not run.
+fn throwing_reads(statements: &str) -> usize {
+    let src = format!(
+        "function add(a: any, b: any) {{ return a; }}\n\
+         function test(op: number, list: any) {{ {statements} }}\n\
+         console.log(test(1, [1, 2]));\n"
+    );
+    ir(&lower(&src), ElisionFacts::default())
+        .lines()
+        .filter(|l| l.contains(" call ") && l.contains("@js_throw_reference_error_tdz("))
+        .count()
+}
+
+#[test]
+fn a_call_of_a_function_alias_reads_it_only_where_the_read_can_throw() {
+    for call in ["f(1, 2)", "f(...list)", "f`a${1}`"] {
+        let skipped = format!(
+            "switch (op) {{ case 0: const f: any = add; return 0; default: return {call}; }}"
+        );
+        assert!(throwing_reads(&skipped) > 0, "{call}");
+        let declared = format!("const f: any = add; return {call};");
+        assert_eq!(throwing_reads(&declared), 0, "{call}");
+    }
 }

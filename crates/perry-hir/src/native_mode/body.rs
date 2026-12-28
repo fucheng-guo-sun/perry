@@ -8,15 +8,16 @@ use swc_common::{BytePos, Span};
 
 use super::class::{self, Members, Source};
 use super::debug::Sites;
+use super::expr::known;
 use super::ir::{self, Callee, JumpId, Machine, NativeModule, Scalar, Value};
 use super::library::Library;
 use super::number::{self, Kind, Range, Typed};
 use super::sum::Sums;
-use super::{is_memory_package, DeclaredVariables};
+use super::{DeclaredVariables, is_memory_package};
+use crate::ImportSpecifier;
 use crate::ir as hir;
 use crate::lower_bail;
 use crate::types::{FuncId, LocalId, Type};
-use crate::ImportSpecifier;
 
 /// The one position a node keeps, as a span an error can carry.
 pub(super) fn position(at: u32) -> Span {
@@ -67,6 +68,8 @@ pub type FileError = (usize, anyhow::Error);
 /// What all native files of a program share.
 #[derive(Default)]
 pub(super) struct Program {
+    /// The value of `__platform__`.
+    platform: u32,
     pub structs: Vec<ir::Struct>,
     pub members: Members,
     /// For each class: a new object is all zero bytes.
@@ -76,6 +79,7 @@ pub(super) struct Program {
     pub sites: RefCell<Sites>,
     /// Some function starts a thread or waits for one.
     pub has_threads: Cell<bool>,
+    pub has_crc32c: Cell<bool>,
     globals: Vec<ir::Global>,
     /// The C functions the files declare, and for each parameter whether its
     /// type has `null`.
@@ -247,16 +251,20 @@ pub fn entries(sources: &[SourceFile<'_>]) -> std::result::Result<Vec<Entry>, Fi
 
 /// The typed form of a program's native files, or the first thing in them
 /// that has none. In a `library` only the exported functions of its entry
-/// file are left for others to call.
+/// file are left for others to call. `platform` is the value of `__platform__`.
 pub fn lower_program(
     sources: &[SourceFile<'_>],
     library: Option<&Library<'_>>,
+    platform: u32,
 ) -> std::result::Result<NativeModule, FileError> {
     let no_variables = DeclaredVariables::new();
     let imports: Vec<_> = (0..sources.len())
         .map(|at| native_imports(sources, at))
         .collect();
-    let mut program = Program::default();
+    let mut program = Program {
+        platform,
+        ..Program::default()
+    };
     let mut files = open_files(sources, &imports, &no_variables);
     for (at, source) in sources.iter().enumerate() {
         let structs =
@@ -379,6 +387,7 @@ pub fn lower_program(
             .any(|source| source.place.is_some())
             .then(|| program.sites.take().names),
         has_threads: program.has_threads.get(),
+        has_crc32c: program.has_crc32c.get(),
         externals: program.externals.into_iter().map(|c| c.0).collect(),
         structs: program.structs,
         globals: program.globals,
@@ -521,6 +530,16 @@ impl<'a> File<'a> {
 
     fn lower_globals(&mut self, module: &hir::Module, program: &mut Program) -> Result<()> {
         for stmt in &module.init {
+            // It has no value of its own, or `undefined` in its place if a
+            // function may run before the declaration.
+            if let hir::Stmt::Let { id, name, init, .. } = stmt {
+                let has_value = !matches!(init, None | Some(hir::Expr::Undefined));
+                if name == super::PLATFORM && !has_value {
+                    let platform = Typed::whole(program.platform as i128);
+                    self.globals.insert(*id, Global::Constant(platform));
+                    continue;
+                }
+            }
             let hir::Stmt::Let {
                 id,
                 name,
@@ -655,6 +674,9 @@ pub(super) struct Body<'a> {
     next_jump: JumpId,
     /// The source position of the last node that had one.
     pub at: u32,
+    /// Constants that are a bigint made a number, as the integer from before
+    /// the rounding.
+    pub whole: HashMap<LocalId, Typed>,
     /// Locals `using` can release.
     disposable: HashSet<LocalId>,
     /// What the open `using` declarations release, the last one first.
@@ -686,6 +708,7 @@ impl<'a> Body<'a> {
             sums: Sums::default(),
             next_jump: 0,
             at,
+            whole: HashMap::new(),
             disposable: HashSet::new(),
             releases: Vec::new(),
         }
@@ -716,6 +739,7 @@ impl<'a> Body<'a> {
         self.pass += 1;
         self.has_changed = false;
         self.facts.clear();
+        self.whole.clear();
         self.slots.clear();
         self.locals.clear();
         self.sums.start_pass();
@@ -778,6 +802,10 @@ impl<'a> Body<'a> {
         if self.pass > 3 {
             new = match new {
                 Kind::Int(_) if self.pass > MAX_PASSES => Kind::Float,
+                // A counter stays below 2^53, where no other number rounds to it.
+                Kind::Int(range) if range.is_in(Range::UNIQUE) => {
+                    Kind::Int(range.widen(Range::UNIQUE))
+                }
                 Kind::Int(range) => Kind::Int(range.widen(Range::EXACT)),
                 Kind::Big(range) => Kind::Big(range.widen(Range::I64.join(Range::U64))),
                 other => other,
@@ -842,6 +870,7 @@ impl<'a> Body<'a> {
                 id,
                 name,
                 ty,
+                mutable,
                 init,
                 byte_offset,
                 ..
@@ -867,6 +896,7 @@ impl<'a> Body<'a> {
                     None | Some(hir::Expr::Undefined) => {
                         self.facts.remove(id);
                     }
+                    Some(init) if !mutable && self.set_rounded(*id, init, out)? => {}
                     Some(init) => {
                         self.assign(*id, init, out)?;
                     }
@@ -940,6 +970,16 @@ impl<'a> Body<'a> {
                     return self.block(labels, std::slice::from_ref(stmt), out);
                 }
                 let test = self.condition(condition)?;
+                // What a constant rules out is not part of the program: a C
+                // function called only there is not needed.
+                if let Some(is_true) = known(&test) {
+                    self.narrow(condition, is_true)?;
+                    return match (is_true, else_branch) {
+                        (true, _) => self.stmts(then_branch, out),
+                        (false, Some(other)) => self.stmts(other, out),
+                        (false, None) => Ok(true),
+                    };
+                }
                 let before = self.facts.clone();
                 self.narrow(condition, true)?;
                 let mut then = Vec::new();

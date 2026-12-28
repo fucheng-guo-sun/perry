@@ -5,11 +5,11 @@
 
 use crate::ir::*;
 use crate::lower::{
-    lower_expr, private_storage_property, wrap_private_guard, LoweringContext, PRIV_OP_READ,
+    LoweringContext, PRIV_OP_READ, lower_expr, private_storage_property, wrap_private_guard,
 };
 use crate::lower_types::*;
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
@@ -461,8 +461,13 @@ fn generate_param_destructuring_stmts(
     }
 }
 
-/// The bindings each destructured parameter makes, by the parameter's id.
-pub(crate) type DestructuredParams = Vec<(LocalId, Vec<Stmt>)>;
+pub(crate) struct DestructuredParams {
+    /// The names an earlier default reads: boxes to allocate first.
+    pub(crate) forward: Vec<LocalId>,
+    /// The bindings a parameter makes, by the parameter's id: those of its
+    /// pattern, or the plain parameter itself when it is in `forward`.
+    pub(crate) bindings: Vec<(LocalId, Vec<Stmt>)>,
+}
 
 /// Lower the default and the pattern of each parameter, in parameter order: a
 /// default reads the names of the patterns before it (10.2.11, one
@@ -475,15 +480,39 @@ pub(crate) fn lower_param_bindings<'a>(
     params: &mut [Param],
     pats: impl IntoIterator<Item = &'a ast::Pat>,
 ) -> Result<DestructuredParams> {
-    let mut destructured = Vec::new();
+    let pats: Vec<&ast::Pat> = pats.into_iter().collect();
+    let forward = crate::lower_decl::pre_register_forward_params(ctx, &pats);
+    // A store by a default can run before the name is bound.
+    ctx.switch_case_tdz_ids.extend(&forward);
+    let mut bindings = Vec::new();
     for (param, pat) in params.iter_mut().zip(pats) {
+        param.optional = matches!(pat, ast::Pat::Ident(ident) if ident.optional);
         param.default = get_param_default(ctx, pat)?;
+        if forward.contains(&param.id) {
+            // The argument arrives in a local of its own, and the binding
+            // leaves its dead zone when it receives the value.
+            let argument = ctx.fresh_local();
+            let binding = Stmt::Let {
+                lexical: true,
+                byte_offset: param.byte_offset,
+                id: std::mem::replace(&mut param.id, argument),
+                name: param.name.clone(),
+                ty: param.ty.clone(),
+                mutable: true,
+                init: Some(Expr::LocalGet(argument)),
+            };
+            bindings.push((argument, vec![binding]));
+            continue;
+        }
         let stmts = generate_param_destructuring_stmts(ctx, pat, param.id)?;
         if !stmts.is_empty() {
-            destructured.push((param.id, stmts));
+            bindings.push((param.id, stmts));
         }
     }
-    Ok(destructured)
+    for id in &forward {
+        ctx.switch_case_tdz_ids.remove(id);
+    }
+    Ok(DestructuredParams { forward, bindings })
 }
 
 /// Check if a pattern is a destructuring pattern (array or object)

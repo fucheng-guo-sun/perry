@@ -6,9 +6,9 @@
 //! receiver is `LocalGet(id)` or `This`; HIR property sets carry no source
 //! offset, so the binding (not the site) is the key.
 
-use crate::model::{Model, NodeId, TmplId, TmplKind, Tok, TokKind, TOP};
-use crate::pts::{FxHashMap, FxHashSet};
 use crate::r#gen::Gen;
+use crate::model::{Model, NodeId, TOP, TmplId, TmplKind, Tok, TokKind};
+use crate::pts::{FxHashMap, FxHashSet};
 
 /// `PERRY_FACTS_INSTANCE_NODES=0`: a binding's facts are read off its
 /// shared node alone (`BindingNodes`), as before the join.
@@ -1084,7 +1084,8 @@ fn element_read(
         let TokKind::Obj(tm, _) = m.toks[t as usize] else {
             return None;
         };
-        if owner_metadata_written(m, tm) {
+        // Past the end, and at a hole, the read goes up the chain.
+        if owner_metadata_written(m, tm) || !m.birth_proto_kept(t) {
             return None;
         }
     }
@@ -1345,6 +1346,7 @@ pub(crate) fn arr_rep_beside(m: &Model, nodes: &[NodeId], ignored: u16) -> Optio
             if m.foreign.contains_key(&tm)
                 || m.is_escaped(t)
                 || m.hard.contains_key(&t)
+                || !m.birth_proto_kept(t)
                 || owner_metadata_written(m, tm)
             {
                 return None;
@@ -1495,11 +1497,7 @@ pub(crate) fn number_rep_of_nodes(m: &Model, nodes: &[NodeId]) -> Rep {
         && !range.is_empty()
         && range.lo >= i64::from(i32::MIN)
         && range.hi <= i64::from(i32::MAX);
-    if int32 && demand {
-        Rep::I32
-    } else {
-        Rep::F64
-    }
+    if int32 && demand { Rep::I32 } else { Rep::F64 }
 }
 
 /// The representation the facts give: F64 for a binding of only Numbers,

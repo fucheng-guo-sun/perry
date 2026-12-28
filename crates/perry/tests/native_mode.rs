@@ -155,6 +155,87 @@ console.log(any(-0, 2), any(0, -2), any(6, 2), any(1, 0), any(-1, 0), any(NaN, 1
 }
 
 #[test]
+fn a_bigint_made_a_number_compares_as_that_number() {
+    let native = format!(
+        "{HEADER}
+        export function count(n: i64): u32 {{
+          let c: u32 = 0
+          const end = Number(n)
+          for (let i = 0; i < end; i++) c++
+          for (let i = 0; i < Number(n); i++) c++
+          for (let i = 10; i >= end; i--) c++
+          return c
+        }}
+        export function countWide(n: u64): u32 {{
+          let c: u32 = 0
+          const end = Number(n)
+          for (let i = 0; i <= end; i++) {{ c++; if (i === 20) break }}
+          for (let i = 0; Number(n) !== i; i++) {{ c++; if (i === 20) break }}
+          return c
+        }}
+        export function signs(a: i64, b: i64, x: number): u32 {{
+          const l = Number(a), r = Number(b)
+          let bits: u32 = 0
+          if (l === r) bits += 1
+          if (l < r) bits += 2
+          if (Number(a) <= x) bits += 4
+          if (l === x) bits += 8
+          if (l === 9007199254740992) bits += 16
+          if (l + 1 === r) bits += 32
+          if (a === b) bits += 64
+          if (l > 9007199254740991) bits += 128
+          return bits
+        }}"
+    );
+    let main = "import { count, countWide, signs } from \"./native.ts\"
+      const near = 9007199254740992n
+      console.log([-3n, 0n, 1n, 7n, 10n].map(count).join())
+      console.log([0n, 5n, 19n, near + 1n, 18446744073709551615n].map(countWide).join())
+      const all = [-near - 1n, -near, -1n, 0n, near - 1n, near, near + 1n, near + 2n, 9223372036854775807n]
+      for (const a of all) {
+        console.log(all.map((b) => signs(a, b, Number(near))).join() + \" \" + signs(a, a, NaN))
+      }";
+    let near = 1i64 << 53;
+    let all = [
+        -near - 1,
+        -near,
+        -1,
+        0,
+        near - 1,
+        near,
+        near + 1,
+        near + 2,
+        i64::MAX,
+    ];
+    let signs = |a: i64, b: i64, x: f64| {
+        let (l, r) = (a as f64, b as f64);
+        let tests = [
+            l == r,
+            l < r,
+            l <= x,
+            l == x,
+            l == 9007199254740992.0,
+            l + 1.0 == r,
+            a == b,
+            l > 9007199254740991.0,
+        ];
+        tests
+            .iter()
+            .rev()
+            .fold(0, |bits, test| bits * 2 + *test as u32)
+    };
+    let mut expected = "14,11,12,18,21\n1,11,39,42,42\n".to_string();
+    for a in all {
+        let row: Vec<String> = all
+            .iter()
+            .map(|b| signs(a, *b, near as f64).to_string())
+            .collect();
+        expected += &format!("{} {}\n", row.join(","), signs(a, a, f64::NAN));
+    }
+    assert_eq!(run(&[("native.ts", &native), ("main.ts", main)]), expected);
+}
+
+#[test]
 fn objects_live_in_memory_of_their_own() {
     let native = r#""use native"
 import { free, type u8, type u32, type u64, type i64 } from "@perryts/native"
@@ -550,6 +631,93 @@ console.log(plain(a), a.join())
         copyWithin 808 8,2,8,4,5,6,7,8 0,5,6,8,0\n\
         11 3,3,3,3,3,3,3,3\n";
     assert_eq!(output, expected);
+}
+
+const CHECKSUM: &str = "\"use native\"
+import { alloc, crc32c, free, u8, type u32 } from \"@perryts/native\"
+export function f(from: u32, to: u32): u32 {
+  const bytes = alloc(u8, 9)
+  for (let i = 0; i < 9; i++) bytes[i] = 49 + i
+  if (from === 4) free(bytes)
+  const crc = crc32c(0, bytes, from, to)
+  if (from !== 4) free(bytes)
+  return crc
+}
+";
+const CHECKSUM_MAIN: &str = "import { f } from \"./native.ts\"
+const [from, to] = process.argv.slice(2)
+console.log(f(Number(from), Number(to)).toString(16))
+";
+
+#[test]
+fn a_debug_build_names_the_line_of_a_checksum_outside_of_an_array() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let files = [("native.ts", CHECKSUM), ("main.ts", CHECKSUM_MAIN)];
+    let compiled = compile_with(dir.path(), &files, &["--native-debug"]);
+    assert!(compiled.status.success(), "{compiled:?}");
+    let run = |from: &str, to: &str| {
+        let ran = Command::new(dir.path().join("main_bin"))
+            .args([from, to])
+            .output()
+            .expect("run the program");
+        let output = String::from_utf8_lossy(&ran.stdout).into_owned();
+        (output, String::from_utf8_lossy(&ran.stderr).into_owned())
+    };
+    assert_eq!(run("0", "9"), ("e3069283\n".to_string(), String::new()));
+    assert_eq!(run("9", "9"), ("0\n".to_string(), String::new()));
+    for (from, to, message) in [
+        ("0", "10", "index 10 is outside of an array with length 9"),
+        ("5", "3", "-2 does not fit `u32`"),
+        ("4", "9", "used after it was freed"),
+    ] {
+        let (output, errors) = run(from, to);
+        assert_eq!(output, "", "{from} {to}: {errors}");
+        assert!(errors.contains(message), "{from} {to}: {errors}");
+        assert!(errors.contains("native.ts:7:"), "{from} {to}: {errors}");
+    }
+}
+
+#[test]
+fn a_checksum_is_the_same_on_every_processor() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let files = [("native.ts", CHECKSUM), ("main.ts", CHECKSUM_MAIN)];
+    // Apple's processors all have the instruction.
+    let levels: &[&str] = match cfg!(target_arch = "x86_64") {
+        true => &["x86-64", "x86-64-v2", "x86-64-v3"],
+        false => &["native"],
+    };
+    for level in levels {
+        let compiled = compile_with(dir.path(), &files, &["--march", level]);
+        assert!(compiled.status.success(), "{level}: {compiled:?}");
+        let ran = Command::new(dir.path().join("main_bin"))
+            .args(["0", "9"])
+            .output()
+            .expect("run the program");
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            "e3069283\n",
+            "{level}"
+        );
+    }
+}
+
+#[test]
+fn the_address_sanitizer_sees_what_a_checksum_reads() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let files = [("native.ts", CHECKSUM), ("main.ts", CHECKSUM_MAIN)];
+    if compile_watched(dir.path(), &files, "address").is_none() {
+        return;
+    }
+    let program = dir.path().join("main_bin");
+    let clean = run_watched(&program, &["0", "9"]);
+    assert_eq!(clean, (true, "e3069283\n".to_string(), String::new()));
+    for (from, to, report) in [
+        ("0", "17", "AddressSanitizer: heap-buffer-overflow"),
+        ("4", "9", "AddressSanitizer: heap-use-after-free"),
+    ] {
+        let (succeeded, _, errors) = run_watched(&program, &[from, to]);
+        assert!(!succeeded && errors.contains(report), "{errors}");
+    }
 }
 
 #[test]
@@ -1157,6 +1325,54 @@ fn threads_compile_for_another_system_but_not_for_windows() {
     );
 }
 
+/// LLVM makes a call of `strlen` or `wcslen` out of a loop that looks for the
+/// first 0. The numbers before it have bytes and halves that are 0, so a
+/// function for numbers of another width would stop too early.
+#[test]
+fn a_loop_to_the_first_zero_counts_numbers_of_every_width() {
+    let kinds = [
+        ("Uint8Array", "u8", "1"),
+        ("Int8Array", "i8", "-128"),
+        ("Uint16Array", "u16", "0x100"),
+        ("Int16Array", "i16", "-0x8000"),
+        ("Uint32Array", "u32", "0x10000"),
+        ("Int32Array", "i32", "0x1000000"),
+    ];
+    let mut native = "\"use native\"
+import { alloc, free, i8, i16, i32, u8, u16, u32 } from \"@perryts/native\"
+"
+    .to_string();
+    let mut main = String::new();
+    for (array, ty, value) in kinds {
+        native += &format!(
+            "export function from_{ty}(a: {array}, at: u32): u32 {{
+               let n: u32 = at
+               while (a[n] !== 0) n++
+               return n - at
+             }}
+             export function own_{ty}(length: u32): u32 {{
+               const a = alloc({ty}, length + 1)
+               for (let i = 0; i < length; i++) a[i] = {value}
+               a[length] = 0
+               let n: u32 = 0
+               while (a[n] !== 0) n++
+               free(a)
+               return n
+             }}\n"
+        );
+        main += &format!(
+            "import {{ from_{ty}, own_{ty} }} from \"./native.ts\"
+             {{
+               const a = new {array}(100).fill({value}, 0, 67)
+               a[90] = 1
+               console.log(from_{ty}(a, 0), from_{ty}(a, 1), from_{ty}(a, 67), own_{ty}(0), own_{ty}(1000))
+             }}\n"
+        );
+    }
+    let output = run(&[("native.ts", &native), ("main.ts", &main)]);
+    assert_eq!(output, "67 66 0 0 1000\n".repeat(kinds.len()));
+}
+
 const FILES: &str = include_str!("../../../packages/perry-native/test/programs/files.ts");
 const FILES_MAIN: &str = include_str!("fixtures/native_c/main.ts");
 /// What Node prints for `main.ts`, where the functions work on `node:fs`:
@@ -1320,4 +1536,108 @@ fn regular_code_does_not_call_a_declared_c_function() {
         "{message}"
     );
     assert!(message.contains("only a native file calls it"), "{message}");
+}
+
+/// The program for one system, in which each branch calls a function that no
+/// library has, except the one of this system.
+#[test]
+fn a_c_function_of_another_system_is_not_needed() {
+    let here = if cfg!(target_os = "macos") { 0 } else { 4 };
+    let native = format!(
+        "\"use native\"
+import {{ type i32 }} from \"@perryts/native\"
+declare const __platform__: number
+const HERE = __platform__ === {here}
+declare function nothing_has_this_one(): i32
+declare function abs(x: i32): i32
+export function f(x: i32): i32 {{
+  if (!HERE) return nothing_has_this_one()
+  if (HERE || nothing_has_this_one() === 1) x--
+  return HERE ? abs(x) : nothing_has_this_one()
+}}
+export function platform(): i32 {{ return __platform__ }}
+"
+    );
+    let main = "import { f, platform } from \"./native.ts\"
+declare const __platform__: number
+console.log(f(-6), platform() === __platform__)
+";
+    for flags in [&[][..], &["--native-debug"]] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = [("native.ts", native.as_str()), ("main.ts", main)];
+        let compiled = compile_with(dir.path(), &files, flags);
+        assert!(compiled.status.success(), "{flags:?}: {compiled:?}");
+        let ran = Command::new(dir.path().join("main_bin"))
+            .output()
+            .expect("run the program");
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            "7 true\n",
+            "{flags:?}"
+        );
+    }
+}
+
+/// The numbers of `@perryts/native/c` are those of the headers of this system.
+#[test]
+fn the_numbers_of_the_c_module_are_those_of_the_system() {
+    if Command::new("cc").arg("--version").output().is_err() {
+        eprintln!("skipped: there is no `cc` here");
+        return;
+    }
+    let names = [
+        "O_RDONLY",
+        "O_WRONLY",
+        "O_RDWR",
+        "O_CREAT",
+        "O_EXCL",
+        "O_TRUNC",
+        "O_APPEND",
+        "O_CLOEXEC",
+        "O_DSYNC",
+        "O_SYNC",
+        "F_FULLFSYNC",
+    ];
+    let prints: String = (names.iter())
+        .map(|name| format!("printf(\"{name} %d\\n\", {name});\n"))
+        .collect();
+    let c = format!(
+        "#define _GNU_SOURCE\n#include <fcntl.h>\n#include <stdio.h>\n\
+         #ifndef F_FULLFSYNC\n#define F_FULLFSYNC -1\n#endif\n\
+         int main(void) {{\n{prints}return 0;\n}}\n"
+    );
+    let reads: String = (names.iter())
+        .map(|name| format!("export function read_{name}(): i32 {{ return {name} }}\n"))
+        .collect();
+    let list = names.join(", ");
+    let native = format!(
+        "\"use native\"\nimport {{ type i32 }} from \"@perryts/native\"\n\
+         import {{ {list} }} from \"@perryts/native/c\"\n{reads}"
+    );
+    let prints: String = (names.iter())
+        .map(|name| format!("console.log(\"{name} \" + read_{name}())\n"))
+        .collect();
+    let functions = names.map(|name| format!("read_{name}")).join(", ");
+    let main = format!("import {{ {functions} }} from \"./native.ts\"\n{prints}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let compiled = compile_with(
+        dir.path(),
+        &[("native.ts", &native), ("main.ts", &main)],
+        &[],
+    );
+    assert!(compiled.status.success(), "{compiled:?}");
+    std::fs::write(dir.path().join("flags.c"), c).expect("write the C program");
+    let built = Command::new("cc")
+        .current_dir(dir.path())
+        .args(["flags.c", "-o", "flags_c"])
+        .output()
+        .expect("run cc");
+    assert!(built.status.success(), "{built:?}");
+    let run = |name: &str| {
+        let ran = Command::new(dir.path().join(name)).output().expect("run");
+        String::from_utf8_lossy(&ran.stdout).into_owned()
+    };
+    let expected = run("flags_c");
+    assert_eq!(expected.lines().count(), names.len(), "{expected}");
+    assert_eq!(run("main_bin"), expected);
 }

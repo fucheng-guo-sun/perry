@@ -1,7 +1,7 @@
 //! Array named properties are an ordinary object reached through ArrayHeader.named.
 //! Elements never move when a property is added; the collector traces the header edge.
-use super::header::{clean_arr_ptr, clean_arr_ptr_mut, string_header_as_str, string_header_bytes};
 use super::ArrayHeader;
+use super::header::{clean_arr_ptr, clean_arr_ptr_mut, string_header_as_str, string_header_bytes};
 use crate::gc::RuntimeHandleScope;
 use crate::value::TAG_HOLE;
 
@@ -318,6 +318,8 @@ pub(crate) unsafe fn ensure_key_attrs_slot(arr: *mut ArrayHeader) -> *mut ArrayH
         // inside its own allocation; `finish_array_dense_move_layout` below
         // translates the old array's dirty-page coverage or replays the
         // barriers for the moved survivors.
+        // SATB: the dense prefix moves up one slot; log the old words first.
+        crate::gc::satb_log_range(elems as *const u64, dense);
         std::ptr::copy(elems, elems.add(1), dense);
         (*arr).capacity -= 1;
         debug_assert_eq!(super::array_front_offset(arr), 1);

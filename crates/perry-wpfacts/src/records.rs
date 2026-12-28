@@ -27,9 +27,9 @@
 //! record holder are within `undefined`); two literal sites of one interface
 //! are two templates and their join rejects.
 use crate::derive::{SiteFacts, TemplateFacts};
+use crate::r#gen::Gen;
 use crate::model::*;
 use crate::pts::{FxHashMap, FxHashSet};
-use crate::r#gen::Gen;
 use std::fmt;
 
 /// The largest record in JSValue words (§8): a fact about the type, in the
@@ -944,7 +944,7 @@ impl<'a, 'g> Scan<'a, 'g> {
             .map(|(i, _)| i as TmplId)
             .collect();
         let mut holders: FxHashMap<TmplId, Vec<NodeId>> = FxHashMap::default();
-        for (n, node) in m.nodes.iter().enumerate() {
+        for (n, node) in m.value_holders() {
             if node.pts.is_empty() {
                 continue;
             }

@@ -1,7 +1,7 @@
 //! What `perry dev` keeps from one build to the next.
 //!
-//! Beside the parsed sources a session keeps the record of every module's
-//! collection ([`record`]). The next build asks the recorded questions again
+//! A session keeps the record of every module's collection ([`record`]), and
+//! no parsed source. The next build asks the recorded questions again
 //! and takes over each stage whose answers are the same. A one-shot compile
 //! has no session: it records nothing and takes nothing over. The passes over
 //! the finished program keep their results per module the same way
@@ -13,18 +13,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
 
+use super::ParseCache;
 use super::collect_modules::record::{
-    differences, finished_as_recorded, ModuleRecord, StageKey, WalkRecords,
+    ModuleRecord, StageKey, WalkRecords, differences, finished_as_recorded,
 };
 use super::collect_modules::reexport_prune::scan::KeptTexts;
 use super::pass_results::KeptPasses;
 use super::types::CompilationContext;
-use super::ParseCache;
 
 #[derive(Default)]
 pub struct DevSession {
     pub(super) parse_cache: ParseCache,
     pub(super) walks: KeptWalks,
+    /// [`Self::return_freed_once`] did.
+    freed_returned: bool,
 }
 
 impl DevSession {
@@ -47,6 +49,14 @@ impl DevSession {
     /// nothing.
     pub fn summary(&self) -> Option<&str> {
         self.walks.summary.as_deref()
+    }
+
+    /// After the first build that compiled modules, return the memory its jobs
+    /// freed: the session waits for an edit now, and a rebuild compiles few.
+    pub fn return_freed_once(&mut self) {
+        if !std::mem::replace(&mut self.freed_returned, true) {
+            super::host_memory::return_freed();
+        }
     }
 
     /// Give up what is kept when this process holds more than it may with a
@@ -143,6 +153,11 @@ impl KeptWalks {
         perry_hir::lowering_notes::begin_build();
         self.summary = None;
         self.units = UnitNames::default();
+    }
+
+    /// Does the next build start from the records of the last one?
+    pub(super) fn has_records(&self) -> bool {
+        !self.records.is_empty()
     }
 
     /// No later build takes anything over.
