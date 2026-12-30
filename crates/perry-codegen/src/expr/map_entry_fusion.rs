@@ -120,10 +120,11 @@ fn find_gets<'a>(
     out: &mut Vec<(&'a Expr, &'a Expr)>,
 ) {
     let mut visit = |e: &'a Expr| {
-        if let Expr::MapGet { map, key: k } = e {
-            if stable_receiver(ctx, map) == Some(m) && key.map_or(true, |key| same_key(key, k)) {
-                out.push((e, k));
-            }
+        if let Expr::MapGet { map, key: k } = e
+            && stable_receiver(ctx, map) == Some(m)
+            && key.is_none_or(|key| same_key(key, k))
+        {
+            out.push((e, k));
         }
     };
     walk(root, &mut visit);
@@ -137,12 +138,7 @@ fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
 /// Open the region of one `MapSet` expression. Returns the cell to close once
 /// the whole expression is lowered.
 pub(crate) fn open_set(ctx: &mut FnCtx<'_>, expr: &Expr) -> Option<String> {
-    let Expr::MapSet { map, key, value } = expr else {
-        return None;
-    };
-    let m = stable_receiver(ctx, map)?;
-    let mut gets = Vec::new();
-    find_gets(ctx, value, m, Some(key), &mut gets);
+    let (m, gets) = set_region(ctx, expr)?;
     if gets.is_empty() {
         return None;
     }
@@ -171,10 +167,10 @@ pub(crate) fn before_stmt(ctx: &mut FnCtx<'_>, stmts: &[Stmt], i: usize) {
     // The first receiver/key read of the initializer that has a later set.
     let mut candidates: Vec<(u32, &Expr, &Expr)> = Vec::new();
     walk(init, &mut |e| {
-        if let Expr::MapGet { map, key } = e {
-            if let Some(m) = stable_receiver(ctx, map) {
-                candidates.push((m, e, key));
-            }
+        if let Expr::MapGet { map, key } = e
+            && let Some(m) = stable_receiver(ctx, map)
+        {
+            candidates.push((m, e, key));
         }
     });
     for (m, get_node, get_key) in candidates {
@@ -184,11 +180,12 @@ pub(crate) fn before_stmt(ctx: &mut FnCtx<'_>, stmts: &[Stmt], i: usize) {
             perry_hir::tdz_check::for_each_stmts_expr_shallow(
                 std::slice::from_ref(stmt),
                 &mut |e| {
-                    if let Expr::MapSet { map, key, .. } = e {
-                        if stable_receiver(ctx, map) == Some(m) && same_key(get_key, key) {
-                            sets.push((node(e), j));
-                            last = Some(j);
-                        }
+                    if let Expr::MapSet { map, key, .. } = e
+                        && stable_receiver(ctx, map) == Some(m)
+                        && same_key(get_key, key)
+                    {
+                        sets.push((node(e), j));
+                        last = Some(j);
                     }
                 },
             );
@@ -233,6 +230,26 @@ pub(crate) fn close_list(ctx: &mut FnCtx<'_>, stmts: &[Stmt]) {
             k += 1;
         }
     }
+}
+
+/// Is this node the `get` or the `set` of a pair, marked already or to be
+/// marked by [`open_set`]?
+pub(crate) fn is_fused(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
+    let State { gets, sets, .. } = &ctx.map_entry_fusion;
+    gets.contains(&node(expr))
+        || sets.contains(&node(expr))
+        || set_region(ctx, expr).is_some_and(|(_, gets)| !gets.is_empty())
+}
+
+/// The receiver of a `MapSet` and the reads of its entry in its value.
+fn set_region<'a>(ctx: &FnCtx<'_>, expr: &'a Expr) -> Option<(u32, Vec<(&'a Expr, &'a Expr)>)> {
+    let Expr::MapSet { map, key, value } = expr else {
+        return None;
+    };
+    let m = stable_receiver(ctx, map)?;
+    let mut gets = Vec::new();
+    find_gets(ctx, value, m, Some(key), &mut gets);
+    Some((m, gets))
 }
 
 /// Lower a marked `get` on the generic arm: `js_map_get_entry`, then publish

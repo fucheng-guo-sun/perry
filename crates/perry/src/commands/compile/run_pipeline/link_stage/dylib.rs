@@ -2,21 +2,30 @@
 //! host at load time.
 
 use super::super::*;
+use super::{LinkObjects, TailContext};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn link(
-    args: &CompileArgs,
-    native_class_receipt: &Option<serde_json::Value>,
-    ctx: &CompilationContext,
+    cx: &TailContext<'_>,
     exe_path: PathBuf,
-    format: OutputFormat,
     is_linux: bool,
-    obj_cleanup_paths: Vec<PathBuf>,
-    obj_paths: Vec<PathBuf>,
-    object_cache: &ObjectCache,
-    target: &Option<String>,
-    verbose: u8,
+    objects: LinkObjects,
 ) -> Result<CompileResult> {
+    let TailContext {
+        args,
+        ctx,
+        format,
+        native_class_receipt,
+        object_cache,
+        target,
+        verbose,
+        ..
+    } = *cx;
+    let LinkObjects {
+        cleanup_paths: obj_cleanup_paths,
+        paths: obj_paths,
+        ..
+    } = objects;
+
     // #6222: the link below runs the HOST toolchain. Reject a target it cannot
     // honour rather than emitting a host-arch dylib from a cross-compiled object.
     verify_dylib_target_linkable(target.as_deref())?;
@@ -74,12 +83,13 @@ pub(super) fn link(
         // Both linkers need the CRT + SDK lib dirs for /defaultlib:libcmt.
         // Mirror `select_linker_command`: a host-architecture LIB is valid
         // only for a native Windows target.
-        if std::env::var("LIB").is_err() || !is_native_windows_target(target.as_deref()) {
-            if let Some(lib_paths) = find_msvc_lib_paths(target.as_deref()) {
-                c.env("LIB", lib_paths);
-            }
+        if (std::env::var("LIB").is_err() || !is_native_windows_target(target.as_deref()))
+            && let Some(lib_paths) = find_msvc_lib_paths(target.as_deref())
+        {
+            c.env("LIB", lib_paths);
         }
-        c.arg("/NOLOGO").arg("/DLL").arg("/FORCE:UNRESOLVED");
+        // /OPT:NOICF: as in `build_and_run_link`, folding would mix up landing pads.
+        c.args(["/NOLOGO", "/DLL", "/FORCE:UNRESOLVED", "/OPT:NOICF"]);
         let stem = exe_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -209,15 +219,14 @@ pub(super) fn link(
         None
     };
     super::super::super::native_class_ids::write_receipt(
-        &args.native_class_id_receipt,
+        &args.native_host.native_class_id_receipt,
         native_class_receipt,
         std::slice::from_ref(&exe_path),
     )?;
-    return Ok(CompileResult {
+    Ok(CompileResult {
         output_path: exe_path,
         target: target.clone().unwrap_or_else(|| "native".to_string()),
         bundle_id: None,
-        is_dylib: true,
         codegen_cache_stats,
-    });
+    })
 }

@@ -212,7 +212,7 @@ thread_local! {
     /// from (`lower_call/new_alloc.rs`); [`emit_module_layouts`] declares the
     /// ones another module defines.
     static FAMILY_DESC_USES: RefCell<std::collections::BTreeSet<(u32, Option<usize>)>> =
-        RefCell::new(std::collections::BTreeSet::new());
+        const { RefCell::new(std::collections::BTreeSet::new()) };
 }
 
 /// The descriptor global of class `class_id`'s family layout, noted as used
@@ -242,12 +242,7 @@ pub(crate) fn family_add_of(class_name: &str) -> Option<FamilyAdd> {
 }
 
 /// Whether `key` spells an atom (the descriptor emitter's test).
-pub(crate) fn key_is_atom(key: &str) -> bool {
-    !key.is_empty() && key.len() <= ATOM_MAX_BYTES
-}
-
-/// Longest key spelling that is an atom (the runtime's `INTERN_MAX_BYTE_LEN`).
-const ATOM_MAX_BYTES: usize = 64;
+pub(crate) use perry_hir::key_is_atom;
 
 /// The section of a record the runtime finds by walking its section (atoms,
 /// layout descriptors, the shadow-name descriptor), not by a reference from
@@ -350,6 +345,8 @@ pub(crate) fn atom(
 /// key, or a name that the runtime's own objects use (`name`, `type`).
 /// Both records refer to the same spelling. The seed colours its canonical
 /// atom, and `@llvm.used` keeps the record through section collection.
+/// The second flag byte distinguishes this metadata from the canonical
+/// atom when the Wasm image check walks the linked section.
 fn colour_record(llmod: &mut LlModule, strings: &mut StringPool, key: &str) {
     let Some((bit, slot)) = COLOURS.with(|c| c.borrow().get(key).copied()) else {
         return;
@@ -370,7 +367,7 @@ fn colour_record(llmod: &mut LlModule, strings: &mut StringPool, key: &str) {
     );
     let atom_storage = atom_storage(&llmod.target_triple);
     llmod.add_coalesced_global(&name, format!(
-        "@{name} = weak_odr {atom_storage} {ATOM_TY} {{ i64 {}, ptr {image}, i8 {}, [3 x i8] [i8 1, i8 0, i8 0], i32 {} }}, section \"{sect}\", align 8",
+        "@{name} = weak_odr {atom_storage} {ATOM_TY} {{ i64 {}, ptr {image}, i8 {}, [3 x i8] [i8 1, i8 1, i8 0], i32 {} }}, section \"{sect}\", align 8",
         fnv1a(key.as_bytes()) as i64,
         crate::runtime_abi::ATOM_KIND_STRING,
         bit | (slot << 8)
@@ -379,6 +376,27 @@ fn colour_record(llmod: &mut LlModule, strings: &mut StringPool, key: &str) {
     // its section (ELF `-z start-stop-gc`).
     llmod.add_used_global(&name);
 }
+
+/// The static atom global of a class family's key `key`.
+fn family_atom(
+    llmod: &mut LlModule,
+    strings: &mut StringPool,
+    emitted: &mut BTreeMap<String, String>,
+    module_prefix: &str,
+    key: &FamilyKey,
+) -> Option<String> {
+    let FamilyKey::Symbol(spelling) = key else {
+        return atom(llmod, strings, emitted, key.spelling());
+    };
+    let image = match spelling.strip_prefix("@@wk:") {
+        Some(number) => create_families::ImageKey::WellKnown(number.parse().ok()?),
+        None => create_families::ImageKey::Registered(spelling.strip_prefix("@@for:")?.into()),
+    };
+    Some(symbol_atom(llmod, strings, emitted, module_prefix, &image).0)
+}
+
+/// A module and the prototype keys of its classes.
+type ModulePrototypeKeys = (String, BTreeMap<u32, (String, String)>);
 
 /// The static atom global of a symbol key of a carried prototype layout
 /// (emitting it once per module) and its index hash: a well-known symbol
@@ -463,8 +481,8 @@ thread_local! {
     /// R-CLASS-PROTO-IMAGE: the module (by prefix) whose prototype key lists
     /// were emitted last, and per class id the key records global and the
     /// user address of its image list cell.
-    static MODULE_PROTOTYPE_KEYS: RefCell<(String, BTreeMap<u32, (String, String)>)> =
-        RefCell::new((String::new(), BTreeMap::new()));
+    static MODULE_PROTOTYPE_KEYS: RefCell<ModulePrototypeKeys> =
+        const { RefCell::new((String::new(), BTreeMap::new())) };
 }
 
 /// R-CLASS-PROTO-IMAGE: the key records and image list cell of the prototype
@@ -567,6 +585,16 @@ fn emit_prototype_key_lists(
     }
 }
 
+/// The head of an image descriptor.
+#[derive(Clone, Copy)]
+pub(crate) struct ImageDescriptorHead<'a> {
+    pub(crate) family: u32,
+    pub(crate) proto: &'a str,
+    pub(crate) variant: u16,
+    pub(crate) integrity: u8,
+    pub(crate) coalesced: bool,
+}
+
 /// Emit a carried prototype layout's descriptor: its keys in order (slot =
 /// position) with their attribute entries, its key index, and its
 /// [[Prototype]] word.
@@ -575,11 +603,13 @@ fn emit_image_descriptor(
     sect: &str,
     desc_name: &str,
     keys: &[(String, u64, u8)],
-    family: u32,
-    proto: &str,
-    variant: u16,
-    integrity: u8,
-    coalesced: bool,
+    ImageDescriptorHead {
+        family,
+        proto,
+        variant,
+        integrity,
+        coalesced,
+    }: ImageDescriptorHead<'_>,
 ) {
     let count = keys.len();
     let triple = llmod.target_triple.clone();
@@ -667,16 +697,18 @@ fn emit_image_descriptor(
             .enumerate()
             .map(|(i, (a, h, attrs))| (a.clone(), *h, *attrs, i as u32))
             .collect::<Vec<_>>(),
-        &desc_name,
+        desc_name,
     );
     // R-BAND-COMPLETE: a prototype image is installed by the walk (no band
     // row); a module namespace draws its id at its first birth.
     if variant != crate::runtime_abi::LAYOUT_VARIANT_NAMESPACE {
         note_desc_band_row(
             &triple,
-            sect,
-            desc_name,
-            &image_keys,
+            DescNames {
+                sect,
+                desc_name,
+                image_keys: &image_keys,
+            },
             identity,
             true,
             None,
@@ -718,7 +750,7 @@ fn shadow_name_bucket(key: u64, mask: usize) -> usize {
 /// runtime's empty default is weak everywhere (wasm32 included), and without
 /// this table no prototype slot store sets the shadow bit.
 ///
-/// Exactly a permanent image has one ([`layouts_enabled`]): its bound
+/// Exactly a permanent image has one: its bound
 /// prototype-constant sites need the shadow bit once layout words exist, and
 /// a staticlib entry defines the program's one strong descriptor.
 pub(crate) fn emit_shadow_names(
@@ -741,7 +773,7 @@ pub(crate) fn emit_shadow_names(
     for (position, (name, receiver)) in names.iter().enumerate() {
         let bytes = name.as_bytes();
         let row = bytes.len() & 63;
-        let prefix = u64::from(bytes.first().copied().unwrap_or(0)) * 33
+        let prefix = (u64::from(bytes.first().copied().unwrap_or(0)) * 33)
             ^ u64::from(bytes.get(1).copied().unwrap_or(0));
         let bit = 1u64 << (prefix & 63);
         masks[1][row] |= bit;
@@ -958,15 +990,6 @@ pub(crate) fn set_colours(layouts: &ProgramLayouts) {
     COLOURS.with(|c| *c.borrow_mut() = layouts.colored.clone());
 }
 
-/// Whether this compile emits layout descriptors at all: exactly a permanent
-/// image ([`crate::CompileOptions::permanent_image`]), whose image strings
-/// are the atoms its descriptors name. A caller that asks for a site's
-/// lowering, not for emission, passes `true`.
-/// `PERRY_LAYOUT_DESCS=0` disables emission and with it every family.
-pub(crate) fn layouts_enabled(permanent_image: bool, _target_triple: &str) -> bool {
-    permanent_image && std::env::var("PERRY_LAYOUT_DESCS").as_deref() != Ok("0")
-}
-
 /// The descriptor prototype tag of a class family: 0 (the class's own
 /// prototype) for every class but a declared-keys record, whose instances
 /// have a null prototype (1, `require.cache`) or `%Object.prototype%` (3,
@@ -979,6 +1002,14 @@ fn declared_proto_tag(class: &perry_hir::Class) -> u8 {
     } else {
         3
     }
+}
+
+/// The symbols of a descriptor.
+#[derive(Clone, Copy)]
+pub(crate) struct DescNames<'a> {
+    pub(crate) sect: &'a str,
+    pub(crate) desc_name: &'a str,
+    pub(crate) image_keys: &'a str,
 }
 
 /// R-STATIC-BAND S3 (R-DESC-ROW): a descriptor the startup walk installs at
@@ -998,12 +1029,13 @@ fn declared_proto_tag(class: &perry_hir::Class) -> u8 {
 /// descriptor without a static identity takes its word from the plan, and
 /// the plan holds only what this pre-pass reported, so no such descriptor
 /// of the final code escapes the report.
-#[allow(clippy::too_many_arguments)]
 fn note_desc_band_row(
     triple: &str,
-    sect: &str,
-    desc_name: &str,
-    image_keys: &str,
+    DescNames {
+        sect,
+        desc_name,
+        image_keys,
+    }: DescNames<'_>,
     identity: u32,
     carried: bool,
     proto: Option<(u64, bool)>,
@@ -1046,19 +1078,29 @@ fn note_desc_band_row(
     });
 }
 
+/// The class, methods and prototype of a descriptor.
+#[derive(Clone, Copy)]
+pub(crate) struct DescTail<'a> {
+    pub(crate) slot_count: u32,
+    pub(crate) class: (u32, u32),
+    pub(crate) methods: &'a str,
+    pub(crate) proto: u8,
+}
+
 /// One descriptor plus its keys and index tables. `keys` is the key sequence
 /// in enumeration order with each key's slot.
-#[allow(clippy::too_many_arguments)]
 fn emit_desc(
     llmod: &mut LlModule,
     sect: &str,
     names: (&str, &str, &str),
     family: u32,
     keys: &[(FamilyKey, String, u32)],
-    slot_count: u32,
-    class: (u32, u32),
-    methods: &str,
-    proto: u8,
+    DescTail {
+        slot_count,
+        class,
+        methods,
+        proto,
+    }: DescTail<'_>,
 ) {
     let (keys_name, index_name, desc_name) = names;
     let count = keys.len();
@@ -1140,13 +1182,15 @@ fn emit_desc(
         llmod,
         &format!("{desc_name}_image_keys"),
         &key_tuples,
-        &desc_name,
+        desc_name,
     );
     note_desc_band_row(
         &triple,
-        sect,
-        desc_name,
-        &image_keys,
+        DescNames {
+            sect,
+            desc_name,
+            image_keys: &image_keys,
+        },
         0,
         true,
         Some((proto as u64, class.0 != 0)),
@@ -1166,6 +1210,18 @@ fn emit_desc(
     ));
 }
 
+/// What decides the layouts a module emits.
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleLayoutInputs<'a> {
+    pub(crate) permanent_image: bool,
+    pub(crate) layouts: &'a ProgramLayouts,
+    pub(crate) is_entry_module: bool,
+    pub(crate) namespace: &'a [crate::NamespaceEntry],
+    pub(crate) adopts_cjs_exports: bool,
+}
+
+type NamedVariant = (u64, Vec<(FamilyKey, String, u32)>, u32);
+
 /// Emit the module's layout descriptors (a permanent image only: atoms point
 /// at image strings). Returns how many.
 pub(crate) fn emit_module_layouts(
@@ -1173,14 +1229,16 @@ pub(crate) fn emit_module_layouts(
     strings: &mut StringPool,
     hir: &HirModule,
     module_prefix: &str,
-    permanent_image: bool,
-    layouts: &ProgramLayouts,
-    is_entry_module: bool,
-    namespace: &[crate::NamespaceEntry],
-    adopts_cjs_exports: bool,
+    ModuleLayoutInputs {
+        permanent_image,
+        layouts,
+        is_entry_module,
+        namespace,
+        adopts_cjs_exports,
+    }: ModuleLayoutInputs<'_>,
 ) -> usize {
     MODULE_PROTOTYPE_KEYS.with(|m| *m.borrow_mut() = (module_prefix.to_string(), BTreeMap::new()));
-    if !layouts_enabled(permanent_image, &llmod.target_triple) {
+    if !permanent_image {
         return 0;
     }
     COLOURS.with(|c| *c.borrow_mut() = layouts.colored.clone());
@@ -1247,14 +1305,16 @@ pub(crate) fn emit_module_layouts(
             &fam.desc_global,
             &format!("{}_fam", fam.desc_global),
             &keys,
-            &atom_names,
-            family,
-            fam.slot_count + u32::from(fam.array_named),
-            fam.rep,
-            LAYOUT_ID_CARRIED,
-            first_hash,
-            "0",
-            fam.array_named,
+            DescriptorParts {
+                atom_names: &atom_names,
+                family,
+                slot_count: fam.slot_count + u32::from(fam.array_named),
+                rep: fam.rep,
+                layout_id: LAYOUT_ID_CARRIED,
+                first_hash,
+                proto: "0",
+                array_named: fam.array_named,
+            },
         );
         // The id word on its own, so a function loads it once at entry.
         llmod.add_raw_global(format!(
@@ -1299,11 +1359,13 @@ pub(crate) fn emit_module_layouts(
             &sect,
             &image.desc_global,
             &keys,
-            family,
-            &proto,
-            crate::runtime_abi::LAYOUT_VARIANT_PROTOTYPE_IMAGE,
-            0,
-            false,
+            ImageDescriptorHead {
+                family,
+                proto: &proto,
+                variant: crate::runtime_abi::LAYOUT_VARIANT_PROTOTYPE_IMAGE,
+                integrity: 0,
+                coalesced: false,
+            },
         );
         llmod.add_raw_global(format!(
             "@{} = internal alias i32, getelementptr (i8, ptr @{}, i64 {DESC_LAYOUT_ID_OFFSET})",
@@ -1328,14 +1390,16 @@ pub(crate) fn emit_module_layouts(
             &site.desc_global,
             &format!("{}_fam", site.desc_global),
             &site.keys,
-            &atom_names,
-            family,
-            site.slots.max(1),
-            0,
-            LAYOUT_ID_CARRIED,
-            None,
-            &format!("ptrtoint (ptr @{} to i64)", site.proto_global),
-            false,
+            DescriptorParts {
+                atom_names: &atom_names,
+                family,
+                slot_count: site.slots.max(1),
+                rep: 0,
+                layout_id: LAYOUT_ID_CARRIED,
+                first_hash: None,
+                proto: &format!("ptrtoint (ptr @{} to i64)", site.proto_global),
+                array_named: false,
+            },
         );
         llmod.add_raw_global(format!(
             "@{} = internal alias i32, getelementptr (i8, ptr @{}, i64 {DESC_LAYOUT_ID_OFFSET})",
@@ -1381,14 +1445,16 @@ pub(crate) fn emit_module_layouts(
             &name,
             &name,
             &keys,
-            &atom_names,
-            family,
-            shape.live,
-            shape.rep,
-            id,
-            None,
-            "0",
-            false,
+            DescriptorParts {
+                atom_names: &atom_names,
+                family,
+                slot_count: shape.live,
+                rep: shape.rep,
+                layout_id: id,
+                first_hash: None,
+                proto: "0",
+                array_named: false,
+            },
         );
         n += 1;
     }
@@ -1444,7 +1510,7 @@ pub(crate) fn emit_module_layouts(
         }
         let mut named = Vec::with_capacity(fam.keys.len());
         for (k, slot) in &fam.keys {
-            match atom(llmod, strings, &mut atoms, k.spelling()) {
+            match family_atom(llmod, strings, &mut atoms, module_prefix, k) {
                 Some(a) => named.push((k.clone(), a, *slot)),
                 None => continue 'class,
             }
@@ -1460,11 +1526,11 @@ pub(crate) fn emit_module_layouts(
             (fnv1a(format!("{}#class#{}", hir.name, class.name).as_bytes()) as u32) & 0x7FFF_FFFF;
         // The creation split's layouts first (all or none: the table names
         // every one).
-        let mut variants: Vec<(u64, Vec<(FamilyKey, String, u32)>, u32)> = Vec::new();
+        let mut variants: Vec<NamedVariant> = Vec::new();
         for v in &fam.variants {
             let mut vnamed = Vec::with_capacity(v.keys.len());
             for (k, slot) in &v.keys {
-                match atom(llmod, strings, &mut atoms, k.spelling()) {
+                match family_atom(llmod, strings, &mut atoms, module_prefix, k) {
                     Some(a) => vnamed.push((k.clone(), a, *slot)),
                     None => break,
                 }
@@ -1505,10 +1571,12 @@ pub(crate) fn emit_module_layouts(
             ),
             family,
             &named,
-            fam.slot_count,
-            identity,
-            &methods,
-            declared_proto_tag(class),
+            DescTail {
+                slot_count: fam.slot_count,
+                class: identity,
+                methods: &methods,
+                proto: declared_proto_tag(class),
+            },
         );
         n += 1;
         let mut entries = Vec::with_capacity(variants.len());
@@ -1524,10 +1592,12 @@ pub(crate) fn emit_module_layouts(
                 ),
                 family,
                 vnamed,
-                *slot_count,
-                identity,
-                &methods,
-                declared_proto_tag(class),
+                DescTail {
+                    slot_count: *slot_count,
+                    class: identity,
+                    methods: &methods,
+                    proto: declared_proto_tag(class),
+                },
             );
             n += 1;
             entries.push((*key_bits, name));
@@ -1554,9 +1624,7 @@ pub(crate) fn emit_module_layouts(
     }
     // The module's namespace object (ECMA-262 10.4.6): one carried layout,
     // born complete (`js_create_namespace_layout`).
-    let triple = llmod.target_triple.clone();
-    if let Some(ns_keys) = namespace_layout(namespace, permanent_image, &triple, adopts_cjs_exports)
-    {
+    if let Some(ns_keys) = namespace_layout(namespace, permanent_image, adopts_cjs_exports) {
         let mut keys: Vec<(String, u64, u8)> = ns_keys
             .iter()
             .map(|(k, attrs)| {
@@ -1582,11 +1650,13 @@ pub(crate) fn emit_module_layouts(
             &sect,
             &desc,
             &keys,
-            family,
-            "1",
-            crate::runtime_abi::LAYOUT_VARIANT_NAMESPACE,
-            crate::runtime_abi::LAYOUT_INTEGRITY_NON_EXTENSIBLE,
-            true,
+            ImageDescriptorHead {
+                family,
+                proto: "1",
+                variant: crate::runtime_abi::LAYOUT_VARIANT_NAMESPACE,
+                integrity: crate::runtime_abi::LAYOUT_INTEGRITY_NON_EXTENSIBLE,
+                coalesced: true,
+            },
         );
         n += 1;
     }
@@ -1637,12 +1707,12 @@ pub(crate) fn namespace_desc_symbol(keys: &[(String, u8)]) -> String {
 /// this module's own (#10160), or another module's in an import cycle
 /// (#11826).
 pub(crate) fn namespace_entry_is_live(entry: &crate::NamespaceEntry) -> bool {
-    match &entry.kind {
+    matches!(
+        &entry.kind,
         crate::NamespaceEntryKind::LocalVar { .. }
-        | crate::NamespaceEntryKind::ForeignVar { .. }
-        | crate::NamespaceEntryKind::NestedNamespace { .. } => true,
-        _ => false,
-    }
+            | crate::NamespaceEntryKind::ForeignVar { .. }
+            | crate::NamespaceEntryKind::NestedNamespace { .. }
+    )
 }
 
 /// A module namespace object's compiler-owned layout (ECMA-262 10.4.6): its
@@ -1659,7 +1729,6 @@ pub(crate) fn namespace_entry_is_live(entry: &crate::NamespaceEntry) -> bool {
 pub(crate) fn namespace_layout(
     entries: &[crate::NamespaceEntry],
     permanent_image: bool,
-    target_triple: &str,
     adopts_cjs_exports: bool,
 ) -> Option<Vec<(String, u8)>> {
     use crate::runtime_abi::{
@@ -1669,7 +1738,7 @@ pub(crate) fn namespace_layout(
     // A CommonJS namespace under Bun interop takes its run-time
     // `module.exports` keys after birth (`js_create_cjs_namespace`): its key
     // set is not fixed, so it has no layout.
-    if adopts_cjs_exports || !layouts_enabled(permanent_image, target_triple) {
+    if adopts_cjs_exports || !permanent_image {
         return None;
     }
     let mut seen = std::collections::HashSet::with_capacity(entries.len());
@@ -1696,22 +1765,36 @@ pub(crate) fn literal_desc_symbol(prefix: &str, id: u32) -> String {
     format!("perry_layout_literal_{prefix}_{id}")
 }
 
+/// The fields of a descriptor.
+#[derive(Clone, Copy)]
+pub(crate) struct DescriptorParts<'a> {
+    pub(crate) atom_names: &'a [String],
+    pub(crate) family: u32,
+    pub(crate) slot_count: u32,
+    pub(crate) rep: u64,
+    pub(crate) layout_id: u32,
+    pub(crate) first_hash: Option<u64>,
+    pub(crate) proto: &'a str,
+    pub(crate) array_named: bool,
+}
+
 /// Emit one descriptor (its key sequence, slot = position, and key index).
-#[allow(clippy::too_many_arguments)]
 fn emit_descriptor(
     llmod: &mut LlModule,
     sect: &str,
     desc_name: &str,
     suffix: &str,
     keys: &[String],
-    atom_names: &[String],
-    family: u32,
-    slot_count: u32,
-    rep: u64,
-    layout_id: u32,
-    first_hash: Option<u64>,
-    proto: &str,
-    array_named: bool,
+    DescriptorParts {
+        atom_names,
+        family,
+        slot_count,
+        rep,
+        layout_id,
+        first_hash,
+        proto,
+        array_named,
+    }: DescriptorParts<'_>,
 ) {
     {
         let count = keys.len();
@@ -1800,13 +1883,15 @@ fn emit_descriptor(
             llmod,
             &format!("{desc_name}_image_keys"),
             &key_tuples,
-            &desc_name,
+            desc_name,
         );
         note_desc_band_row(
             &triple,
-            sect,
-            desc_name,
-            &image_keys,
+            DescNames {
+                sect,
+                desc_name,
+                image_keys: &image_keys,
+            },
             identity,
             layout_id != 0,
             proto.parse::<u64>().ok().map(|tag| (tag, false)),

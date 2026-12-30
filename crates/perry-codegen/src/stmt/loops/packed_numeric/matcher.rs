@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::expr::PackedNumericLoopKind;
+use crate::stmt::stable_packed_accumulator::ProvenReads;
 
 #[derive(Clone)]
 pub(in crate::stmt::loops) struct PackedF64VersionedLoop {
@@ -71,7 +72,6 @@ pub(super) fn match_packed_f64_versioned_loop(
         return packed_loop_reject("compare_op_not_lt");
     }
     if (!ctx.integer_locals.contains(&hoist.counter_id) && !proven_record_counter)
-        || crate::expr::int64_local::is_slot(ctx, hoist.counter_id)
         || !loop_counter_bounds_are_safe(ctx, hoist.counter_id, update, body)
         || !loop_counter_entry_i32_range_is_safe(init, hoist.counter_id)
     {
@@ -88,10 +88,12 @@ pub(super) fn match_packed_f64_versioned_loop(
             body,
             &arrays,
             hoist.counter_id,
-            false,
-            false,
-            false,
-            true,
+            ProvenReads {
+                offset_reads_inlined: false,
+                masked_reads_validated: false,
+                affine_reads: false,
+                foreign_reads_tested: true,
+            },
         );
         let proven = clone_body::statements_are_proven(
             ctx,

@@ -641,7 +641,9 @@ pub(crate) fn store_admitted(holder: LockHolder, name: &str, image: bool) -> boo
         (LockKey::Constructor, LockMutation::Replace)
     } else if image {
         (LockKey::Image, LockMutation::Replace)
-    } else if name == crate::model::NUM_KEY {
+    } else if name == crate::model::NUM_KEY
+        || perry_abi::canonical_array_index_bytes(name.as_bytes()).is_some()
+    {
         (LockKey::Index, LockMutation::Add)
     } else if read_by_close(name) {
         (LockKey::Close, LockMutation::Add)
@@ -1146,10 +1148,10 @@ pub(super) fn realm_chain_keys(start: &'static RealmEntry) -> Vec<String> {
 /// object's declaration (perry's own keys, minus those it `replaces`, plus
 /// its globals).
 pub(crate) fn realm_entry(name: &str) -> Option<&'static RealmEntry> {
-    if name == "%Global%" {
-        if let Some(e) = crate::host::current().and_then(|h| h.entry(name)) {
-            return Some(e);
-        }
+    if name == "%Global%"
+        && let Some(e) = crate::host::current().and_then(|h| h.entry(name))
+    {
+        return Some(e);
     }
     static_realm_entry(name).or_else(|| crate::host::current()?.entry(name))
 }
@@ -1172,12 +1174,18 @@ pub(super) fn replaceable(holder: &str, name: &str) -> bool {
 
 /// Perry's own realm declaration `name` (perry_realm_table::REALM).
 pub(crate) fn static_realm_entry(name: &str) -> Option<&'static RealmEntry> {
-    let realm = crate::native_effects::realm();
-    // The runtime's realm source sorts its declarations by name.
-    realm
-        .binary_search_by_key(&name, |e| e.name)
-        .ok()
-        .map(|i| &realm[i])
+    // One declaration per name (the realm source sorts them strictly).
+    static BY_NAME: std::sync::OnceLock<crate::pts::FxHashMap<&'static str, &'static RealmEntry>> =
+        std::sync::OnceLock::new();
+    BY_NAME
+        .get_or_init(|| {
+            crate::native_effects::realm()
+                .iter()
+                .map(|e| (e.name, e))
+                .collect()
+        })
+        .get(name)
+        .copied()
 }
 
 /// What the realm's own property `p` of a constructor reads as a member:
@@ -2160,7 +2168,7 @@ pub(crate) fn ns_ctor_lacks(ns: BuiltinNs, name: &str) -> bool {
 
 /// The broad intrinsic family at the tail of the described namespace chain.
 /// This summary does not assert that intervening constructors are locked.
-pub(super) fn ns_chain(ns: BuiltinNs) -> Family {
+pub(crate) fn ns_chain(ns: BuiltinNs) -> Family {
     let mut prototype = ns_statics(ns).prototype;
     loop {
         match prototype {
@@ -2411,14 +2419,14 @@ fn realm_described_statics_are_the_realm_declaration() {
         if let Some((_, keys)) = node.iter().find(|(n, _)| *n == ns) {
             assert_eq!(declared, keys.to_vec(), "{name}: node's own keys");
         }
-        if let BuiltinNs::TypedArrayKind(n) = ns {
-            if n != "Uint8Array" {
-                assert_eq!(
-                    declared,
-                    ["BYTES_PER_ELEMENT", "length", "name", "prototype"],
-                    "{n}"
-                );
-            }
+        if let BuiltinNs::TypedArrayKind(n) = ns
+            && n != "Uint8Array"
+        {
+            assert_eq!(
+                declared,
+                ["BYTES_PER_ELEMENT", "length", "name", "prototype"],
+                "{n}"
+            );
         }
         // Absent on the constructor and its chain: undefined.
         assert_eq!(ns_member(ns, "replace"), Some(None), "{name}.replace");

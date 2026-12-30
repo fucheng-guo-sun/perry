@@ -6,10 +6,8 @@ use super::*;
 /// non-configurable `undefined`, `NaN`, `Infinity` (ECMA-262 19.1: the
 /// [[Set]] returns false, a strict store throws) and the getter-only
 /// `navigator` (no setter: the same).
-pub fn global_any_names(m: &Model, n: &str) -> bool {
-    !m.unit_mode
-        && !matches!(n, "undefined" | "NaN" | "Infinity" | "navigator")
-        && n != crate::STAR_KEY
+pub fn global_any_names(n: &str) -> bool {
+    !matches!(n, "undefined" | "NaN" | "Infinity" | "navigator") && n != crate::STAR_KEY
 }
 
 /// G2: what a global binding read names: one global name, the names a
@@ -34,9 +32,6 @@ pub(super) fn global_any_hits(m: &Model, s: KeyShapeId, r: &GlobalAnyRead) -> bo
 }
 
 pub(super) fn global_any_link(m: &mut Model, r: GlobalAnyRead, dst: NodeId) {
-    if m.unit_mode {
-        return;
-    }
     let hits: Vec<NodeId> = m
         .global_any_fields
         .iter()
@@ -46,10 +41,10 @@ pub(super) fn global_any_link(m: &mut Model, r: GlobalAnyRead, dst: NodeId) {
     for f in hits {
         m.edge(f, dst);
     }
-    if let Some(f) = m.global_num_field {
-        if global_num_hits(m, &r) {
-            m.edge(f, dst);
-        }
+    if let Some(f) = m.global_num_field
+        && global_num_hits(m, &r)
+    {
+        m.edge(f, dst);
     }
     m.global_any_reads.push((r, dst));
 }
@@ -151,9 +146,6 @@ pub fn global_any_read_key(m: &mut Model, key: Key, dst: NodeId) {
 /// stored under unknown String keys that can spell `K` (13.3.5.1
 /// evaluates `K`).
 pub fn global_any_new(m: &mut Model, name: &str, call: CallId) {
-    if m.unit_mode {
-        return;
-    }
     let hits: Vec<NodeId> = m
         .global_any_fields
         .iter()
@@ -255,9 +247,6 @@ pub fn global_def_field(m: &mut Model) -> NodeId {
 /// GLOBK3: a read of `navigator` also reads what a computed-key define
 /// put on the global object.
 pub fn global_def_nav_read(m: &mut Model, dst: NodeId) {
-    if m.unit_mode {
-        return;
-    }
     match m.global_def {
         Some(d) => m.edge(d, dst),
         None => m.global_def_navs.push(dst),
@@ -303,7 +292,7 @@ pub fn global_any_navigator(m: &mut Model) {
 /// `.constructor`, perry-runtime class_meta): the stores under unknown
 /// String keys take the realm's sink as before G2.
 pub fn global_any_disable(m: &mut Model) {
-    if m.global_any_off || m.unit_mode {
+    if m.global_any_off {
         return;
     }
     m.global_any_off = true;
@@ -329,14 +318,6 @@ pub fn global_field(m: &mut Model, g: Tok, a: Atom) -> NodeId {
         global_field_read_by_unknown(m, n);
     }
     super::loads::global_shaped_replay(m, a);
-    if m.global_cells {
-        m.global_late = true;
-        m.global_written_own |= !m.shared_replay;
-        m.add_top(n, |_| "global named after the unit boundary".into());
-        m.add_prim(n, prim::ALL);
-        let r = m.reason("stored into a global named after the unit boundary");
-        m.sink_node(n, r);
-    }
     n
 }
 
@@ -409,26 +390,26 @@ pub(in super::super) fn native_method(
     // A summarized parent still maintains its listener/call relations. Its
     // declared member also performs the ordinary operations on the live receiver.
     let mut declared_ran = false;
-    if let Some(proto) = merged_realm_proto(native) {
-        if let Some(identity) = proto.own.iter().find_map(|prop| match prop.value {
+    if let Some(proto) = merged_realm_proto(native)
+        && let Some(identity) = proto.own.iter().find_map(|prop| match prop.value {
             perry_hir::realm_manifest::RealmOwnValue::Reference(id)
                 if !prop.symbol && prop.key == name =>
             {
                 Some(id)
             }
             _ => None,
-        }) {
-            // A realm-born emitter (EE-BORN, `ee_born_member`) runs C5 below
-            // with its events steps, not the declaration.
-            if super::effects::declared_receiver_method(identity).is_some()
-                && super::ee_born_member(m, identity, origin).is_none()
-            {
-                let function = m.tok(TokKind::BuiltinFn(Native::Member {
-                    identity,
-                    holder: None,
-                }));
-                declared_ran = m.declared_proto_call(call, function, identity, Some(origin));
-            }
+        })
+    {
+        // A realm-born emitter (EE-BORN, `ee_born_member`) runs C5 below
+        // with its events steps, not the declaration.
+        if super::effects::declared_receiver_method(identity).is_some()
+            && super::ee_born_member(m, identity, origin).is_none()
+        {
+            let function = m.tok(TokKind::BuiltinFn(Native::Member {
+                identity,
+                holder: None,
+            }));
+            declared_ran = m.declared_proto_call(call, function, identity, Some(origin));
         }
     }
     // Rule EE-DECLARED: where the member's declared effect ran on this
@@ -770,13 +751,14 @@ pub(crate) fn ee_store_on() -> bool {
     *ON.get_or_init(|| std::env::var("PERRY_FACTS_EESTORE").as_deref() != Ok("0"))
 }
 
-/// The tokens internal field `[[name]]` of `t` holds (none: no such field).
+/// The tokens internal field `name` (`[[...]]`) of `t` holds (none: no such
+/// field).
 pub(super) fn internal_toks(m: &Model, t: Tok, name: &str) -> Vec<Tok> {
     let mut v = Vec::new();
-    if let Some(&a) = m.internal_atoms.get(&format!("[[{name}]]")) {
-        if let Some(&n) = m.fields.get(&(t, a)) {
-            m.nodes[n as usize].pts.sorted_into(&mut v);
-        }
+    if let Some(&a) = m.internal_atoms.get(name)
+        && let Some(&n) = m.fields.get(&(t, a))
+    {
+        m.nodes[n as usize].pts.sorted_into(&mut v);
     }
     v
 }
@@ -790,7 +772,7 @@ pub(super) fn internal_toks(m: &Model, t: Tok, name: &str) -> Vec<Tok> {
 /// by key and routes the program's writes into them (`ee_wire_map`,
 /// `ee_store`). A pair made after cells or stores exist wires them too.
 pub(crate) fn ee_events_birth(m: &mut Model, call: CallId, owner: Tok, map: Tok) {
-    let owners = internal_toks(m, map, "EventsOwner");
+    let owners = internal_toks(m, map, "[[EventsOwner]]");
     if owners.contains(&owner) {
         return;
     }
@@ -800,7 +782,7 @@ pub(crate) fn ee_events_birth(m: &mut Model, call: CallId, owner: Tok, map: Tok)
     let a = effects::internal_atom(m, "EventsMap");
     let n = m.field_r(owner, a);
     m.add_tok(n, map);
-    let arr = match internal_toks(m, map, "EventsList").first() {
+    let arr = match internal_toks(m, map, "[[EventsList]]").first() {
         Some(&arr) => arr,
         None => {
             let arr = site_tmpl_born(m, call, "EventListenerList", true, false);
@@ -859,7 +841,7 @@ pub(super) fn ee_wire(m: &mut Model, owner: Tok, key: Option<Atom>, cell: NodeId
     if !ee_store_on() {
         return;
     }
-    for map in internal_toks(m, owner, "EventsMap") {
+    for map in internal_toks(m, owner, "[[EventsMap]]") {
         ee_wire_map(m, owner, map, key, cell);
     }
 }
@@ -880,7 +862,7 @@ pub(super) fn ee_wire_map(m: &mut Model, owner: Tok, map: Tok, key: Option<Atom>
         None => m.field_any(map),
     };
     m.edge(cell, f);
-    for arr in internal_toks(m, map, "EventsList") {
+    for arr in internal_toks(m, map, "[[EventsList]]") {
         m.add_tok(f, arr);
         let ea = m.field_any(arr);
         m.edge(cell, ea);
@@ -922,28 +904,29 @@ pub(super) fn ee_wire_map(m: &mut Model, owner: Tok, map: Tok, key: Option<Atom>
 ///   anonymous): a runtime map stored as an object's `_events` escapes
 ///   (only its owner's cells read it).
 pub(crate) fn ee_store(m: &mut Model, t: Tok, key: Key, src: NodeId, site: SiteId) {
-    if !ee_store_on() || t == TOP || m.is_marker(t) {
+    if !ee_store_on() || t == TOP {
         return;
     }
     let program = m
         .stores
         .get(site as usize)
         .is_some_and(|s| s.module != u32::MAX || s.func != u32::MAX);
-    if let Key::Named(a) = key {
-        if program && m.atoms[a as usize] == "_events" {
-            let n = m.node_l("ee-rehomed-map");
-            m.cons(
-                src,
-                Cons::EventsPart {
-                    part: events_part::OWNED_MAP,
-                    dst: n,
-                },
-            );
-            let reason = m.reason("EE-STORE: an emitter's runtime map stored as an `_events`");
-            m.cons(n, Cons::TopSink { reason });
-        }
+    if let Key::Named(a) = key
+        && program
+        && m.atoms[a as usize] == "_events"
+    {
+        let n = m.node_l("ee-rehomed-map");
+        m.cons(
+            src,
+            Cons::EventsPart {
+                part: events_part::OWNED_MAP,
+                dst: n,
+            },
+        );
+        let reason = m.reason("EE-STORE: an emitter's runtime map stored as an `_events`");
+        m.cons(n, Cons::TopSink { reason });
     }
-    let owners = internal_toks(m, t, "EventsOwner");
+    let owners = internal_toks(m, t, "[[EventsOwner]]");
     if !owners.is_empty() {
         let event = match key {
             Key::Named(a) => Some(a),
@@ -972,7 +955,7 @@ pub(crate) fn ee_store(m: &mut Model, t: Tok, key: Key, src: NodeId, site: SiteI
         }
         return;
     }
-    let owners = internal_toks(m, t, "EventsListOwner");
+    let owners = internal_toks(m, t, "[[EventsListOwner]]");
     if owners.is_empty() {
         return;
     }
@@ -1083,6 +1066,8 @@ pub(crate) fn event_emitter_method(
                         },
                     );
                 }
+                // `er instanceof Error` decides which of the two is thrown.
+                m.proto_chain_walk(unheard);
                 let reason = m.reason("argument of host error event nobody listens to");
                 m.cons(
                     unheard,
@@ -1120,12 +1105,13 @@ pub(crate) fn event_emitter_method(
                     first_arg_fixed: false,
                     spread_pos: None,
                     this: listener_this,
-                    args: c.args_from(1).iter().copied().collect(),
+                    args: c.args_from(1).to_vec(),
                     spread: c.spread.clone(),
                     ret,
                     site: call2,
                     region: m.calls[call as usize].region,
                     fwd_of: None,
+                    own_to: None,
                 },
                 move |m, tg, call2| m.cons(tg, Cons::Call { call: call2 }),
             );

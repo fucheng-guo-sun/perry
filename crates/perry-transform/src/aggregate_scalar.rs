@@ -20,7 +20,9 @@
 use std::collections::{HashMap, HashSet};
 
 use perry_hir::types::{LocalId, Type};
-use perry_hir::{Export, Expr, Function, Module, Stmt};
+use perry_hir::{Expr, Module, Stmt};
+
+use crate::local_occurrences::{count_list_occurrences, locals_used_outside_their_list};
 
 const MAX_SCALAR_AGGREGATE_LEN: usize = 8;
 const MAX_SCALAR_AGGREGATE_FIELDS: usize = 16;
@@ -52,131 +54,31 @@ pub fn run(module: &mut Module) {
         })
         .collect();
 
-    // LocalIds are module-unique, but generated object/class methods live in
-    // separate HIR function bodies. A carrier declared in one body must stay
-    // materialized when another body references it, even if every use in the
-    // declaring body looks scalarizable. Count the distinct HIR regions that
-    // reference each local before mutating any of them.
-    let mut region_refs = vec![collect_stmt_refs(&module.init)];
-    region_refs.extend(module.functions.iter().map(collect_function_refs));
-    for class in &module.classes {
-        if let Some(constructor) = &class.constructor {
-            region_refs.push(collect_function_refs(constructor));
-        }
-        region_refs.extend(class.methods.iter().map(collect_function_refs));
-        region_refs.extend(
-            class
-                .getters
-                .iter()
-                .map(|(_, function)| collect_function_refs(function)),
-        );
-        region_refs.extend(
-            class
-                .setters
-                .iter()
-                .map(|(_, function)| collect_function_refs(function)),
-        );
-        region_refs.extend(class.static_methods.iter().map(collect_function_refs));
-    }
-    // Computed members are code-generated from their own retained Function
-    // bodies rather than passed through scalarize_stmts below. They still
-    // count as separate consumers of a carrier declared elsewhere.
-    for class in &module.classes {
-        region_refs.extend(
-            class
-                .computed_members
-                .iter()
-                .map(|member| collect_function_refs(&member.function)),
-        );
-    }
-    // An exported binding has consumers outside this module that cannot appear
-    // as LocalGet references in its HIR. Model that unknown consumer as one
-    // additional region so the existing cross-region escape barrier keeps the
-    // carrier materialized.
-    region_refs.push(collect_exported_local_ids(module));
-    let mut reference_region_counts: HashMap<LocalId, usize> = HashMap::new();
-    for refs in &region_refs {
-        for id in refs {
-            *reference_region_counts.entry(*id).or_default() += 1;
-        }
-    }
-    let mut region_index = 0;
+    let outside_list = locals_used_outside_their_list(module);
 
-    scalarize_stmts(
-        &mut module.init,
-        &mut next_local_id,
-        &mut source_span_remaps,
-        &anon_shape_fields,
-        &region_refs[region_index],
-        &reference_region_counts,
-    );
-    region_index += 1;
-    for function in &mut module.functions {
+    let mut scalarize = |stmts: &mut Vec<Stmt>| {
         scalarize_stmts(
-            &mut function.body,
+            stmts,
             &mut next_local_id,
             &mut source_span_remaps,
             &anon_shape_fields,
-            &region_refs[region_index],
-            &reference_region_counts,
+            &outside_list,
         );
-        region_index += 1;
+    };
+    scalarize(&mut module.init);
+    for function in &mut module.functions {
+        scalarize(&mut function.body);
     }
     for class in &mut module.classes {
-        if let Some(constructor) = &mut class.constructor {
-            scalarize_stmts(
-                &mut constructor.body,
-                &mut next_local_id,
-                &mut source_span_remaps,
-                &anon_shape_fields,
-                &region_refs[region_index],
-                &reference_region_counts,
-            );
-            region_index += 1;
-        }
-        for method in &mut class.methods {
-            scalarize_stmts(
-                &mut method.body,
-                &mut next_local_id,
-                &mut source_span_remaps,
-                &anon_shape_fields,
-                &region_refs[region_index],
-                &reference_region_counts,
-            );
-            region_index += 1;
-        }
-        for (_, getter) in &mut class.getters {
-            scalarize_stmts(
-                &mut getter.body,
-                &mut next_local_id,
-                &mut source_span_remaps,
-                &anon_shape_fields,
-                &region_refs[region_index],
-                &reference_region_counts,
-            );
-            region_index += 1;
-        }
-        for (_, setter) in &mut class.setters {
-            scalarize_stmts(
-                &mut setter.body,
-                &mut next_local_id,
-                &mut source_span_remaps,
-                &anon_shape_fields,
-                &region_refs[region_index],
-                &reference_region_counts,
-            );
-            region_index += 1;
-        }
-        for method in &mut class.static_methods {
-            scalarize_stmts(
-                &mut method.body,
-                &mut next_local_id,
-                &mut source_span_remaps,
-                &anon_shape_fields,
-                &region_refs[region_index],
-                &reference_region_counts,
-            );
-            region_index += 1;
+        let functions = class
+            .constructor
+            .iter_mut()
+            .chain(&mut class.methods)
+            .chain(class.getters.iter_mut().map(|(_, getter)| getter))
+            .chain(class.setters.iter_mut().map(|(_, setter)| setter))
+            .chain(&mut class.static_methods);
+        for function in functions {
+            scalarize(&mut function.body);
         }
     }
 
@@ -187,48 +89,12 @@ pub fn run(module: &mut Module) {
     }
 }
 
-fn collect_stmt_refs(stmts: &[Stmt]) -> HashSet<LocalId> {
-    let mut refs = Vec::new();
-    let mut visited = HashSet::new();
-    for stmt in stmts {
-        perry_hir::collect_local_refs_stmt(stmt, &mut refs, &mut visited);
-    }
-    refs.into_iter().collect()
-}
-
-fn collect_function_refs(function: &Function) -> HashSet<LocalId> {
-    let mut refs = collect_stmt_refs(&function.body);
-    refs.extend(function.captures.iter().copied());
-    refs
-}
-
-fn collect_exported_local_ids(module: &Module) -> HashSet<LocalId> {
-    let mut exported_names: HashSet<&str> =
-        module.exported_objects.iter().map(String::as_str).collect();
-    exported_names.extend(module.exports.iter().filter_map(|export| match export {
-        Export::Named { local, .. } => Some(local.as_str()),
-        Export::ReExport { .. } | Export::ExportAll { .. } | Export::NamespaceReExport { .. } => {
-            None
-        }
-    }));
-
-    module
-        .init
-        .iter()
-        .filter_map(|stmt| match stmt {
-            Stmt::Let { id, name, .. } if exported_names.contains(name.as_str()) => Some(*id),
-            _ => None,
-        })
-        .collect()
-}
-
 fn scalarize_stmts(
     stmts: &mut Vec<Stmt>,
     next_local_id: &mut LocalId,
     source_span_remaps: &mut Vec<(LocalId, LocalId)>,
     anon_shape_fields: &AnonShapeFields,
-    region_refs: &HashSet<LocalId>,
-    reference_region_counts: &HashMap<LocalId, usize>,
+    outside_list: &HashSet<LocalId>,
 ) {
     // Early-return inlining represents a returned value as
     //
@@ -264,8 +130,7 @@ fn scalarize_stmts(
             next_local_id,
             source_span_remaps,
             anon_shape_fields,
-            region_refs,
-            reference_region_counts,
+            outside_list,
         );
     }
 
@@ -289,8 +154,7 @@ fn scalarize_stmts(
             next_local_id,
             source_span_remaps,
             anon_shape_fields,
-            region_refs,
-            reference_region_counts,
+            outside_list,
         );
     }
 
@@ -308,8 +172,7 @@ fn scalarize_stmts(
                     next_local_id,
                     source_span_remaps,
                     anon_shape_fields,
-                    region_refs,
-                    reference_region_counts,
+                    outside_list,
                 );
                 if let Some(else_branch) = else_branch {
                     scalarize_stmts(
@@ -317,43 +180,17 @@ fn scalarize_stmts(
                         next_local_id,
                         source_span_remaps,
                         anon_shape_fields,
-                        region_refs,
-                        reference_region_counts,
+                        outside_list,
                     );
                 }
             }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
                 scalarize_stmts(
                     body,
                     next_local_id,
                     source_span_remaps,
                     anon_shape_fields,
-                    region_refs,
-                    reference_region_counts,
-                );
-            }
-            Stmt::For { init, body, .. } => {
-                if let Some(init) = init {
-                    let mut init_vec = vec![(**init).clone()];
-                    scalarize_stmts(
-                        &mut init_vec,
-                        next_local_id,
-                        source_span_remaps,
-                        anon_shape_fields,
-                        region_refs,
-                        reference_region_counts,
-                    );
-                    if init_vec.len() == 1 {
-                        **init = init_vec.remove(0);
-                    }
-                }
-                scalarize_stmts(
-                    body,
-                    next_local_id,
-                    source_span_remaps,
-                    anon_shape_fields,
-                    region_refs,
-                    reference_region_counts,
+                    outside_list,
                 );
             }
             Stmt::Try {
@@ -367,8 +204,7 @@ fn scalarize_stmts(
                     next_local_id,
                     source_span_remaps,
                     anon_shape_fields,
-                    region_refs,
-                    reference_region_counts,
+                    outside_list,
                 );
                 if let Some(catch) = catch {
                     scalarize_stmts(
@@ -376,8 +212,7 @@ fn scalarize_stmts(
                         next_local_id,
                         source_span_remaps,
                         anon_shape_fields,
-                        region_refs,
-                        reference_region_counts,
+                        outside_list,
                     );
                 }
                 if let Some(finally) = finally {
@@ -386,8 +221,7 @@ fn scalarize_stmts(
                         next_local_id,
                         source_span_remaps,
                         anon_shape_fields,
-                        region_refs,
-                        reference_region_counts,
+                        outside_list,
                     );
                 }
             }
@@ -398,8 +232,7 @@ fn scalarize_stmts(
                         next_local_id,
                         source_span_remaps,
                         anon_shape_fields,
-                        region_refs,
-                        reference_region_counts,
+                        outside_list,
                     );
                 }
             }
@@ -428,16 +261,9 @@ fn scalarize_return_record_candidate(
     next_local_id: &mut LocalId,
     source_span_remaps: &mut Vec<(LocalId, LocalId)>,
     anon_shape_fields: &AnonShapeFields,
-    region_refs: &HashSet<LocalId>,
-    reference_region_counts: &HashMap<LocalId, usize>,
+    outside_list: &HashSet<LocalId>,
 ) -> bool {
-    let own_region_reference = usize::from(region_refs.contains(&record_id));
-    if reference_region_counts
-        .get(&record_id)
-        .copied()
-        .unwrap_or_default()
-        > own_region_reference
-    {
+    if outside_list.contains(&record_id) {
         return false;
     }
     let Some(declaration_index) = stmts.iter().position(|stmt| {
@@ -564,12 +390,11 @@ fn collect_return_record_assignments(
     assigned_shapes: &mut Vec<String>,
 ) {
     for stmt in stmts {
-        if let Stmt::Expr(Expr::LocalSet(id, value)) = stmt {
-            if *id == record_id {
-                if let Expr::New { class_name, .. } = value.as_ref() {
-                    assigned_shapes.push(class_name.clone());
-                }
-            }
+        if let Stmt::Expr(Expr::LocalSet(id, value)) = stmt
+            && *id == record_id
+            && let Expr::New { class_name, .. } = value.as_ref()
+        {
+            assigned_shapes.push(class_name.clone());
         }
         match stmt {
             Stmt::If {
@@ -683,12 +508,12 @@ fn merge_body_ends_with_record_assignment(
                     return false;
                 }
             }
-            Stmt::Switch { cases, .. } => {
+            Stmt::Switch { cases, .. }
                 if cases.iter().any(|case| {
                     !merge_nested_breaks_follow_assignment(&case.body, record_id, admitted_shapes)
-                }) {
-                    return false;
-                }
+                }) =>
+            {
+                return false;
             }
             // Breaks in a nested loop target that loop rather than this
             // synthetic wrapper and are deliberately not inspected here.
@@ -777,10 +602,9 @@ fn return_record_stmts_are_safe(
         if let Expr::PropertyGet {
             object, property, ..
         } = expr
+            && matches!(object.as_ref(), Expr::LocalGet(id) if *id == record_id)
         {
-            if matches!(object.as_ref(), Expr::LocalGet(id) if *id == record_id) {
-                return allow_reads && field_order.contains(property);
-            }
+            return allow_reads && field_order.contains(property);
         }
         if matches!(expr, Expr::LocalGet(id) if *id == record_id)
             || matches!(expr, Expr::LocalSet(id, _) if *id == record_id)
@@ -963,7 +787,7 @@ fn return_record_stmts_are_safe(
                     }
                 }
             }
-            Stmt::Labeled { body, .. } => {
+            Stmt::Labeled { body, .. }
                 if !return_record_stmts_are_safe(
                     std::slice::from_ref(body.as_ref()),
                     record_id,
@@ -971,9 +795,9 @@ fn return_record_stmts_are_safe(
                     field_order,
                     allow_assignments,
                     allow_reads,
-                ) {
-                    return false;
-                }
+                ) =>
+            {
+                return false;
             }
             _ => {}
         }
@@ -1029,10 +853,10 @@ fn rewrite_return_record_stmts(
         }
 
         match &mut stmts[index] {
-            Stmt::Let { init, .. } => {
-                if let Some(expr) = init {
-                    rewrite_return_record_expr(expr, record_id, field_locals);
-                }
+            Stmt::Let {
+                init: Some(expr), ..
+            } => {
+                rewrite_return_record_expr(expr, record_id, field_locals);
             }
             Stmt::Expr(expr) | Stmt::Throw(expr) | Stmt::Return(Some(expr), _) => {
                 rewrite_return_record_expr(expr, record_id, field_locals)
@@ -1181,13 +1005,11 @@ fn rewrite_return_record_expr(
     if let Expr::PropertyGet {
         object, property, ..
     } = expr
+        && matches!(object.as_ref(), Expr::LocalGet(id) if *id == record_id)
+        && let Some(field_id) = field_locals.get(property)
     {
-        if matches!(object.as_ref(), Expr::LocalGet(id) if *id == record_id) {
-            if let Some(field_id) = field_locals.get(property) {
-                *expr = Expr::LocalGet(*field_id);
-                return;
-            }
-        }
+        *expr = Expr::LocalGet(*field_id);
+        return;
     }
     if let Expr::Closure { body, .. } = expr {
         // Safety analysis permits closure reads only when they remain within
@@ -1262,16 +1084,9 @@ fn scalarize_candidate(
     next_local_id: &mut LocalId,
     source_span_remaps: &mut Vec<(LocalId, LocalId)>,
     anon_shape_fields: &AnonShapeFields,
-    region_refs: &HashSet<LocalId>,
-    reference_region_counts: &HashMap<LocalId, usize>,
+    outside_list: &HashSet<LocalId>,
 ) -> bool {
-    let own_region_reference = usize::from(region_refs.contains(&array_id));
-    if reference_region_counts
-        .get(&array_id)
-        .copied()
-        .unwrap_or_default()
-        > own_region_reference
-    {
+    if outside_list.contains(&array_id) {
         return false;
     }
     let Some(elements) = stmts.iter().find_map(|stmt| match stmt {
@@ -1300,7 +1115,9 @@ fn scalarize_candidate(
         .collect();
     let mut aliases = HashMap::new();
     collect_aliases(stmts, array_id, elements.len(), &mut aliases);
-    if !stmts_are_safe(stmts, array_id, &aliases, &keys) {
+    if aliases.keys().any(|id| outside_list.contains(id))
+        || !stmts_are_safe(stmts, array_id, &aliases, &keys)
+    {
         return false;
     }
 
@@ -1354,12 +1171,10 @@ fn collect_aliases(
             init: Some(Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }),
             ..
         } = stmt
+            && matches!(object.as_ref(), Expr::LocalGet(candidate) if *candidate == array_id)
+            && let Some(index) = const_index(index).filter(|index| *index < len)
         {
-            if matches!(object.as_ref(), Expr::LocalGet(candidate) if *candidate == array_id) {
-                if let Some(index) = const_index(index).filter(|index| *index < len) {
-                    aliases.insert(*id, index);
-                }
-            }
+            aliases.insert(*id, index);
         }
         match stmt {
             Stmt::If {
@@ -1475,11 +1290,11 @@ fn expr_is_safe(
             // LocalIds directly. The generic expression walker does not enter
             // closure statement bodies, so inspect them explicitly before
             // deleting a scalarized carrier (#9048).
-            let body_refs = collect_stmt_refs(body);
+            let body_refs = count_list_occurrences(body);
             if captures
                 .iter()
                 .chain(mutable_captures.iter())
-                .chain(body_refs.iter())
+                .chain(body_refs.keys())
                 .any(|id| *id == array_id || aliases.contains_key(id))
             {
                 return false;
@@ -2020,8 +1835,7 @@ mod tests {
             &mut next_local_id,
             &mut source_span_remaps,
             &shapes,
-            &HashSet::from([1]),
-            &HashMap::from([(1, 1)]),
+            &HashSet::new(),
         )
     }
 

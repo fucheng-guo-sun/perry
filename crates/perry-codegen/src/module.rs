@@ -91,7 +91,9 @@ pub struct LlModule {
     /// keeps one definition and rejects a different one under the same name.
     coalesced_definitions: HashMap<String, String>,
     string_constants: Vec<String>,
-    string_counter: u32,
+    /// The names of the `add_string_constant` literals, by content.
+    literal_names: HashMap<String, String>,
+    literal_name_digits: crate::strings::ContentNames,
     /// Module symbol prefix folded into every anonymous rodata constant this
     /// module mints (`add_string_constant` → `@<prefix>_.str.N`). Empty (the
     /// bare `@.str.N`) only for modules that never call
@@ -150,6 +152,9 @@ pub struct LlModule {
     /// The compilation's runtime call-effect table, installed on every
     /// function this module defines. `None` outside a compilation (tests).
     thread_guards: Option<crate::codegen::thread_guard::ThreadGuards>,
+    /// This module's slots of which every agent has its own, for its walker
+    /// (`codegen::thread_guard`).
+    pub(crate) agent_slots: Vec<crate::codegen::thread_guard::AgentSlot>,
     gc_effects: Option<Arc<crate::gc_call_effects::GcEffects>>,
     /// Whether this module's own thread-locals use the local-exec model
     /// ([`Self::use_local_exec_tls`]). Module state: the output kind of the
@@ -227,7 +232,8 @@ impl LlModule {
             used_globals: BTreeSet::new(),
             coalesced_definitions: HashMap::new(),
             string_constants: Vec::new(),
-            string_counter: 0,
+            literal_names: HashMap::new(),
+            literal_name_digits: Default::default(),
             symbol_prefix: String::new(),
             metadata_lines: Vec::new(),
             module_asm: Vec::new(),
@@ -244,6 +250,7 @@ impl LlModule {
             fn_infos: Rc::new(RefCell::new(crate::fn_info::FnInfoState::default())),
             gc_effects: None,
             thread_guards: None,
+            agent_slots: Vec::new(),
             local_exec_tls: false,
             function_spool: None,
             spool_finalizing: Rc::new(Cell::new(false)),
@@ -383,6 +390,10 @@ impl LlModule {
         self.thread_guards = Some(Default::default());
     }
 
+    pub(crate) fn has_thread_guards(&self) -> bool {
+        self.thread_guards.is_some()
+    }
+
     /// Guard slot `symbol` (without `@`), called `what` in its error. Nothing
     /// in a module without guards.
     pub(crate) fn guard_slot(
@@ -394,11 +405,44 @@ impl LlModule {
         let Some(guards) = self.thread_guards.clone() else {
             return;
         };
-        let guard = crate::codegen::thread_guard::SlotGuard::new(self, what, read);
+        use crate::codegen::thread_guard::ReadGuard;
+        let read = if self.program_has_worker && read != ReadGuard::Free {
+            ReadGuard::Copy
+        } else {
+            read
+        };
+        let guard = crate::codegen::thread_guard::SlotGuard::new(self, what, read, false);
         guards
             .borrow_mut()
             .entry(format!("@{symbol}"))
             .or_insert(guard);
+    }
+
+    /// Guard slots of which every agent has its own.
+    pub(crate) fn guard_agent_slots(&mut self, symbols: Vec<String>, what: &str) {
+        let Some(guards) = self.thread_guards.clone().filter(|_| !symbols.is_empty()) else {
+            return;
+        };
+        let read = crate::codegen::thread_guard::ReadGuard::Copy;
+        let guard = crate::codegen::thread_guard::SlotGuard::new(self, what, read, true);
+        for symbol in symbols {
+            guards
+                .borrow_mut()
+                .insert(format!("@{symbol}"), guard.clone());
+        }
+    }
+
+    /// Note a slot this module defines that is a thread-local, so a perry/thread
+    /// worker starts with a copy in it. Nothing in a module without guards.
+    pub(crate) fn note_agent_slot(&mut self, symbol: &str, class_id: u32, index: i32) {
+        if self.thread_guards.is_some() {
+            self.agent_slots
+                .push(crate::codegen::thread_guard::AgentSlot {
+                    symbol: symbol.to_string(),
+                    class_id,
+                    index,
+                });
+        }
     }
 
     /// The call-effect table this module is compiled under.
@@ -589,7 +633,7 @@ impl LlModule {
         body: &str,
         global: &str,
         offset: usize,
-        decoded_offset: Option<usize>,
+        framed: bool,
         byte_len: usize,
         is_non_strict_ordinary: bool,
     ) -> bool {
@@ -602,7 +646,7 @@ impl LlModule {
             .set_source(crate::fn_info::RetainedSource {
                 global: global.to_string(),
                 offset,
-                decoded_offset,
+                framed,
                 byte_len,
                 is_non_strict_ordinary,
             });
@@ -649,7 +693,8 @@ impl LlModule {
                     f.linkage.is_empty() && f.name.starts_with("__perry_wrap_") && is_js_body(f)
                 })
                 .map(|f| f.name.clone());
-            self.fn_infos.borrow().render_globals(
+            let infos = self.fn_infos.borrow();
+            let mut lines = infos.render_globals(
                 |body| {
                     let f = by_name.get(body)?;
                     Some(crate::fn_info::DefinedBody {
@@ -659,7 +704,9 @@ impl LlModule {
                 },
                 exported,
                 permanent_image,
-            )
+            );
+            lines.extend(infos.render_source_symbols(|body| by_name.contains_key(body)));
+            lines
         };
         self.globals.extend(lines);
     }
@@ -1003,6 +1050,31 @@ impl LlModule {
         }
     }
 
+    /// Has every agent its own instance of the slots that hold objects of its
+    /// heap and that code of any agent fills?
+    pub(crate) fn slots_per_agent(&self) -> bool {
+        self.program_has_worker || self.thread_guards.is_some()
+    }
+
+    /// A global of [`Self::slots_per_agent`].
+    pub(crate) fn add_agent_global(&mut self, name: &str, ty: LlvmType, init: &str) {
+        if self.slots_per_agent() {
+            self.add_thread_local_global(name, ty, init);
+        } else {
+            self.add_global(name, ty, init);
+        }
+    }
+
+    /// Declare an [`Self::add_agent_global`] that another module defines.
+    pub(crate) fn add_external_agent_global(&mut self, name: &str, ty: LlvmType) {
+        let tls = if self.slots_per_agent() {
+            "thread_local "
+        } else {
+            ""
+        };
+        self.add_external_declaration(format!("@{name} = external {tls}global {ty}"));
+    }
+
     /// `internal`-linkage sibling of [`Self::add_module_state_global`].
     pub fn add_internal_module_state_global(&mut self, name: &str, ty: LlvmType, init: &str) {
         if self.program_has_worker {
@@ -1131,7 +1203,7 @@ impl LlModule {
         });
         let known = global_symbol_name(&line)
             .is_some_and(|name| self.may_be_declared_external(name.trim_start_matches('@')));
-        if !defined && !(known && self.globals.iter().any(|existing| *existing == line)) {
+        if !defined && !(known && self.globals.contains(&line)) {
             self.globals.push(line);
         }
     }
@@ -1227,37 +1299,38 @@ impl LlModule {
     }
 
     fn push_global_definition(&self, ir: &mut String, line: &str) {
-        if let Some((name, rhs)) = line.split_once(" = ") {
-            if self.comdat_globals.contains(name) && !rhs.starts_with("external ") {
-                ir.push_str(&format!("${} = comdat any\n", &name[1..]));
-                // Wasm section bounds do not keep otherwise-unreferenced
-                // COMDAT atoms. Iteration is a real use; this directive marks
-                // the resolved symbol live without adding linear-memory data.
-                if self.target_triple.contains("wasm")
-                    && rhs
-                        .split_once(", section \"")
-                        .is_some_and(|(_, attrs)| attrs.starts_with("perry_atoms\""))
-                {
-                    ir.push_str(&format!("module asm \".no_dead_strip {}\"\n", &name[1..]));
-                }
-                // COFF section bounds do not retain unreferenced COMDATs.
-                // Atom iteration is a real use: retain one resolved symbol
-                // with a linker directive, without adding runtime data.
-                let image_atom = rhs.starts_with("weak_odr constant ")
-                    && rhs
-                        .split_once(", section \"")
-                        .is_some_and(|(_, attrs)| attrs.starts_with(".perryatm$m\""));
-                if self.target_triple.contains("windows")
-                    && (rhs.starts_with("weak_odr global ") || image_atom)
-                {
-                    ir.push_str(&format!(
-                        concat!(
-                            "module asm \".section .drectve,\\22yni\\22\\0A.ascii ",
-                            "\\22 /INCLUDE:{}\\22\\0A.text\"\n"
-                        ),
-                        &name[1..]
-                    ));
-                }
+        if let Some((name, rhs)) = line.split_once(" = ")
+            && self.comdat_globals.contains(name)
+            && !rhs.starts_with("external ")
+        {
+            ir.push_str(&format!("${} = comdat any\n", &name[1..]));
+            // Wasm section bounds do not keep otherwise-unreferenced
+            // COMDAT atoms. Iteration is a real use; this directive marks
+            // the resolved symbol live without adding linear-memory data.
+            if self.target_triple.contains("wasm")
+                && rhs
+                    .split_once(", section \"")
+                    .is_some_and(|(_, attrs)| attrs.starts_with("perry_atoms\""))
+            {
+                ir.push_str(&format!("module asm \".no_dead_strip {}\"\n", &name[1..]));
+            }
+            // COFF section bounds do not retain unreferenced COMDATs.
+            // Atom iteration is a real use: retain one resolved symbol
+            // with a linker directive, without adding runtime data.
+            let image_atom = rhs.starts_with("weak_odr constant ")
+                && rhs
+                    .split_once(", section \"")
+                    .is_some_and(|(_, attrs)| attrs.starts_with(".perryatm$m\""));
+            if self.target_triple.contains("windows")
+                && (rhs.starts_with("weak_odr global ") || image_atom)
+            {
+                ir.push_str(&format!(
+                    concat!(
+                        "module asm \".section .drectve,\\22yni\\22\\0A.ascii ",
+                        "\\22 /INCLUDE:{}\\22\\0A.text\"\n"
+                    ),
+                    &name[1..]
+                ));
             }
         }
         ir.push_str(line);
@@ -1308,13 +1381,7 @@ impl LlModule {
             }
         }
         lit.push('"');
-        let section = if self.target_triple.contains("apple") {
-            "__TEXT,__perry_src"
-        } else if self.target_triple.contains("windows") {
-            ".rdata$perry_src"
-        } else {
-            ".perry_src"
-        };
+        let section = linkage::retained_source_section(&self.target_triple);
         self.string_constants.push(format!(
             "@{name} = private constant [{} x i8] {lit}, section \"{section}\", align 1",
             bytes.len()
@@ -1322,7 +1389,8 @@ impl LlModule {
         (name, bytes.len())
     }
 
-    /// Add a UTF-8 string constant to the module's constant pool. Returns
+    /// Add a UTF-8 string constant to the module's constant pool, once per
+    /// content. Returns
     /// `(global_name, byte_length)` — the byte length is what Perry passes as
     /// the `len` argument to `js_string_from_bytes`.
     ///
@@ -1332,15 +1400,12 @@ impl LlModule {
     /// name must already be unique across the whole program — see the
     /// `symbol_prefix` field.
     pub fn add_string_constant(&mut self, value: &str) -> (String, usize) {
-        let name = if self.symbol_prefix.is_empty() {
-            format!(".str.{}", self.string_counter)
-        } else {
-            format!("{}_.str.{}", self.symbol_prefix, self.string_counter)
-        };
-        self.string_counter += 1;
-
         let bytes = value.as_bytes();
         let len = bytes.len();
+        let (name, new) = self.literal_name(value, crate::strings::fnv1a(bytes));
+        if !new {
+            return (name, len);
+        }
         let array_type = format!("[{} x i8]", len + 1);
 
         // Encode as an LLVM IR C-style string: printable ASCII pass through,
@@ -1363,6 +1428,23 @@ impl LlModule {
             name, array_type, lit
         ));
         (name, len)
+    }
+
+    /// The name of the literal `value`, and whether this call made it. Equal
+    /// contents have one name, and the content alone chooses it
+    /// ([`crate::strings::ContentNames`]).
+    pub(crate) fn literal_name(&mut self, value: &str, content_hash: u64) -> (String, bool) {
+        if let Some(name) = self.literal_names.get(value) {
+            return (name.clone(), false);
+        }
+        let content = self.literal_name_digits.name(content_hash);
+        let name = if self.symbol_prefix.is_empty() {
+            format!(".str.{content}")
+        } else {
+            format!("{}_.str.{content}", self.symbol_prefix)
+        };
+        self.literal_names.insert(value.to_string(), name.clone());
+        (name, true)
     }
 
     /// Functions to emit, each symbol AT MOST ONCE (first occurrence wins).
@@ -1885,25 +1967,29 @@ impl LlModule {
                 refs
             })
             .collect();
-        let mut bucket_needs: Vec<HashSet<usize>> = bucket_refs
-            .iter()
-            .map(|refs| {
-                let mut need: HashSet<usize> = refs
-                    .iter()
-                    .filter_map(|nm| global_index.get(nm.as_str()).copied())
-                    .collect();
-                let mut work: Vec<usize> = need.iter().copied().collect();
-                while let Some(gi) = work.pop() {
-                    for nm in &global_refs[gi] {
-                        if let Some(&next) = global_index.get(nm.as_str()) {
-                            if need.insert(next) {
-                                work.push(next);
-                            }
-                        }
+        let needs = |refs: &HashSet<String>, expands: &dyn Fn(usize) -> bool| {
+            let mut need: HashSet<usize> = refs
+                .iter()
+                .filter_map(|nm| global_index.get(nm.as_str()).copied())
+                .collect();
+            let mut work: Vec<usize> = need.iter().copied().collect();
+            while let Some(gi) = work.pop() {
+                if !expands(gi) {
+                    continue;
+                }
+                for nm in &global_refs[gi] {
+                    if let Some(&next) = global_index.get(nm.as_str())
+                        && need.insert(next)
+                    {
+                        work.push(next);
                     }
                 }
-                need
-            })
+            }
+            need
+        };
+        let mut bucket_needs: Vec<HashSet<usize>> = bucket_refs
+            .iter()
+            .map(|refs| needs(refs, &|_| true))
             .collect();
         // COFF cannot safely fold every generated COMDAT here: globals whose
         // initializers name unit-local functions can acquire conflicting weak
@@ -1925,10 +2011,25 @@ impl LlModule {
         // replicating them makes ld -r reject duplicate .fnname symbols.
         // Other units declare the alias; the aliasee may still be replicated
         // under Mach-O's dead-strip policy.
+        let mut is_alias = vec![false; all_globals.len()];
         for gi in 0..all_globals.len() {
             if let Some(aliasee) = alias_target(all_globals[gi]) {
+                is_alias[gi] = true;
                 if let Some(&ai) = global_index.get(aliasee) {
                     global_owners[gi] = global_owners[ai];
+                }
+            }
+        }
+        // A unit that only declares an alias does not need what the alias
+        // stands for: of the module's retained source text, such a unit holds
+        // the symbols it names and neither the text nor a declaration of it.
+        if is_alias.contains(&true) {
+            for (bi, refs) in bucket_refs.iter().enumerate() {
+                if bucket_needs[bi]
+                    .iter()
+                    .any(|&gi| is_alias[gi] && global_owners[gi] != bi)
+                {
+                    bucket_needs[bi] = needs(refs, &|gi| !is_alias[gi] || global_owners[gi] == bi);
                 }
             }
         }
@@ -1937,10 +2038,10 @@ impl LlModule {
         // must be in one object, or each object would hold a different group
         // of the same name and the linker would keep only one of them.
         for gi in 0..all_globals.len() {
-            if let Some(leader) = comdat_leader(all_globals[gi]) {
-                if let Some(&li) = global_index.get(leader.as_str()) {
-                    global_owners[gi] = global_owners[li];
-                }
+            if let Some(leader) = comdat_leader(all_globals[gi])
+                && let Some(&li) = global_index.get(leader.as_str())
+            {
+                global_owners[gi] = global_owners[li];
             }
         }
         // A function record (`crate::fn_record`) is tied to its body's own
@@ -1962,10 +2063,10 @@ impl LlModule {
             bucket_needs[bi].insert(gi);
             while let Some(gj) = work.pop() {
                 for nm in &global_refs[gj] {
-                    if let Some(&next) = global_index.get(nm.as_str()) {
-                        if bucket_needs[bi].insert(next) {
-                            work.push(next);
-                        }
+                    if let Some(&next) = global_index.get(nm.as_str())
+                        && bucket_needs[bi].insert(next)
+                    {
+                        work.push(next);
                     }
                 }
             }
@@ -1983,10 +2084,10 @@ impl LlModule {
             .collect();
         while let Some(gi) = work.pop() {
             for nm in &global_refs[gi] {
-                if let Some(&next) = global_index.get(nm.as_str()) {
-                    if bucket_needs[0].insert(next) {
-                        work.push(next);
-                    }
+                if let Some(&next) = global_index.get(nm.as_str())
+                    && bucket_needs[0].insert(next)
+                {
+                    work.push(next);
                 }
             }
         }
@@ -2013,7 +2114,7 @@ impl LlModule {
         if replicate_globals {
             for need in &bucket_needs {
                 for &gi in need {
-                    if alias_target(all_globals[gi]).is_none() {
+                    if !is_alias[gi] {
                         defining_unit_count[gi] += 1;
                     }
                 }
@@ -2055,7 +2156,7 @@ impl LlModule {
                 // Unreferenced globals (anchors, `llvm.*`, appending lists)
                 // keep a home in unit 0 so nothing is lost.
                 let owns = global_owners[gi] == bi;
-                let replicated = replicate_globals && alias_target(def).is_none();
+                let replicated = replicate_globals && !is_alias[gi];
                 if crate::fn_record::record_body(def).is_some() {
                     // Exactly as written, in its body's unit only: nothing
                     // else names a record.
@@ -2138,9 +2239,7 @@ impl LlModule {
                 // initializer still requires a cross-unit function declare.
                 // Merely external declarations in non-owning COFF units have
                 // no initializer, so they contribute no symbol references.
-                let emits_definition =
-                    (replicate_globals && referenced && alias_target(all_globals[gi]).is_none())
-                        || owns;
+                let emits_definition = (replicate_globals && referenced && !is_alias[gi]) || owns;
                 if !emits_definition {
                     continue;
                 }

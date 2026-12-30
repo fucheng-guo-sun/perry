@@ -51,6 +51,8 @@
 //! track), and LLVM merges re-derivations inside collection-free stretches. S
 //! and the slots are plain integers.
 
+use crate::collectors::ptr_shape::numeric::ConstructionInputs;
+use crate::stmt::region_loop::guard::BodyGuardExits;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
@@ -97,8 +99,6 @@ const FLIP_I32: &str = "-1073741824";
 const CLASSLESS_ADMIT_MASK_I16: &str = "768";
 const CLASSLESS_ADMIT_I16: &str = "512";
 
-/// `PERRY_REGIONS=0` switches loop regions off in ONE compiler (A/B arm);
-/// `PERRY_REGION_READS=0` (slices 1/2) switches them off too.
 /// Does a region pay for the code it copies? A loop region versions the whole
 /// loop and a body region copies its tail, so the HIR copied per bare access
 /// is bounded by [`NODES_PER_BARE`] (`PERRY_REGION_NODES_PER_BARE` overrides
@@ -135,22 +135,9 @@ fn one_record_access(ctx: &FnCtx<'_>, p: &Plan) -> bool {
             .all(|k| crate::expr::layout_read::admitted(ctx, k).is_some())
 }
 
-/// `PERRY_REGION_SPILL=0` (compile time): no spill-reading copies. The
-/// runtime is then told every key is stored, which is exactly the condition
-/// under which it never publishes a spill word, so no copy is needed.
-fn effective_stored_mask(stored: u32, keys: usize) -> u32 {
-    let off = matches!(
-        std::env::var("PERRY_REGION_SPILL").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    );
-    if off { (1u32 << keys) - 1 } else { stored }
-}
-
+/// `PERRY_REGIONS=0` switches loop regions off in ONE compiler (A/B arm).
 fn disabled() -> bool {
-    matches!(
-        std::env::var("PERRY_REGIONS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    ) || region_guard::disabled()
+    !perry_hir::fact_flags::switch_on("PERRY_REGIONS")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -410,7 +397,6 @@ pub(crate) fn begin(
 }
 
 /// Which regions a `begin` may form.
-
 /// [`begin`] for a loop whose body binds an element receiver of the
 /// counter: only an element region is formed (see [`Admit::Elements`]). The
 /// region tier then owns the loop ahead of the array tiers that would load
@@ -420,10 +406,8 @@ pub(crate) fn begin(
 /// region's facts are active no loop forms a region of its own
 /// ([`begin_with`]), so in the element region's F copy the inner loop, which
 /// usually runs the most, would lose its region.
-
 /// [`begin`] for a loop a specialised tier versioned and whose slow copy
 /// still reads arrays: only a region with a bare element read is formed.
-
 fn begin_with(
     ctx: &mut FnCtx<'_>,
     cond: Option<&Expr>,
@@ -444,14 +428,6 @@ fn begin_with(
     }
     // A loop region; failing that, a body region (per-iteration receiver).
     let cands = candidates_for_loop(ctx, cond, body, update);
-    // The loop's invariant receivers join a body region's own binding: one
-    // walk plans them together, so a read of one does not stale the other's
-    // facts (`bi.x - bj.x`, `bi` loop-invariant, `bj` per iteration).
-    let cands_for_body = if joint_body_enabled() {
-        cands.clone()
-    } else {
-        HashSet::new()
-    };
     // Receivers whose class the compiler names: their static supplier may
     // serve more keys than one learned word addresses.
     let wide: HashMap<Recv, String> = cands
@@ -487,7 +463,7 @@ fn begin_with(
                 uses_ptr_shape_class: false,
                 keys: k.clone(),
                 has_store: *st,
-                stored_mask: effective_stored_mask(*sm, k.len()),
+                stored_mask: *sm,
                 boxed_mask: *bm,
                 r_mask: *rm,
                 // A static word's value-tested R is re-tested at every
@@ -524,7 +500,7 @@ fn begin_with(
                     uses_ptr_shape_class: false,
                     keys: k.clone(),
                     has_store: *st,
-                    stored_mask: effective_stored_mask(*sm, k.len()),
+                    stored_mask: *sm,
                     boxed_mask: *bm,
                     r_mask: *rm,
                     vt_mask: *rm,
@@ -552,10 +528,12 @@ fn begin_with(
             body,
             &loop_control,
             &receivers,
-            &HashSet::new(),
-            &p.bare_reads,
-            &p.number_local_uses,
-            &p.declared_locals,
+            NumberUses {
+                view_reads: &HashSet::new(),
+                bare_reads: &p.bare_reads,
+                number_local_uses: &p.number_local_uses,
+                declared_locals: &p.declared_locals,
+            },
         );
 
         let dirty_slot = ctx.func.alloca_entry(I1);
@@ -603,7 +581,10 @@ fn begin_with(
     }
     // Body region: the first `const o = <expr>` whose binding the rest of the
     // body reads or writes by static key.
-    if let Some((k, p)) = body_region_plan(ctx, body, &cands_for_body, &wide) {
+    // The loop's invariant receivers join a body region's own binding: one
+    // walk plans them together, so a read of one does not stale the other's
+    // facts (`bi.x - bj.x`, `bi` loop-invariant, `bj` per iteration).
+    if let Some((k, p)) = body_region_plan(ctx, body, &cands, &wide) {
         let pending = body_pending(ctx, p, body, k);
         let token = pending.token;
         ctx.region_loops.push(pending);
@@ -616,18 +597,10 @@ fn begin_with(
 /// A view run at the head of `stmts` (`arrays::view_run_plan`): lowered as
 /// a body region with no receiver of its own, its views guarded once at its
 /// top. Returns how many statements it lowered.
-
+///
 /// The body region of `body`: the first `const o = <expr>` whose binding the
 /// rest of the body reads or writes by static key, and its plan.
-/// `PERRY_REGION_JOINT=0` (compile time): a body region plans its own
-/// binding alone (A/B).
-fn joint_body_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_REGION_JOINT").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
-
+///
 /// `extra`: the enclosing loop's invariant receivers (eligible, never written
 /// in the loop), planned together with the per-iteration binding. Each is
 /// guarded at the split with the binding; the facts of all of them hold
@@ -682,6 +655,15 @@ fn body_region_plan(
     None
 }
 
+/// The number reads and locals of the loop.
+#[derive(Clone, Copy)]
+pub(crate) struct NumberUses<'a> {
+    pub(crate) view_reads: &'a HashSet<usize>,
+    pub(crate) bare_reads: &'a [(usize, Recv, String)],
+    pub(crate) number_local_uses: &'a HashSet<u32>,
+    pub(crate) declared_locals: &'a HashSet<u32>,
+}
+
 /// Resolve the planner's exact fresh reads against the R guaranteed by
 /// each receiver's chosen supplier, then run the existing Number-local
 /// greatest fixed point with those reads as additional leaves.
@@ -690,10 +672,12 @@ fn number_facts(
     tail: &[Stmt],
     loop_control: &[&Expr],
     receivers: &[Receiver],
-    view_reads: &HashSet<usize>,
-    bare_reads: &[(usize, Recv, String)],
-    number_local_uses: &HashSet<u32>,
-    declared_locals: &HashSet<u32>,
+    NumberUses {
+        view_reads,
+        bare_reads,
+        number_local_uses,
+        declared_locals,
+    }: NumberUses<'_>,
 ) -> (Vec<u32>, Vec<u32>) {
     let f64_reads: HashSet<usize> = bare_reads
         .iter()
@@ -760,14 +744,16 @@ fn number_facts_from_reads(
     };
     let numeric = crate::collectors::collect_numeric_by_construction_locals_in_region(
         tail,
-        &ctx.boxed_vars,
-        ctx.module_globals,
-        ctx.not_bigint_locals,
-        &empty_inits,
-        &empty_ids,
-        &empty_ids,
-        &empty_fields,
-        &ctx.reassigned_locals,
+        ConstructionInputs {
+            boxed_vars: &ctx.boxed_vars,
+            module_globals: ctx.module_globals,
+            not_bigint_locals: ctx.not_bigint_locals,
+            const_local_inits: &empty_inits,
+            numeric_ta_views: &empty_ids,
+            shape_members: &empty_ids,
+            shape_numeric_fields: &empty_fields,
+            written_elsewhere: &ctx.reassigned_locals,
+        },
         Some(&assumptions),
     );
     let mut locals: Vec<u32> = numeric
@@ -816,7 +802,7 @@ fn body_pending(ctx: &FnCtx<'_>, p: Plan, body: &[Stmt], split_at: usize) -> Pen
             uses_ptr_shape_class: false,
             keys: k.clone(),
             has_store: *st,
-            stored_mask: effective_stored_mask(*sm, k.len()),
+            stored_mask: *sm,
             boxed_mask: *bm,
             r_mask: *rm,
             vt_mask: *rm,
@@ -1000,7 +986,6 @@ pub(crate) fn is_registered(ctx: &FnCtx<'_>, token: u64) -> bool {
 /// An array-prefix region with one shared per-element receiver tail. These
 /// regions already own a plain loop, so counter range admission belongs in
 /// that same entry decision rather than another pair of loop copies.
-
 pub(crate) fn end(ctx: &mut FnCtx<'_>, token: Option<u64>) {
     if let Some(t) = token {
         close_bound_scope(ctx, t);
@@ -1254,10 +1239,12 @@ pub(crate) fn lower_split(
             tail,
             &[],
             &receivers,
-            &HashSet::new(),
-            &bare_reads,
-            &number_local_uses,
-            &declared_locals,
+            NumberUses {
+                view_reads: &HashSet::new(),
+                bare_reads: &bare_reads,
+                number_local_uses: &number_local_uses,
+                declared_locals: &declared_locals,
+            },
         )
     };
     if valid_slot.is_none() && !planned_number_locals.is_empty() {
@@ -1339,7 +1326,7 @@ pub(crate) fn lower_split(
         let scan_end = ctx.func.num_blocks();
         // The element reads are judged for JS like every bare access, and
         // for collections on their own (their base is an address).
-        let all_emitted: Vec<(usize, usize)> = active.emitted.iter().copied().collect();
+        let all_emitted: Vec<(usize, usize)> = active.emitted.to_vec();
         let ok = verify(ctx, fb, scan_start, scan_end, &all_emitted)
             && verify_exit_effects(
                 ctx,
@@ -1445,9 +1432,11 @@ pub(crate) fn lower_split(
             sites,
             word,
             &entry_tests,
-            &inline_t,
-            &spill_t,
-            &slow_l,
+            BodyGuardExits {
+                inline_l: &inline_t,
+                spill_l: &spill_t,
+                fail_l: &slow_l,
+            },
             recheck != Recheck::Always || inner.is_some(),
         )?;
     } else if copies.len() == 2 {

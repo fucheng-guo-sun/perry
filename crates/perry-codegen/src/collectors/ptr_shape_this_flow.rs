@@ -454,15 +454,14 @@ impl<'a, 'b> ThisFlowAnalysis<'a, 'b> {
             // constructor context, record them for parent-ctor parameter
             // resolution in the numeric-field proof.
             Expr::SuperCall(args, _) => {
-                if ctx.1 == "constructor" {
-                    if let Some(pos) = self.chain.iter().position(|c| c.name == ctx.0) {
-                        if let Some(parent) = self.chain.get(pos + 1) {
-                            self.super_call_args
-                                .entry(parent.name.clone())
-                                .or_default()
-                                .push(args.as_slice());
-                        }
-                    }
+                if ctx.1 == "constructor"
+                    && let Some(pos) = self.chain.iter().position(|c| c.name == ctx.0)
+                    && let Some(parent) = self.chain.get(pos + 1)
+                {
+                    self.super_call_args
+                        .entry(parent.name.clone())
+                        .or_default()
+                        .push(args.as_slice());
                 }
                 args.iter()
                     .all(|a| !expr_mentions_this(a) && self.expr_this_safe(a, ctx))
@@ -568,10 +567,8 @@ fn expr_mentions_this(e: &Expr) -> bool {
             return;
         }
         match s {
-            Stmt::Let { init, .. } => {
-                if let Some(e) = init {
-                    visit(e, found);
-                }
+            Stmt::Let { init: Some(e), .. } => {
+                visit(e, found);
             }
             Stmt::Expr(e) | Stmt::Throw(e) | Stmt::Return(Some(e), _) => visit(e, found),
             Stmt::If {

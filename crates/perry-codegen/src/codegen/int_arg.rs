@@ -41,12 +41,7 @@ const SAFE: i64 = (1 << 53) - 1;
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_INT_ARG").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_INT_ARG"))
 }
 
 fn undefined() -> String {
@@ -81,10 +76,12 @@ pub(crate) fn raise(cm: &mut CrossModuleCtx, f: &Function) {
         {
             continue;
         }
-        if let Some(&(lo, hi)) = ranges.get(&p.id) {
-            if -SAFE <= lo && lo <= hi && hi <= SAFE {
-                plan.reps[i] = SpecParamRep::IntOrUndefined { lo, hi };
-            }
+        if let Some(&(lo, hi)) = ranges.get(&p.id)
+            && -SAFE <= lo
+            && lo <= hi
+            && hi <= SAFE
+        {
+            plan.reps[i] = SpecParamRep::IntOrUndefined { lo, hi };
         }
     }
 }

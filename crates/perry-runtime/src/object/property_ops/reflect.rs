@@ -127,10 +127,10 @@ fn reflect_get_key<const CANONICAL: bool>(target: f64, key: f64, receiver: f64) 
     if lookup(target).is_some() {
         return proxy_get_with_receiver(target, property_key, recv);
     }
-    if recv.to_bits() != target.to_bits() {
-        if let Some(value) = call_getter_with_receiver(target, property_key, recv) {
-            return value;
-        }
+    if recv.to_bits() != target.to_bits()
+        && let Some(value) = call_getter_with_receiver(target, property_key, recv)
+    {
+        return value;
     }
     let recv = receiver_handle.get_nanbox_f64();
     // #10481: the Symbol resolver invokes every accessor it finds with an
@@ -168,7 +168,7 @@ pub(crate) fn call_getter_with_receiver(
     let getter_bits = if unsafe { crate::symbol::js_is_symbol(property_key) } != 0 {
         unsafe { crate::symbol::reflect_symbol_getter_closure_bits(target, property_key) }
     } else {
-        crate::object::reflect_getter_closure_bits(target, property_key)
+        crate::object::reflect_getter(target, property_key)
     }?;
     if getter_bits == 0 {
         // Accessor with no getter -> undefined.
@@ -296,24 +296,21 @@ pub(crate) fn set_resolved(target: f64, property_key: f64, value: f64, receiver:
     // array's `length` / `byteLength` / `byteOffset` / `buffer` (accessors
     // of `%TypedArray%.prototype` with no setter).
     if target.to_bits() == receiver.to_bits() {
-        if key_is_length(property_key) {
-            if let Some(arr) = array_ptr_from_value(target) {
-                return nanbox_bool(crate::array::array_set_length_reflect(arr, value));
-            }
+        if key_is_length(property_key)
+            && let Some(arr) = array_ptr_from_value(target)
+        {
+            return nanbox_bool(crate::array::array_set_length_reflect(arr, value));
         }
-        if let Some(addr) = crate::typedarray_props::typed_array_addr_from_value(target) {
-            if let Some(name) = key_to_rust_string(property_key) {
-                if matches!(
-                    name.as_str(),
-                    "length" | "byteLength" | "byteOffset" | "buffer"
-                ) {
-                    return nanbox_bool(unsafe {
-                        crate::typedarray_props::typed_array_set_property_by_name(
-                            addr, &name, value,
-                        )
-                    });
-                }
-            }
+        if let Some(addr) = crate::typedarray_props::typed_array_addr_from_value(target)
+            && let Some(name) = key_to_rust_string(property_key)
+            && matches!(
+                name.as_str(),
+                "length" | "byteLength" | "byteOffset" | "buffer"
+            )
+        {
+            return nanbox_bool(unsafe {
+                crate::typedarray_props::typed_array_set_property_by_name(addr, &name, value)
+            });
         }
     }
     // ES-module namespace imports use the namespace exotic [[Set]] operation:

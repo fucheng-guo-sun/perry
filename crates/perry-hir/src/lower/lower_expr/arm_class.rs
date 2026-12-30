@@ -36,8 +36,8 @@ pub(crate) fn lower_class_expr(
     // fresh unique name so it gets its own ClassId; the value
     // position (object property / `new` site) holds the resulting
     // ClassRef directly, so the original name is not needed at module
-    // scope. The `current_class` guard avoids renaming the rare
-    // self-referential `class C { … new C() … }` expression form.
+    // scope. The enclosing class is no exception: an expression of its name
+    // inside its body (`class C { static C = class C {…} }`) is another class.
     let (ident_name, named_display_override) = match ident_name {
         Some(n)
             if (ctx.module_class_decl_names.contains(&n)
@@ -47,8 +47,7 @@ pub(crate) fn lower_class_expr(
                 // its ClassBody.  When the surrounding binding has a different
                 // name (or there is no inferred binding), never publish that
                 // inner identifier as the registry key visible to outer code.
-                || assignment_name.as_deref() != Some(n.as_str()))
-                && ctx.current_class.as_deref() != Some(n.as_str()) =>
+                || assignment_name.as_deref() != Some(n.as_str())) =>
         {
             let synthetic = format!("{}__class_expr_{}", n, ctx.fresh_class(&n));
             (Some(synthetic), Some(n))
@@ -126,13 +125,13 @@ pub(crate) fn lower_class_expr(
     // #11153: members of an anonymous class close over the enclosing local.
     // Resolve it dynamically while lowering the body, before capture analysis;
     // the inferred name is not proof that the local holds a template class.
-    if !at_module_top && source_inner_name.is_none() {
-        if let Some(name) = assignment_name.as_ref() {
-            if let Some(local) = ctx.lookup_local(name) {
-                ctx.inferred_class_bindings.remove(name);
-                ctx.inferred_class_bindings.remove_binding(local);
-            }
-        }
+    if !at_module_top
+        && source_inner_name.is_none()
+        && let Some(name) = assignment_name.as_ref()
+        && let Some(local) = ctx.lookup_local(name)
+    {
+        ctx.inferred_class_bindings.remove(name);
+        ctx.inferred_class_bindings.remove_binding(local);
     }
     // Record the source-level inner binding name for the const-assignment
     // guard (assigning to it inside the body throws a TypeError).
@@ -380,13 +379,13 @@ pub(crate) fn lower_class_expr(
             // initializers can read the self-binding before ClassExprFresh
             // returns. Empty entries materialize that local without emitting a
             // capture refresh.
-            ctx.body_class_expr_captures.push((
+            ctx.body_class_expr_captures.push(ClassExprCaptures {
                 owner,
-                ids,
-                synthetic_name.clone(),
-                env_class.clone(),
-                class_expr.class.span.lo.0,
-            ));
+                captured: ids,
+                template: synthetic_name.clone(),
+                env_class: env_class.clone(),
+                byte_offset: class_expr.class.span.lo.0,
+            });
             Some(owner)
         } else if ids.is_empty() {
             None
@@ -395,13 +394,13 @@ pub(crate) fn lower_class_expr(
                 format!("__perry_class_expr_capture_owner_{synthetic_name}"),
                 crate::types::Type::Any,
             );
-            ctx.body_class_expr_captures.push((
+            ctx.body_class_expr_captures.push(ClassExprCaptures {
                 owner,
-                ids,
-                synthetic_name.clone(),
-                env_class.clone(),
-                class_expr.class.span.lo.0,
-            ));
+                captured: ids,
+                template: synthetic_name.clone(),
+                env_class: env_class.clone(),
+                byte_offset: class_expr.class.span.lo.0,
+            });
             Some(owner)
         }
     } else {

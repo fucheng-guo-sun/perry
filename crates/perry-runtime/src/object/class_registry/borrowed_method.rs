@@ -100,7 +100,7 @@ pub(crate) fn is_instance_of_first_evaluation(this: f64, class_id: u32) -> bool 
     if object.is_null() || unsafe { !crate::object::object_is_shaped(object) } {
         return false;
     }
-    let mut own = crate::object::js_object_get_class_id(object);
+    let mut own = crate::object::object_member_class_id(object);
     for _ in 0..32 {
         if own == class_id {
             return true;
@@ -121,14 +121,16 @@ pub(crate) fn inherits_first_evaluation(this: f64, class_id: u32) -> bool {
         return true;
     }
     let first = crate::object::class_value::class_decl_prototype_link(class_id);
+    if first.is_null() {
+        return false;
+    }
     let mut value = crate::value::JSValue::from_bits(this.to_bits());
     for _ in 0..32 {
+        if !value.is_pointer() {
+            return false;
+        }
         let object = value.as_pointer::<ObjectHeader>();
-        if first.is_null()
-            || !value.is_pointer()
-            || object.is_null()
-            || unsafe { !crate::object::object_is_shaped(object) }
-        {
+        if object.is_null() || unsafe { !crate::object::object_is_shaped(object) } {
             return false;
         }
         if object == first.cast_const() {
@@ -187,7 +189,7 @@ pub(crate) fn call_at_home(home: f64, code: usize, this: f64, run: impl FnOnce(f
         undefined
     } else if is_class_object_value(home) {
         let object = crate::value::JSValue::from_bits(home.to_bits()).as_pointer::<ObjectHeader>();
-        let class_id = crate::object::js_object_get_class_id(object);
+        let class_id = crate::object::object_member_class_id(object);
         enter_borrowed_method(class_id, code, Some(home), this);
         note_borrowed_receiver(this, home);
         home

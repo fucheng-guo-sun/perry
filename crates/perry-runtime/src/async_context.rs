@@ -100,6 +100,17 @@ pub(crate) unsafe fn finalize_snapshot_holder(cell: *mut AsyncSnapshotHolder) {
 }
 
 impl AsyncContextSnapshot {
+    /// The snapshot of a job without entries enqueued outside any guest task.
+    #[inline(always)]
+    pub(crate) fn default_for_job() -> Self {
+        Self {
+            entries: Vec::new(),
+            job_domain: None,
+            #[cfg(perry_gc_instruments)]
+            snap_init: crate::snap_census::job_owner(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.job_domain.is_none()
     }
@@ -198,6 +209,20 @@ fn discard_disabled_entries(snapshot: &mut AsyncContextSnapshot) {
     snapshot
         .entries
         .retain(|entry| entry.generation == entry.token.generation.load(Ordering::Acquire));
+}
+
+/// The running code has no AsyncLocalStorage entry and belongs to no guest
+/// task: [`capture_context`] would answer the default snapshot, and a job
+/// enqueued now needs no `prepare_job_enqueue`.
+#[inline(always)]
+pub(crate) fn active_is_default() -> bool {
+    ACTIVE_CONTEXT.with(|ctx| ctx.borrow().is_empty())
+}
+
+/// The running code belongs to no guest task.
+#[inline(always)]
+pub(crate) fn outside_guest_tasks() -> bool {
+    ACTIVE_CONTEXT.with(|ctx| ctx.borrow().job_domain.is_none())
 }
 
 pub fn capture_context() -> AsyncContextSnapshot {
@@ -613,16 +638,17 @@ pub fn take_store(token: i64) -> Option<(u64, Vec<f64>)> {
 /// callers and prevents inert context entries from accumulating.
 pub fn restore_store(token: i64, stores: Option<(u64, Vec<f64>)>) {
     remove_store(token);
-    if let Some((generation, stores)) = stores {
-        if !stores.is_empty() && generation == token_generation(token) {
-            ACTIVE_CONTEXT.with(|ctx| {
-                ctx.borrow_mut().entries.push(AsyncContextEntry {
-                    token: unsafe { clone_token(token) },
-                    generation,
-                    stores,
-                });
+    if let Some((generation, stores)) = stores
+        && !stores.is_empty()
+        && generation == token_generation(token)
+    {
+        ACTIVE_CONTEXT.with(|ctx| {
+            ctx.borrow_mut().entries.push(AsyncContextEntry {
+                token: unsafe { clone_token(token) },
+                generation,
+                stores,
             });
-        }
+        });
     }
 }
 
@@ -746,6 +772,22 @@ pub(crate) fn test_snapshot_token_lifetime(
 ) -> impl Fn() -> bool + use<> {
     let token = Arc::downgrade(&snapshot.entries[0].token);
     move || token.strong_count() != 0
+}
+
+/// Apply every displaced context above the lexical prefix, newest first.
+#[cfg(any(test, target_os = "wasi"))]
+pub(crate) fn restore_context_guard_depth(depth: usize) {
+    debug_assert!(depth <= context_guard_depth());
+    loop {
+        let action = CONTEXT_GUARDS.with(|guards| {
+            let mut guards = guards.borrow_mut();
+            (guards.len() > depth).then(|| guards.pop()).flatten()
+        });
+        match action {
+            Some(action) => apply_context_guard(action),
+            None => break,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -879,21 +921,5 @@ mod tests {
             js_async_context_als_get_store(handle).to_bits(),
             crate::value::TAG_UNDEFINED
         );
-    }
-}
-
-/// Apply every displaced context above the lexical prefix, newest first.
-#[cfg(any(test, target_os = "wasi"))]
-pub(crate) fn restore_context_guard_depth(depth: usize) {
-    debug_assert!(depth <= context_guard_depth());
-    loop {
-        let action = CONTEXT_GUARDS.with(|guards| {
-            let mut guards = guards.borrow_mut();
-            (guards.len() > depth).then(|| guards.pop()).flatten()
-        });
-        match action {
-            Some(action) => apply_context_guard(action),
-            None => break,
-        }
     }
 }

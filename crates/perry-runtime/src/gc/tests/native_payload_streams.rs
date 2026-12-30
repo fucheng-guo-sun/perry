@@ -66,10 +66,10 @@ fn anon_rss_bytes() -> usize {
             .and_then(|n| n.parse::<usize>().ok())
             .map(|k| k * 1024)
     }
-    if let Ok(t) = std::fs::read_to_string("/proc/self/smaps_rollup") {
-        if let Some(b) = kb(&t, "Anonymous:") {
-            return b;
-        }
+    if let Ok(t) = std::fs::read_to_string("/proc/self/smaps_rollup")
+        && let Some(b) = kb(&t, "Anonymous:")
+    {
+        return b;
     }
     let t = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     match (kb(&t, "VmRSS:"), kb(&t, "RssFile:")) {
@@ -146,6 +146,7 @@ fn z8_churn_releases_every_codec_at_completion_and_drops_every_payload() {
         crate::node_stream::js_node_stream_method_destroy(
             handle(rot.get_nanbox_f64()),
             f64::from_bits(TAG_UNDEFINED),
+            f64::from_bits(crate::value::TAG_UNDEFINED),
         );
         pump();
     }

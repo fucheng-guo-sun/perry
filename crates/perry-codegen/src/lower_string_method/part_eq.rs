@@ -11,6 +11,7 @@
 //! the calls they replace decide, and the slow arm is the ordinary lowering
 //! on the evaluated operands, so a wrong annotation changes no answer.
 
+use crate::lower_call::property_get::StringMethodCall;
 use anyhow::Result;
 use perry_hir::Expr;
 
@@ -74,6 +75,7 @@ fn try_index(ctx: &mut FnCtx<'_>, left: &Expr, right: &Expr) -> Result<Option<St
         return Ok(None);
     }
     let operands = std::slice::from_ref(index.as_ref());
+    let entry = crate::expr::index_get::string_index_entry(ctx, index);
     crate::expr::with_character_read(ctx, object, operands, |ctx| {
         crate::rooting::with_operands_rooted(
             ctx,
@@ -81,7 +83,7 @@ fn try_index(ctx: &mut FnCtx<'_>, left: &Expr, right: &Expr) -> Result<Option<St
             |ctx, vals| {
                 let (recv, idx) = (vals[0].clone(), vals[1].clone());
                 Ok(super::char_code_at::lower_index_is_inline(
-                    ctx, object, &recv, &idx, unit,
+                    ctx, object, &recv, &idx, entry, unit,
                 ))
             },
         )
@@ -215,7 +217,16 @@ fn try_range(
     } else {
         let enclosing = ctx.strings.replace_pending_callee_text(callee_text.clone());
         let value = crate::lower_call::property_get::emit_tag_guarded_string_call(
-            ctx, object, property, args, 0, &recv, &values, pre_read,
+            ctx,
+            StringMethodCall {
+                object,
+                property,
+                args,
+                call_byte_offset: 0,
+            },
+            &recv,
+            &values,
+            pre_read,
         );
         ctx.strings.replace_pending_callee_text(enclosing);
         value?

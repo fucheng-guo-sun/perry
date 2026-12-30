@@ -7,6 +7,12 @@ pub(in crate::builtins) fn unknown_method(m: &mut Model, call: CallId, why: &str
     unknown_method_proto(m, call, why, None, false)
 }
 
+/// `unknown_method` whose reason `why` is interned as `r`.
+pub(in crate::builtins) fn unknown_method_reason(m: &mut Model, call: CallId, why: &str, r: u32) {
+    debug_assert_eq!(m.reasons[r as usize], why);
+    unknown_method_held(m, call, why, Some(r), None, Recv::Given, None)
+}
+
 /// `unknown_method`, where argument `proto` becomes a prototype
 /// (`Object.create`, `setPrototypeOf`): reachable only along the prototype
 /// chain of the object it ends up in, it escapes as the prototypes of an
@@ -59,7 +65,7 @@ pub(in crate::builtins) fn unknown_ns_method(
     let holder = crate::family_reach::tok_bound(m, t);
     let r = m.reason(why);
     m.held_state_sink(t, r);
-    unknown_method_held(m, call, why, None, Recv::Own, Some(holder))
+    unknown_method_held(m, call, why, Some(r), None, Recv::Own, Some(holder))
 }
 
 pub(in crate::builtins) fn unknown_method_at(
@@ -69,15 +75,17 @@ pub(in crate::builtins) fn unknown_method_at(
     proto: Option<usize>,
     recv: Recv,
 ) {
-    unknown_method_held(m, call, why, proto, recv, None)
+    unknown_method_held(m, call, why, None, proto, recv, None)
 }
 
+/// `reason`: the id `why` is interned under, when the caller has it.
 /// `holder`: the bound of the method's result when the call names no
 /// receiver (`Some(None)`: none); `None`: derived from the receiver.
 fn unknown_method_held(
     m: &mut Model,
     call: CallId,
     why: &str,
+    reason: Option<u32>,
     proto: Option<usize>,
     recv: Recv,
     holder: Option<Option<crate::family_reach::TopBound>>,
@@ -121,25 +129,26 @@ fn unknown_method_held(
             .take()
             .filter(|(_, _, is_call, id)| *is_call && *id == call)
             .map(|(t, a, _, _)| (t, a));
-        unknown_method_proto_inner(m, call, why, proto, recv, holder);
+        unknown_method_proto_inner(m, call, why, reason, proto, recv, holder);
         let d = m.diagnostic.as_mut().unwrap();
         d.cur_call = saved.0;
         d.census.as_mut().unwrap().active_gate = saved.1;
         return;
     }
-    unknown_method_proto_inner(m, call, why, proto, recv, holder);
+    unknown_method_proto_inner(m, call, why, reason, proto, recv, holder);
 }
 fn unknown_method_proto_inner(
     m: &mut Model,
     call: CallId,
     why: &str,
+    reason: Option<u32>,
     proto: Option<usize>,
     recv: Recv,
     holder: Option<Option<crate::family_reach::TopBound>>,
 ) {
     m.diagnostic_builtin(call, |_| format!("opaque-summary:{why}"));
     let c = m.calls[call as usize].clone();
-    let r = m.reason(why);
+    let r = reason.unwrap_or_else(|| m.reason(why));
     for (i, &a) in c.args.iter().enumerate() {
         if proto == Some(i) {
             let n = m.node_l("proto-arg");
@@ -199,59 +208,4 @@ pub(in crate::builtins) fn implicit_args(m: &mut Model, call: CallId, why: &str,
             },
         );
     }
-}
-
-/// Another unit's accessor on a shared object (`Model::replay_shared`), a
-/// function this unit cannot see: what a lookup reached it from (its
-/// receiver) and what a setter is given reach that unit's code, and a
-/// getter returns an unknown value.
-pub fn other_unit_accessor(m: &mut Model) -> Tok {
-    if let Some(t) = m.other_accessor {
-        return t;
-    }
-    let fx = m.funcs.len() as FnIdx;
-    let tok = m.tok(TokKind::Func(fx, NO_CTX));
-    let this = m.node_l("this(another unit's accessor)");
-    let ret = m.node_l("ret(another unit's accessor)");
-    let args_all = m.node_l("args(another unit's accessor)");
-    let p = m.node_l("another unit's accessor-param");
-    let r = m.reason("given to another unit's accessor");
-    m.sink_node(this, r);
-    m.sink_node(p, r);
-    m.add_top(ret, |_| "result of another unit's accessor".into());
-    m.add_prim(ret, prim::ALL);
-    m.funcs.push(FuncInfo {
-        #[cfg(test)]
-        body_packet: Default::default(),
-        module: 0,
-        func_id: u32::MAX,
-        raise: u32::MAX,
-        name: "<another unit's accessor>".into(),
-        params: vec![p],
-        rest: None,
-        this,
-        ret,
-        args_all,
-        has_arguments: false,
-        arguments: None,
-        own_test: crate::model::OwnTestBody::Unknown,
-        token: tok,
-        ctor_of: None,
-        lexical_this: false,
-        no_summary: true,
-        foreign_params: true,
-        gen_proto: None,
-        gen_fn_protos: None,
-        gen_async: false,
-        gen_reyields: false,
-        proto: None,
-        captures: Vec::new(),
-        forwards_super: false,
-        at_most_once: None,
-        parent: NO_FN,
-        forwarded: false,
-        ret_param: None,
-    });
-    m.other_accessor = Some(tok);
-    tok
 }

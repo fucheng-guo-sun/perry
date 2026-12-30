@@ -47,7 +47,7 @@ include!(concat!(env!("OUT_DIR"), "/realm-metadata.rs"));
 // a corruption suspect; use the system allocator (libsystem_malloc, solid on
 // watchOS) on 32-bit. Keep mimalloc's speed on 64-bit.
 // `alloc-mimalloc` (default-on) can be dropped by a size-optimized rebuild
-// (`PERRY_SIZE_OPT`), trading the faster allocator for ~140 KB of binary.
+// that trades the faster allocator for ~140 KB of binary.
 #[cfg(all(
     target_pointer_width = "64",
     feature = "alloc-mimalloc",
@@ -115,7 +115,7 @@ macro_rules! cteval {
 /// iteration callback), where the runner link's `--wrap` gate does not
 /// reach; the funnel is where such a callee would run. Only the runner's
 /// runtime (`PERRY_RUNTIME_CTEVAL_RUNNER=1`, `cfg(perry_cteval_runner)`,
-/// `scripts/build_cteval_runtime.sh`) checks: in every other build this
+/// `scripts/build/cteval_runtime.sh`) checks: in every other build this
 /// expands to nothing, so a program's runtime has no trace of it.
 macro_rules! cteval_callee {
     ($funnel:literal, $info:expr_2021) => {
@@ -128,15 +128,16 @@ macro_rules! cteval_callee {
 // scope for every module below it. See its module docs for #7672.
 #[macro_use]
 pub mod per_test_global;
+// Before every module that declares a thread-local.
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+#[macro_use]
+mod single_thread_local;
 /// The realm declaration guard, for this crate's tests and for test crates
 /// that link providers of its hooks.
 #[cfg(any(test, feature = "declaration-guard"))]
 pub mod declaration_guard;
 #[cfg(test)]
 pub(crate) mod test_isolation;
-
-#[macro_use]
-mod wasm_image;
 
 pub mod abi_trampoline;
 pub mod agent;
@@ -225,6 +226,7 @@ pub mod clone_markers;
 pub mod closure;
 pub mod cluster;
 pub mod cluster_sched;
+pub(crate) mod collection_hook_slots;
 pub mod collection_iter;
 pub mod collection_iter_object;
 pub mod collection_receiver;
@@ -351,6 +353,7 @@ pub use node_submodules::{
 #[cfg(feature = "external-gc")]
 pub mod frontend_module;
 pub mod object;
+pub(crate) mod object_value_doors;
 pub mod os;
 pub mod path;
 pub mod perf_histogram;
@@ -383,6 +386,7 @@ pub mod temporal;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text;
+mod text_rule;
 pub mod timer;
 /// #7469: one `_tlv_get_addr` for the whole allocation hot path.
 #[doc(hidden)]
@@ -834,10 +838,10 @@ pub(crate) mod stdlib_pump {
     /// point runs (e.g. `js_node_http_create_server`).
     #[unsafe(no_mangle)]
     pub extern "C" fn js_register_aux_pump(f: extern "C" fn() -> i32) {
-        if let Ok(mut pumps) = AUX_PUMPS.lock() {
-            if !pumps.contains(&f) {
-                pumps.push(f);
-            }
+        if let Ok(mut pumps) = AUX_PUMPS.lock()
+            && !pumps.contains(&f)
+        {
+            pumps.push(f);
         }
     }
 
@@ -855,10 +859,10 @@ pub(crate) mod stdlib_pump {
     #[unsafe(no_mangle)]
     pub extern "C" fn js_register_agent_aux_pump(f: extern "C" fn() -> i32) {
         js_register_aux_pump(f);
-        if let Ok(mut pumps) = AUX_AGENT_PUMPS.lock() {
-            if !pumps.contains(&f) {
-                pumps.push(f);
-            }
+        if let Ok(mut pumps) = AUX_AGENT_PUMPS.lock()
+            && !pumps.contains(&f)
+        {
+            pumps.push(f);
         }
     }
 
@@ -883,10 +887,10 @@ pub(crate) mod stdlib_pump {
     /// pointer.
     #[unsafe(no_mangle)]
     pub extern "C" fn js_register_aux_tick_begin(f: extern "C" fn()) {
-        if let Ok(mut hooks) = AUX_TICK_BEGIN_HOOKS.lock() {
-            if !hooks.contains(&f) {
-                hooks.push(f);
-            }
+        if let Ok(mut hooks) = AUX_TICK_BEGIN_HOOKS.lock()
+            && !hooks.contains(&f)
+        {
+            hooks.push(f);
         }
     }
 
@@ -924,11 +928,11 @@ pub(crate) mod stdlib_pump {
     /// ext crate reports live handles (e.g. a listening HTTP server).
     #[unsafe(no_mangle)]
     pub extern "C" fn js_register_aux_has_active(f: extern "C" fn() -> i32) {
-        if let Ok(mut fns) = AUX_HAS_ACTIVE.lock() {
-            if !fns.contains(&f) {
-                fns.push(f);
-                AUX_HAS_ACTIVE_LEN.store(fns.len(), Ordering::Release);
-            }
+        if let Ok(mut fns) = AUX_HAS_ACTIVE.lock()
+            && !fns.contains(&f)
+        {
+            fns.push(f);
+            AUX_HAS_ACTIVE_LEN.store(fns.len(), Ordering::Release);
         }
     }
 

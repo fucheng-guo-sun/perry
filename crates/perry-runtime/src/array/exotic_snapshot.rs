@@ -50,7 +50,7 @@ pub(super) unsafe fn exotic_snapshot_to(
         let out = out.with_mut_ptr::<ArrayHeader, _>(|out_ptr| out_ptr);
         if !keep_holes {
             // The fresh store is all holes; an absent index reads `undefined`.
-            let slots = array_elements_ptr(out as *const ArrayHeader) as *mut u64;
+            let slots = array_elements_ptr(out as *const ArrayHeader);
             for i in 0..len as usize {
                 // GC_STORE_AUDIT(POINTER_FREE): the immediate undefined tag into an unpublished array.
                 std::ptr::write(slots.add(i), crate::value::TAG_UNDEFINED);
@@ -177,6 +177,28 @@ pub(crate) unsafe fn array_for_each_own_slot_at(
         },
         visit,
     )
+}
+
+/// The own element at `index` of a plain Array; `None` for a hole, an absent
+/// index and an accessor. Runs no program code and does not collect.
+///
+/// # Safety
+/// `arr` is a live, forwarding-resolved plain Array.
+pub(crate) unsafe fn array_own_data_element(arr: *const ArrayHeader, index: u32) -> Option<f64> {
+    if index >= (*arr).length {
+        return None;
+    }
+    let is_accessor = super::array_has_element_accessors_resolved(arr)
+        && crate::object::get_accessor_descriptor(arr as usize, &index.to_string()).is_some();
+    if is_accessor {
+        return None;
+    }
+    let value = if index < (*arr).capacity {
+        f64::from_bits(*(array_elements_ptr(arr) as *const u64).add(index as usize))
+    } else {
+        super::named_props::array_named_property_get_by_name(arr, &index.to_string())?
+    };
+    (value.to_bits() != crate::value::TAG_HOLE).then_some(value)
 }
 
 unsafe fn array_for_each_own_element_with(

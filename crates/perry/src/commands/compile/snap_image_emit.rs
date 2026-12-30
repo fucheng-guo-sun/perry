@@ -11,17 +11,10 @@
 //! proof lists every section whose address or size differs. B1 does not use
 //! the section yet.
 //!
-//! The file format is the runtime's own, included unchanged.
+//! The file format is `perry_abi::snap_image`, shared with the runtime.
 
-// The compiler writes the image and reads only part of the shared format.
-#[allow(dead_code)]
-#[path = "../../../../perry-runtime/src/snap_image/format.rs"]
-mod format;
-#[allow(dead_code)]
-#[path = "../../../../perry-runtime/src/snap_image/format_read.rs"]
-mod format_read;
-
-use format::{Cell, Image, Val, Word};
+use perry_abi::snap_image::{self as format, Cell, Image, Val, Word};
+use perry_abi::snap_image_read as format_read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -184,9 +177,7 @@ const PRISTINE: &[&str] = &[
     "perry_runtime::os::PROCESS_ENTRY_PATH",
     "perry_runtime::process_startup::ignore_sigpipe_at_startup",
     "perry_runtime::tls_hot::maybe_install_stats_hook",
-    "perry_runtime::gc::cycle_malloc_trim::allocator_purge_enabled",
     "perry_runtime::gc::policy::gc_scavenge_nursery_cap_bytes",
-    "perry_runtime::gc::roots::stack_maps::lazy_stack_maps_enabled",
     "perry_runtime::gc::roots::stack_maps::STACK_MAPS",
     "perry_runtime::gc::roots::stack_maps::STACK_MAPS_INITIALIZED",
     "perry_runtime::gc::roots::stack_maps::STACK_MAPS_REBUILD_OWED",
@@ -797,7 +788,10 @@ pub(super) struct Prepared {
     b0_dump: String,
 }
 
-fn probe(b: &Path) -> Result<(Symtab, Vec<Sec>, Vec<(u64, String)>), String> {
+/// Rows of (virtual address, normalised row).
+type ProgramHeaders = Vec<(u64, String)>;
+
+fn probe(b: &Path) -> Result<(Symtab, Vec<Sec>, ProgramHeaders), String> {
     let p = b.to_string_lossy();
     let st = parse_syms(&tool("readelf", &["-sW", &p])?);
     let secs = parse_secs(&tool("readelf", &["-SW", &p])?);
@@ -806,7 +800,7 @@ fn probe(b: &Path) -> Result<(Symtab, Vec<Sec>, Vec<(u64, String)>), String> {
 }
 
 /// The program header rows of `readelf -lW` as (virtual address, normalised row).
-fn parse_phdrs(text: &str) -> Vec<(u64, String)> {
+fn parse_phdrs(text: &str) -> ProgramHeaders {
     let mut out = Vec::new();
     let mut on = false;
     for l in text.lines() {
@@ -885,12 +879,12 @@ pub(super) fn prepare(b0: &Path, work: &Path, target: Option<&str>) -> Result<Pr
     let img = format_read::decode(&bytes)?;
     if std::env::var_os("PERRY_SNAP_IMAGE_LIST_PAST_STOPS").is_some() {
         // Test only: name the words past a stop; the stop itself stays.
-        if let Ok((syms, _, _)) = probe(b0) {
-            if let Some(ds) = find_sym(&syms, "__data_start") {
-                let c = classify_with(&img.words, &syms, ds, !img.registry.is_empty());
-                if !c.unresolved.is_empty() {
-                    let _ = std::fs::write(unresolved_path(b0), c.unresolved.join("\n"));
-                }
+        if let Ok((syms, _, _)) = probe(b0)
+            && let Some(ds) = find_sym(&syms, "__data_start")
+        {
+            let c = classify_with(&img.words, &syms, ds, !img.registry.is_empty());
+            if !c.unresolved.is_empty() {
+                let _ = std::fs::write(unresolved_path(b0), c.unresolved.join("\n"));
             }
         }
     }
@@ -1622,7 +1616,7 @@ mod unit_tests {
     #[test]
     fn a_concat_site_slot_is_pristine_only_while_it_holds_a_string() {
         let t = parse_syms(SY);
-        let s = Val::Scalar(0x7FF9_0000_0000_6e30);
+        let s = Val::Scalar(0x7FF9_0000_0000_6E30);
         let ok = classify(
             &[
                 w(format::WORD_DATA, 0x40, s.clone()),

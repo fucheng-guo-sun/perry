@@ -369,6 +369,20 @@ impl<'a> RootedGroup<'a> {
         AccArray(self.accs.len() - 1)
     }
 
+    /// [`Self::begin_array`] for the `count` arguments of a console call.
+    pub(crate) fn begin_console_args(&mut self, ctx: &mut FnCtx<'_>, count: &str) -> AccArray {
+        let slot = temp_root::rooted_console_args_begin(ctx, count);
+        self.note_slot(Some(slot.clone()));
+        self.accs.push(slot);
+        AccArray(self.accs.len() - 1)
+    }
+
+    /// Append one argument to an array of [`Self::begin_console_args`].
+    pub(crate) fn push_console_arg(&mut self, ctx: &mut FnCtx<'_>, acc: AccArray, value: &str) {
+        let slot = self.accs[acc.0].clone();
+        temp_root::rooted_console_args_push(ctx, &slot, value);
+    }
+
     /// Root an array this group did not allocate — the inline-constructed
     /// rest bundle — so one release still drops operands and arrays together.
     pub(crate) fn adopt_array(&mut self, ctx: &mut FnCtx<'_>, arr: &str) -> AccArray {
@@ -455,6 +469,23 @@ pub(crate) fn new_target_save(ctx: &mut FnCtx<'_>, new_target: &str) -> NewTarge
 pub(crate) fn new_target_save_for_super(ctx: &mut FnCtx<'_>) -> Option<NewTargetSave> {
     let slot = ctx.new_target_stack.last()?.clone();
     let target = ctx.block().load(DOUBLE, &slot);
+    Some(new_target_save(ctx, &target))
+}
+
+/// Publish class `class_name` as `new.target` for a call of the imported
+/// constructor `ctor`, unless no constructor that runs in it reads the target.
+pub(crate) fn new_target_save_for_imported(
+    ctx: &mut FnCtx<'_>,
+    class_name: &str,
+    ctor: &crate::codegen::ImportedCtor,
+) -> Option<NewTargetSave> {
+    if !ctor.reads_new_target {
+        return None;
+    }
+    let target = match ctx.class_ids.get(class_name).copied() {
+        Some(cid) => crate::expr::emit_class_value_cached(ctx, cid),
+        None => crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)),
+    };
     Some(new_target_save(ctx, &target))
 }
 

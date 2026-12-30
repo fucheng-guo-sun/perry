@@ -30,14 +30,14 @@
 //! routinely delivers two `'change'` events per write on Linux, so consumers
 //! already debounce.
 //!
-//! The walker is used only as [`PollHandle`]: the fallback when the native
+//! The walker is the fallback when the native
 //! watch cannot be established (inotify watch limit, an unsupported target,
 //! or `PERRY_FS_WATCH_POLL=1`). It runs on its own thread — the walk never
 //! blocks the loop — and paces itself to at most 1/[`POLL_DUTY_DIVISOR`] of
 //! one core: each walk's duration times [`POLL_DUTY_DIVISOR`], clamped to
 //! [[`POLL_MIN_INTERVAL_MS`], [`POLL_MAX_INTERVAL_MS`]].
 //!
-//! WASI runs no threads, so there every watcher is a [`TimerPoll`]: the same
+//! WASI runs no threads, so there every watcher uses `timer_poll::TimerPoll`: the same
 //! walk and pacing, driven by a runtime interval on the JS thread.
 
 use crate::agent_state::fs;
@@ -429,6 +429,18 @@ mod native {
     #[cfg(not(unix))]
     const ENOENT_CODE: i32 = 2;
 
+    /// True in a destructor that runs while the process ends. Windows ends every
+    /// other thread first, so the thread of `notify` answers no request then.
+    #[cfg(windows)]
+    fn process_is_ending() -> bool {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlDllShutdownInProgress() -> u8;
+        }
+        // SAFETY: no arguments, reads a flag of the process.
+        unsafe { RtlDllShutdownInProgress() != 0 }
+    }
+
     fn errno_error(code: i32) -> WatchError {
         WatchError {
             errno: Some(code),
@@ -491,6 +503,10 @@ mod native {
         }
 
         pub(super) fn unwatch(&mut self, root: &Path) {
+            #[cfg(windows)]
+            if process_is_ending() {
+                return;
+            }
             let _ = self.0.unwatch(root);
         }
     }
@@ -586,7 +602,10 @@ pub(super) enum Backend {
     },
     /// The walker fallback; the handle is held for its `Drop`, which stops
     /// the thread.
+    #[cfg(not(target_os = "wasi"))]
     Poll { _handle: PollHandle },
+    #[cfg(any(target_os = "wasi", test))]
+    Timer(timer_poll::TimerPoll),
 }
 
 impl Backend {
@@ -594,16 +613,20 @@ impl Backend {
     /// cannot be established the walker takes over (the caller has already
     /// validated that `path` exists, so ENOENT was thrown before this).
     pub(super) fn start(id: usize, path: &str, recursive: bool) -> Backend {
-        if !cfg!(target_os = "wasi") && !force_poll() {
-            if let Ok(backend) = start_native(id, path, recursive) {
-                return backend;
-            }
+        if !cfg!(target_os = "wasi")
+            && !force_poll()
+            && let Ok(backend) = start_native(id, path, recursive)
+        {
+            return backend;
         }
         // Resolve once, like the native path: a later `process.chdir` must
         // not move a relative watch target under the poller.
         let resolved = fs::canonicalize(path)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| path.to_string());
+        #[cfg(target_os = "wasi")]
+        return Backend::Timer(timer_poll::TimerPoll::spawn(id, resolved, recursive));
+        #[cfg(not(target_os = "wasi"))]
         Backend::Poll {
             _handle: PollHandle::spawn(id, resolved, recursive),
         }
@@ -710,9 +733,6 @@ pub(super) fn poll_interval_for(walk: Duration) -> Duration {
     )
 }
 
-#[cfg(target_os = "wasi")]
-use timer_poll::TimerPoll as PollHandle;
-
 #[cfg(not(target_os = "wasi"))]
 pub(super) struct PollHandle {
     active: Arc<AtomicBool>,
@@ -806,13 +826,8 @@ mod timer_poll {
         due: Instant,
     }
 
-    thread_local! {
-        /// Watcher id → walker state, read by that watcher's interval.
-        static WALKS: RefCell<HashMap<usize, Walk>> = RefCell::new(HashMap::new());
-    }
-
     pub(in crate::fs::dir_glob_watch) struct TimerPoll {
-        id: usize,
+        walk: Walk,
         timer: i64,
     }
 
@@ -824,7 +839,6 @@ mod timer_poll {
                 recursive,
                 due: Instant::now(),
             };
-            WALKS.with(|walks| walks.borrow_mut().insert(id, walk));
             let tick = js_closure_alloc(crate::fn_info!(tick, 0; with_declared(0)), 1);
             js_closure_set_capture_f64(tick, 0, id as f64);
             let timer =
@@ -832,24 +846,23 @@ mod timer_poll {
             // The watcher keeps the loop alive (`persistent`, `ref`), not this:
             // an unref'd timer still fires while something else does.
             crate::timer::js_timer_unref(timer);
-            TimerPoll { id, timer }
+            TimerPoll { walk, timer }
+        }
+
+        pub(in crate::fs::dir_glob_watch) fn step(&mut self, id: usize) {
+            self.walk.step(id);
         }
     }
 
     impl Drop for TimerPoll {
         fn drop(&mut self) {
             crate::timer::clearInterval(self.timer);
-            let _ = WALKS.try_with(|walks| walks.borrow_mut().remove(&self.id));
         }
     }
 
     extern "C" fn tick(closure: *const ClosureHeader, _this: crate::closure::JsThis) -> f64 {
         let id = js_closure_get_capture_f64(closure, 0) as usize;
-        WALKS.with(|walks| {
-            if let Some(walk) = walks.borrow_mut().get_mut(&id) {
-                walk.step(id);
-            }
-        });
+        super::super::watch::poll_timer(id);
         f64::from_bits(crate::value::TAG_UNDEFINED)
     }
 
@@ -875,6 +888,111 @@ mod timer_poll {
     }
 }
 
+#[cfg(all(test, not(target_os = "macos")))]
+mod notify_tests {
+    use super::native::{classify, watch_error_from_notify};
+    use super::*;
+    use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
+    use notify::{Event, EventKind};
+
+    fn classes(kind: EventKind) -> Vec<Option<EventClass>> {
+        let event = Event::new(kind).add_path(PathBuf::from("/w/a"));
+        let raw = classify(Source::Shared, event);
+        if raw.is_empty() {
+            return vec![None];
+        }
+        raw.into_iter()
+            .map(|item| match item {
+                RawEvent::Native { class, .. } => Some(class),
+                _ => panic!("classify only produces Native events"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn classify_maps_onto_nodes_two_event_names() {
+        assert_eq!(
+            classes(EventKind::Create(CreateKind::File)),
+            vec![Some(EventClass::Rename)]
+        );
+        assert_eq!(
+            classes(EventKind::Remove(RemoveKind::Any)),
+            vec![Some(EventClass::Rename)]
+        );
+        assert_eq!(
+            classes(EventKind::Modify(ModifyKind::Name(RenameMode::Any))),
+            vec![Some(EventClass::Rename)]
+        );
+        assert_eq!(
+            classes(EventKind::Modify(ModifyKind::Data(DataChange::Content))),
+            vec![Some(EventClass::Change)]
+        );
+        assert_eq!(
+            classes(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))),
+            vec![Some(EventClass::Change)]
+        );
+        assert_eq!(classes(EventKind::Any), vec![Some(EventClass::Change)]);
+    }
+
+    #[test]
+    fn classify_drops_what_libuv_never_subscribes_to() {
+        use notify::event::{AccessKind, AccessMode};
+        assert_eq!(
+            classes(EventKind::Access(AccessKind::Close(AccessMode::Write))),
+            vec![None],
+            "IN_CLOSE_WRITE is not in libuv's inotify mask — it must not become a third 'change'"
+        );
+        assert_eq!(classes(EventKind::Other), vec![None]);
+    }
+
+    #[test]
+    fn classify_emits_one_event_per_path() {
+        let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(PathBuf::from("/w/old"))
+            .add_path(PathBuf::from("/w/new"));
+        let raw = classify(Source::Own(7), event);
+        let paths: Vec<PathBuf> = raw
+            .into_iter()
+            .map(|item| match item {
+                RawEvent::Native {
+                    source,
+                    path,
+                    class,
+                } => {
+                    assert_eq!(source, Source::Own(7));
+                    assert_eq!(class, EventClass::Rename);
+                    path
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/w/old"), PathBuf::from("/w/new")]
+        );
+    }
+
+    #[test]
+    fn notify_errors_keep_their_errno() {
+        let (paths, error) = watch_error_from_notify(
+            notify::Error::io(std::io::Error::from_raw_os_error(28))
+                .add_path(PathBuf::from("/w/root")),
+        );
+        assert_eq!(paths, vec![PathBuf::from("/w/root")]);
+        assert_eq!(error.errno, Some(28));
+        let (_, generic) = watch_error_from_notify(notify::Error::generic("boom"));
+        assert_eq!(generic.errno, None);
+        assert_eq!(generic.message, "boom");
+    }
+}
+
+pub(crate) fn install_tls_resolvers() {
+    crate::fs_hook_slots::install_watch_resolvers(
+        watch_queue_tls::resolve,
+        watch_shared_tls::resolve,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +1004,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("perry-timer-poll-{}", std::process::id()));
         std::fs::create_dir(&dir).expect("create an exclusively owned test directory");
         let poll = timer_poll::TimerPoll::spawn(7, dir.to_string_lossy().into_owned(), false);
+        super::super::watch::install_test_timer(7, Backend::Timer(poll));
         let tick = || {
             std::thread::sleep(Duration::from_millis(2 * POLL_MIN_INTERVAL_MS));
             crate::timer::js_timer_tick();
@@ -901,7 +1020,7 @@ mod tests {
         assert_eq!(tick(), [(7, "rename", "a".to_string())]);
         std::fs::write(dir.join("a"), b"22").unwrap();
         assert_eq!(tick(), [(7, "change", "a".to_string())]);
-        drop(poll);
+        super::super::watch::remove_test_timer(7);
         std::fs::write(dir.join("b"), b"1").unwrap();
         assert!(tick().is_empty(), "a closed watcher must stop polling");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1020,109 +1139,4 @@ mod tests {
         assert_eq!(queue.len.load(Ordering::Acquire), 0);
         assert!(queue.drain().is_empty());
     }
-}
-
-#[cfg(all(test, not(target_os = "macos")))]
-mod notify_tests {
-    use super::native::{classify, watch_error_from_notify};
-    use super::*;
-    use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
-    use notify::{Event, EventKind};
-
-    fn classes(kind: EventKind) -> Vec<Option<EventClass>> {
-        let event = Event::new(kind).add_path(PathBuf::from("/w/a"));
-        let raw = classify(Source::Shared, event);
-        if raw.is_empty() {
-            return vec![None];
-        }
-        raw.into_iter()
-            .map(|item| match item {
-                RawEvent::Native { class, .. } => Some(class),
-                _ => panic!("classify only produces Native events"),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn classify_maps_onto_nodes_two_event_names() {
-        assert_eq!(
-            classes(EventKind::Create(CreateKind::File)),
-            vec![Some(EventClass::Rename)]
-        );
-        assert_eq!(
-            classes(EventKind::Remove(RemoveKind::Any)),
-            vec![Some(EventClass::Rename)]
-        );
-        assert_eq!(
-            classes(EventKind::Modify(ModifyKind::Name(RenameMode::Any))),
-            vec![Some(EventClass::Rename)]
-        );
-        assert_eq!(
-            classes(EventKind::Modify(ModifyKind::Data(DataChange::Content))),
-            vec![Some(EventClass::Change)]
-        );
-        assert_eq!(
-            classes(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))),
-            vec![Some(EventClass::Change)]
-        );
-        assert_eq!(classes(EventKind::Any), vec![Some(EventClass::Change)]);
-    }
-
-    #[test]
-    fn classify_drops_what_libuv_never_subscribes_to() {
-        use notify::event::{AccessKind, AccessMode};
-        assert_eq!(
-            classes(EventKind::Access(AccessKind::Close(AccessMode::Write))),
-            vec![None],
-            "IN_CLOSE_WRITE is not in libuv's inotify mask — it must not become a third 'change'"
-        );
-        assert_eq!(classes(EventKind::Other), vec![None]);
-    }
-
-    #[test]
-    fn classify_emits_one_event_per_path() {
-        let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
-            .add_path(PathBuf::from("/w/old"))
-            .add_path(PathBuf::from("/w/new"));
-        let raw = classify(Source::Own(7), event);
-        let paths: Vec<PathBuf> = raw
-            .into_iter()
-            .map(|item| match item {
-                RawEvent::Native {
-                    source,
-                    path,
-                    class,
-                } => {
-                    assert_eq!(source, Source::Own(7));
-                    assert_eq!(class, EventClass::Rename);
-                    path
-                }
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("/w/old"), PathBuf::from("/w/new")]
-        );
-    }
-
-    #[test]
-    fn notify_errors_keep_their_errno() {
-        let (paths, error) = watch_error_from_notify(
-            notify::Error::io(std::io::Error::from_raw_os_error(28))
-                .add_path(PathBuf::from("/w/root")),
-        );
-        assert_eq!(paths, vec![PathBuf::from("/w/root")]);
-        assert_eq!(error.errno, Some(28));
-        let (_, generic) = watch_error_from_notify(notify::Error::generic("boom"));
-        assert_eq!(generic.errno, None);
-        assert_eq!(generic.message, "boom");
-    }
-}
-
-pub(crate) fn install_tls_resolvers() {
-    crate::fs_hook_slots::install_watch_resolvers(
-        watch_queue_tls::resolve,
-        watch_shared_tls::resolve,
-    );
 }

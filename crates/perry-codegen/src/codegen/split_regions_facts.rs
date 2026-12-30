@@ -118,10 +118,8 @@ pub(super) fn visit_expr<'a>(
     on_expr: &mut dyn FnMut(&'a Expr),
 ) {
     on_expr(e);
-    if closures {
-        if let Expr::Closure { body, .. } = e {
-            visit_stmts(body, closures, on_stmt, on_expr);
-        }
+    if closures && let Expr::Closure { body, .. } = e {
+        visit_stmts(body, closures, on_stmt, on_expr);
     }
     perry_hir::walker::walk_expr_children(e, &mut |c| visit_expr(c, closures, on_stmt, on_expr));
 }
@@ -220,20 +218,18 @@ pub(super) fn declarations_to_assignments(stmts: &mut Vec<Stmt>, ids: &HashMap<u
                         declarations_to_assignments(body, ids)
                     }
                     Stmt::For { init, body, .. } => {
-                        if let Some(i) = init {
-                            if let Stmt::Let {
+                        if let Some(i) = init
+                            && let Stmt::Let {
                                 id, init: value, ..
                             } = i.as_mut()
-                            {
-                                if let Some(target) = ids.get(id).copied() {
-                                    let set = value
-                                        .take()
-                                        .map(|e| Stmt::Expr(Expr::LocalSet(target, Box::new(e))));
-                                    match set {
-                                        Some(st) => **i = st,
-                                        None => *i = Box::new(Stmt::Expr(Expr::Undefined)),
-                                    }
-                                }
+                            && let Some(target) = ids.get(id).copied()
+                        {
+                            let set = value
+                                .take()
+                                .map(|e| Stmt::Expr(Expr::LocalSet(target, Box::new(e))));
+                            match set {
+                                Some(st) => **i = st,
+                                None => **i = Stmt::Expr(Expr::Undefined),
                             }
                         }
                         declarations_to_assignments(body, ids);
@@ -306,12 +302,12 @@ fn written_expr(e: &Expr, out: &mut HashSet<u32>) {
         } => {
             out.insert(*id);
         }
-        Expr::WithSet { fallback, .. } => match fallback {
-            perry_hir::WithSetFallback::Local(id) => {
-                out.insert(*id);
-            }
-            _ => {}
-        },
+        Expr::WithSet {
+            fallback: perry_hir::WithSetFallback::Local(id),
+            ..
+        } => {
+            out.insert(*id);
+        }
         _ => {}
     }
 }
@@ -500,7 +496,6 @@ pub(super) fn max_local_id(hir: &HirModule) -> u32 {
     for body in all_module_bodies(hir) {
         note(body);
     }
-    let mut max = max;
     for e in module_field_exprs(hir) {
         let mut refs = Vec::new();
         perry_hir::collect_local_refs_expr(e, &mut refs, &mut HashSet::new());

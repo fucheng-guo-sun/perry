@@ -1,3 +1,4 @@
+use crate::expr::i32_fast_path::I32LoweringFacts;
 use perry_hir::{BinaryOp, CompareOp, Expr, UpdateOp};
 
 use crate::native_value::{
@@ -130,12 +131,7 @@ const EXACT_LIMIT: u64 = 1 << 53;
 /// `[0, 8]` and `x & (6442450944 >> 31)` inside `[0, 3]`.
 fn exact_rules() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_INT_RANGE_EXACT").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_INT_RANGE_EXACT"))
 }
 
 /// `value` when the program's doubles hold it exactly ([`EXACT_LIMIT`]).
@@ -396,12 +392,7 @@ fn int_range_for_local(
 /// body's I32 parameter (main before this rule).
 pub(crate) fn facts_local_ranges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_LOCAL_RANGES").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_FACTS_LOCAL_RANGES"))
 }
 
 /// The whole-program interval (wpfacts `BindingFacts::int_range`) of local
@@ -487,12 +478,11 @@ fn int_range_expr_inner(
             // one). This is what lets `S[i & 1023]` / `S[x >>> 24]` /
             // `S[0x100 | ((x >> 16) & 0xff)]` (the bcryptjs Blowfish S-box
             // shapes) prove bounds against a known view length.
-            if matches!(op, BinaryOp::BitAnd) {
-                if let Some(mask) =
+            if matches!(op, BinaryOp::BitAnd)
+                && let Some(mask) =
                     bitand_mask_constant(ctx, left).or_else(|| bitand_mask_constant(ctx, right))
-                {
-                    return Some(IntRange { min: 0, max: mask });
-                }
+            {
+                return Some(IntRange { min: 0, max: mask });
             }
             if matches!(op, BinaryOp::UShr) {
                 // JS `>>>` shifts by `ToUint32(rhs) & 31`; any result is a
@@ -587,16 +577,18 @@ fn int_range_expr_inner(
 fn is_integer_chain(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     super::can_lower_expr_as_i32(
         e,
-        &ctx.i32_counter_slots,
-        ctx.flat_const_arrays,
-        &ctx.array_row_aliases,
-        ctx.native_facts.integer_locals(),
-        &ctx.const_number_locals,
-        ctx.clamp3_functions,
-        ctx.clamp_u8_functions,
-        ctx.integer_returning_functions,
-        ctx.i32_identity_functions,
-        ctx.unsigned_i32_locals,
+        I32LoweringFacts {
+            i32_slots: &ctx.i32_counter_slots,
+            flat_const_arrays: ctx.flat_const_arrays,
+            array_row_aliases: &ctx.array_row_aliases,
+            integer_locals: ctx.native_facts.integer_locals(),
+            const_number_locals: &ctx.const_number_locals,
+            clamp3_fns: ctx.clamp3_functions,
+            clamp_u8_fns: ctx.clamp_u8_functions,
+            integer_returning_fns: ctx.integer_returning_functions,
+            i32_identity_fns: ctx.i32_identity_functions,
+            unsigned_locals: ctx.unsigned_i32_locals,
+        },
     )
 }
 
@@ -1043,7 +1035,7 @@ pub(crate) fn bounds_for_buffer_access_width(
     // index local with a bounded-pair fact nor a constant, so both routes above
     // decline and the read falls back to a per-element runtime call
     // (`js_uint8array_index_get_value`: 54 calls per pixel in
-    // benchmarks/suite/bench_int_arithmetic.ts). The interval analysis can
+    // benchmarks/language/int-arithmetic.ts). The interval analysis can
     // still bound it: every leaf is a counter with an `int_range_facts` range
     // or a compile-time constant, and `int_range_expr` composes those with
     // checked arithmetic, returning `None` the moment a leaf is unknown or a
@@ -1053,25 +1045,23 @@ pub(crate) fn bounds_for_buffer_access_width(
     // Deliberately narrow: a non-constant length (a parameter, a grown array)
     // still declines, because then there is nothing to compare the interval
     // against.
-    if let Some(view) = ctx.receiver_descriptors.buffer_view(buffer_local_id) {
-        if let Some(length) = view
+    if let Some(view) = ctx.receiver_descriptors.buffer_view(buffer_local_id)
+        && let Some(length) = view
             .length_source
             .as_ref()
             .and_then(|source| length_source_constant(ctx, source))
+        && let Some(range) = int_range_expr(ctx, index)
+    {
+        let width = i64::from(bounds_width_units);
+        if range.min >= 0
+            && range
+                .max
+                .checked_add(width)
+                .is_some_and(|end| end <= length)
         {
-            if let Some(range) = int_range_expr(ctx, index) {
-                let width = i64::from(bounds_width_units);
-                if range.min >= 0
-                    && range
-                        .max
-                        .checked_add(width)
-                        .is_some_and(|end| end <= length)
-                {
-                    return BoundsState::Proven {
-                        proof: BoundsProof::ExplicitGuard,
-                    };
-                }
-            }
+            return BoundsState::Proven {
+                proof: BoundsProof::ExplicitGuard,
+            };
         }
     }
     if let Some(index_value) = constant_i64_expr(ctx, index) {
@@ -1217,14 +1207,14 @@ fn guarded_buffer_indices_from_ordered_cmp(
     cmp: GuardComparison,
     scope_id: u32,
 ) -> Option<GuardedBufferIndex> {
-    if let Some((index_local_id, addend)) = index_expr_plus_constant(ctx, left) {
-        if let Some(buffer_local_id) = local_buffer_length_expr(right) {
-            let width = match cmp {
-                GuardComparison::LessEqual => addend,
-                GuardComparison::LessThan => addend.checked_add(1)?,
-            };
-            return guarded_buffer_index(ctx, index_local_id, buffer_local_id, width, scope_id);
-        }
+    if let Some((index_local_id, addend)) = index_expr_plus_constant(ctx, left)
+        && let Some(buffer_local_id) = local_buffer_length_expr(right)
+    {
+        let width = match cmp {
+            GuardComparison::LessEqual => addend,
+            GuardComparison::LessThan => addend.checked_add(1)?,
+        };
+        return guarded_buffer_index(ctx, index_local_id, buffer_local_id, width, scope_id);
     }
     let (buffer_local_id, subtrahend) = local_buffer_length_minus_constant(ctx, right)?;
     let (index_local_id, addend) = index_expr_plus_constant(ctx, left)?;

@@ -182,6 +182,17 @@ impl LoweringContext {
         self.strict_mode_stack.pop();
     }
 
+    /// Run `lower` as class code: all parts of a class are strict (11.2.2),
+    /// its field initializers and computed names too.
+    pub(crate) fn in_class_code<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
+        let outer_strict = std::mem::replace(&mut self.current_strict, true);
+        self.enter_strict_mode(true);
+        let lowered = lower(self);
+        self.exit_strict_mode();
+        self.current_strict = outer_strict;
+        lowered
+    }
+
     /// If `ast_arg` is a bare `Boolean`, `Number`, or `String` identifier, wrap the
     /// already-lowered callback `cb` in a synthetic closure that calls the corresponding
     /// coerce expression.  Otherwise return `cb` unchanged.  This is needed because
@@ -660,7 +671,23 @@ impl LoweringContext {
             self.enclosing_class_inner_names
                 .push((inner.clone(), class.clone(), depth));
         }
+        if let Some(entered) = self.current_class.clone() {
+            self.note_in_class_bodies(&entered);
+        }
         len
+    }
+
+    /// Notes `member`, a class or the id of a function that becomes one of the
+    /// module, as written in the body of each class whose own name it can see.
+    pub(crate) fn note_in_class_bodies(&mut self, member: &str) {
+        let enclosing = self.enclosing_class_inner_names.iter();
+        let current = self.current_class_inner_name.as_ref();
+        let current = current.and(self.current_class.as_ref());
+        let classes = enclosing.map(|(_, class, _)| class).chain(current);
+        let classes: Vec<String> = classes.cloned().collect();
+        if !classes.is_empty() {
+            self.class_bodies.insert(member.to_string(), classes);
+        }
     }
 
     /// The compiler-private self-binding local `name` resolves to while a
@@ -682,13 +709,19 @@ impl LoweringContext {
     /// `StaticFieldSet` / `StaticFieldGet`? Not when `ident` is a per-evaluation class's
     /// self-binding, and not for a class declaration lowered per evaluation at
     /// all: that class's statics are own properties of each evaluated class
-    /// object, which is what every read of the binding sees.
+    /// object, which is what every read of the binding sees. Nor when `ident` is
+    /// a local not known to hold the class: the binding of a class expression
+    /// is in its dead zone while the class's body runs its static elements.
     pub(crate) fn static_field_access_targets_template(
         &self,
         ident: &str,
         resolved_class: &str,
     ) -> bool {
-        self.resolve_class_self_binding(ident).is_none()
+        let holds_class = self.lookup_local(ident).is_none_or(|local| {
+            self.inferred_class_bindings.class_key_for(local, ident) == Some(resolved_class)
+        });
+        holds_class
+            && self.resolve_class_self_binding(ident).is_none()
             && !self.per_evaluation_class_decls.contains(resolved_class)
     }
 
@@ -811,12 +844,10 @@ impl LoweringContext {
             .catch_param_scopes
             .iter()
             .any(|scope| scope.contains(name))
+            && let Some(id) = self.lookup_local(name)
+            && !self.var_hoisted_ids.contains(&id)
         {
-            if let Some(id) = self.lookup_local(name) {
-                if !self.var_hoisted_ids.contains(&id) {
-                    return id;
-                }
-            }
+            return id;
         }
         self.var_binding(name, ty)
     }
@@ -908,6 +939,13 @@ impl LoweringContext {
     /// `Expr::ProxyNew` (#7775).
     pub(crate) fn register_proxy_local(&mut self, id: LocalId) {
         self.proxy_local_ids.insert(id);
+    }
+
+    /// Record that `id` is initialized with `new Map(..)`, if `init` is one.
+    pub(crate) fn note_new_map_local(&mut self, id: LocalId, init: Option<&swc_ecma_ast::Expr>) {
+        if let Some(ty) = init.and_then(|e| super::for_head::new_map_type(self, e)) {
+            self.new_map_locals.insert(id, ty);
+        }
     }
 
     /// Is a bare `name` at THIS point in the lowering a proxy receiver?
@@ -1223,7 +1261,7 @@ impl LoweringContext {
         let fields: Vec<ClassField> = field_shapes
             .iter()
             .map(|(name, ty)| ClassField {
-                byte_offset: byte_offset,
+                byte_offset,
                 origin: crate::ClassFieldOrigin::Definition,
                 name: name.clone(),
                 key_expr: None,
@@ -1246,7 +1284,7 @@ impl LoweringContext {
         for (name, ty) in field_shapes {
             let param_id = self.fresh_local();
             ctor_params.push(Param {
-                byte_offset: byte_offset,
+                byte_offset,
                 id: param_id,
                 name: name.clone(),
                 ty: ty.clone(),
@@ -1265,7 +1303,7 @@ impl LoweringContext {
             }));
         }
         let constructor = Function {
-            byte_offset: byte_offset,
+            byte_offset,
             id: self.fresh_func(),
             name: "constructor".to_string(),
             type_params: Vec::new(),
@@ -1356,7 +1394,7 @@ impl LoweringContext {
         let fields: Vec<ClassField> = keys
             .iter()
             .map(|name| ClassField {
-                byte_offset: byte_offset,
+                byte_offset,
                 origin: crate::ClassFieldOrigin::Declared,
                 name: name.clone(),
                 key_expr: None,
@@ -1407,21 +1445,17 @@ impl LoweringContext {
             .map(|(name, _)| name.as_str())
     }
 
-    pub(crate) fn lookup_func_defaults(
-        &self,
-        func_id: FuncId,
-    ) -> Option<(&[Option<Expr>], &[LocalId], Option<usize>, bool)> {
-        self.func_defaults
-            .iter()
-            .find(|(id, _, _, _, _)| *id == func_id)
-            .map(|(_, defaults, param_ids, rest_idx, has_synth_args)| {
-                (
-                    defaults.as_slice(),
-                    param_ids.as_slice(),
-                    *rest_idx,
-                    *has_synth_args,
-                )
-            })
+    pub(crate) fn record_func_defaults(&mut self, func: FuncId, params: &[Param]) {
+        self.func_defaults.push(FuncDefaults {
+            func,
+            defaults: params.iter().map(|p| p.default.clone()).collect(),
+            rest_idx: params.iter().position(|p| p.is_rest),
+            has_synthetic_arguments: params.last().is_some_and(|p| p.arguments_object.is_some()),
+        });
+    }
+
+    pub(crate) fn lookup_func_defaults(&self, func_id: FuncId) -> Option<&FuncDefaults> {
+        self.func_defaults.iter().find(|f| f.func == func_id)
     }
 
     /// True when `name` reads the global `WebSocket` (Perry's native client,
@@ -1472,12 +1506,22 @@ impl LoweringContext {
             .map(|(_, module, exported)| (module.as_str(), exported.as_str()))
     }
 
+    /// Every overload of `name` adds its types to the first one's, which are
+    /// those a call is lowered by.
     pub(crate) fn register_extern_func_types(
         &mut self,
         name: String,
         param_types: Vec<Type>,
         return_type: Type,
     ) {
+        if let Some((_, first, _)) = self.extern_func_types.iter_mut().find(|f| f.0 == name) {
+            for (at, first) in first.iter_mut().enumerate() {
+                let other = param_types.get(at).cloned().unwrap_or(Type::Void);
+                if *first != other {
+                    *first = Type::Union(vec![first.clone(), other]);
+                }
+            }
+        }
         self.extern_func_types
             .push((name, param_types, return_type));
     }
@@ -1818,10 +1862,10 @@ impl LoweringContext {
     /// (resolution requires an actual perry/ui import).
     pub(crate) fn resolve_perry_ui_widget_type(&self, type_name: &str) -> Option<String> {
         // Value import: `import { Canvas } from "perry/ui"`.
-        if let Some(("perry/ui", Some(widget))) = self.lookup_native_module(type_name) {
-            if perry_ui_handle_widget(widget) {
-                return Some(widget.to_string());
-            }
+        if let Some(("perry/ui", Some(widget))) = self.lookup_native_module(type_name)
+            && perry_ui_handle_widget(widget)
+        {
+            return Some(widget.to_string());
         }
         // Type-only import, possibly aliased: `import { type Canvas as CanvasType }`.
         self.ui_widget_type_aliases.get(type_name).cloned()
@@ -1846,10 +1890,9 @@ impl LoweringContext {
             .iter()
             .rev()
             .find(|(n, _, _)| n == name)
+            && module.is_empty()
         {
-            if module.is_empty() {
-                return None;
-            }
+            return None;
         }
 
         // Issue #1132 — walk the scoped instances back-to-front so a

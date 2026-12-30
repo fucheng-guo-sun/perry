@@ -409,7 +409,7 @@ pub(crate) unsafe fn set_entry_on(obj: *mut ObjectHeader, symbol: usize, entry: 
     };
     let table = super::overflow::table(obj);
     if !table.is_null() {
-        super::overflow::set_entry_attrs(obj as *mut ObjectHeader, table, pos, entry);
+        super::overflow::set_entry_attrs(obj, table, pos, entry);
         return;
     }
     let _no_move = crate::gc::GcSuppressScope::new();
@@ -553,10 +553,7 @@ pub(crate) unsafe fn delete_on(addr: usize, obj: *mut ObjectHeader, symbol: usiz
             return true;
         }
     }
-    if !super::overflow::delete_key_bits(obj, crate::value::POINTER_TAG | symbol as u64) {
-        return false;
-    }
-    true
+    super::overflow::delete_key_bits(obj, crate::value::POINTER_TAG | symbol as u64)
 }
 
 /// The entry of `obj`'s own present symbol key `symbol`, read from `obj`'s
@@ -618,27 +615,55 @@ pub(crate) unsafe fn store_own_data(
     bits: u64,
     private: bool,
 ) -> bool {
-    let Some((index, entry, _)) = own_listed(obj, symbol) else {
+    let Some((slot, _)) = own_writable_slot(obj, symbol, private) else {
         return false;
     };
+    let _no_move = crate::gc::GcSuppressScope::new();
+    super::store_object_field_slot(obj, slot as usize, bits);
+    true
+}
+
+/// The inline slot [`store_own_data`] writes, and the value it holds.
+///
+/// # Safety
+/// As [`own_listed`].
+#[inline]
+pub(crate) unsafe fn own_writable_slot(
+    obj: *const ObjectHeader,
+    symbol: usize,
+    private: bool,
+) -> Option<(u32, u64)> {
+    let (index, entry, value) = own_listed(obj, symbol)?;
     if entry & key_attrs::ENTRY_ACCESSOR != 0 {
-        return false;
+        return None;
     }
     if !private {
         let gc = crate::gc::header_from_trusted_user_ptr(obj as *const u8);
         if entry & key_attrs::ENTRY_NON_WRITABLE != 0
             || (*gc)._reserved & crate::gc::OBJ_FLAG_FROZEN != 0
         {
-            return false;
+            return None;
         }
     }
     let slot = object_keys(obj).storage_slot(index);
-    if slot >= object_inline_capacity(obj) {
-        return false;
-    }
-    let _no_move = crate::gc::GcSuppressScope::new();
-    super::store_object_field_slot(obj, slot as usize, bits);
-    true
+    (slot < object_inline_capacity(obj)).then_some((slot, value))
+}
+
+/// The value of `slot`, which [`own_writable_slot`] found in `obj`, while
+/// `obj` still has the unshadowed layout word it had then and is not frozen.
+/// The word names the key list with its attributes, so it pins the slot.
+///
+/// # Safety
+/// As [`own_listed`]; `slot` was found under `word`.
+#[inline]
+pub(crate) unsafe fn held_writable_slot(
+    obj: *const ObjectHeader,
+    word: u32,
+    slot: u32,
+) -> Option<u64> {
+    let gc = crate::gc::header_from_trusted_user_ptr(obj as *const u8);
+    ((*obj).parent_class_id == word && (*gc)._reserved & crate::gc::OBJ_FLAG_FROZEN == 0)
+        .then(|| super::object_field_at_with_live(obj, slot, slot + 1).bits())
 }
 
 /// Mint the declared instance layout of a runtime family whose prototype
@@ -721,7 +746,7 @@ pub(crate) unsafe fn born_on_layout(
     } else {
         shapes::stamp_object_shape_id_with_carrier_note(obj, word);
     }
-    let fields = crate::meta_slots_of!(crate::meta_obj_runtime_born!(obj)) as *mut u64;
+    let fields = crate::meta_slots_of!(crate::meta_obj_runtime_born!(obj));
     for (i, &bits) in values.iter().enumerate() {
         debug_assert!(!crate::value::JSValue::from_bits(bits).is_pointer());
         crate::gc::runtime_store_jsvalue_slot_layout_deferred(

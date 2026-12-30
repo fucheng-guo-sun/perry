@@ -1,6 +1,8 @@
 //! Array index-set fast-path lowering (extracted from `expr.rs`, issue
 //! #1098). Pure move — no logic changes.
 
+use crate::expr::record_value::FactsRecord;
+use crate::expr::write_barrier::SlotUpkeep;
 use anyhow::{Result, anyhow};
 
 use super::write_barrier::emit_append_layout_note_gated;
@@ -20,7 +22,7 @@ use super::index_set_head::{emit_local_head_writeback, still_holds, store_into_a
 
 use super::index_get::guarded_array::{
     ARRAY_STORE_GUARD_EXPECT_I32, ARRAY_STORE_GUARD_MASK_I32, HEAP_POINTER_BAND_BASE_I64,
-    HEAP_POINTER_STORE_BAND_SPAN_I64, emit_array_guard_word,
+    emit_array_guard_word, heap_pointer_store_band_span_i64,
 };
 
 /// Check mode, on the arm that fills a hole below `length` with the in-bounds
@@ -61,6 +63,31 @@ fn witness_hole_fill(
         &site,
     );
     ctx.block().unreachable();
+}
+
+/// What the store has to keep up to date, and how it may fail.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexSetMode<'a> {
+    pub(crate) layout_note_needed: bool,
+    pub(crate) write_barrier_needed: bool,
+    /// Unused since every store settles the element kind first
+    /// (`emit_array_store_kind_value`); kept for the callers.
+    pub(crate) value_is_numeric: bool,
+    pub(crate) require_numeric_layout: bool,
+    /// Repsel 4a.0: RHS proven canonical-raw-f64 by
+    /// `expr_produces_canonical_raw_f64` — the slot store may skip the
+    /// `js_array_numeric_value_to_raw_f64` canonicalization call entirely.
+    pub(crate) value_is_canonical_raw_f64: bool,
+    /// #9394: the assignment's own `Throw` flag (ES2024 §6.2.5.7). The guard
+    /// declines exactly the receivers whose element write can be REJECTED
+    /// (frozen, sealed, descriptor-bearing, prototype-sensitive), so this is
+    /// the flag the fallback continuation needs to decide between a TypeError
+    /// and a silent no-op.
+    pub(crate) assignment_strict: bool,
+    pub(crate) feedback_site_id: &'a str,
+    /// The operands may have assigned the local since `arr_box` was read
+    /// (`index_set_head::may_assign`): the three write-backs test it.
+    pub(crate) may_assign: bool,
 }
 
 /// Inline fast-path lowering for `local_arr[i] = v`.
@@ -132,26 +159,16 @@ pub(crate) fn lower_index_set_fast(
     idx_double: &str,
     val_double: &str,
     local_id: u32,
-    layout_note_needed: bool,
-    write_barrier_needed: bool,
-    // Unused since every store settles the element kind first
-    // (`emit_array_store_kind_value`); kept for the callers.
-    _value_is_numeric: bool,
-    require_numeric_layout: bool,
-    // Repsel 4a.0: RHS proven canonical-raw-f64 by
-    // `expr_produces_canonical_raw_f64` — the slot store may skip the
-    // `js_array_numeric_value_to_raw_f64` canonicalization call entirely.
-    value_is_canonical_raw_f64: bool,
-    // #9394: the assignment's own `Throw` flag (ES2024 §6.2.5.7). The guard
-    // declines exactly the receivers whose element write can be REJECTED
-    // (frozen, sealed, descriptor-bearing, prototype-sensitive), so this is
-    // the flag the fallback continuation needs to decide between a TypeError
-    // and a silent no-op.
-    assignment_strict: bool,
-    feedback_site_id: &str,
-    // The operands may have assigned the local since `arr_box` was read
-    // (`index_set_head::may_assign`): the three write-backs test it.
-    may_assign: bool,
+    IndexSetMode {
+        layout_note_needed,
+        write_barrier_needed,
+        value_is_numeric: _value_is_numeric,
+        require_numeric_layout,
+        value_is_canonical_raw_f64,
+        assignment_strict,
+        feedback_site_id,
+        may_assign,
+    }: IndexSetMode<'_>,
 ) -> Result<String> {
     // #8583-followup: if evaluating an operand diverged — a throwing
     // sub-expression (e.g. a TDZ access on a captured `let`) emitted a
@@ -236,7 +253,7 @@ pub(crate) fn lower_index_set_fast(
     // they are now applied only when it is the one being emitted, so a
     // `boolean[]` store reaches the same inline guard instead of paying
     // `js_typed_feedback_plain_array_index_set_guard` per element: ~41% of such
-    // a loop, and the reason `benchmarks/suite/11_prime_sieve.ts` sits on the
+    // a loop, and the reason `benchmarks/arrays/prime-sieve.ts` sits on the
     // call tier for its whole run.
     let inline_write_tier = !super::typed_feedback_emission_enabled();
     let cold_guard_idx = if inline_write_tier {
@@ -249,11 +266,12 @@ pub(crate) fn lower_index_set_fast(
         let deref_idx = ctx.new_block("idxset.guard.deref");
         let deref_label = ctx.block_label(deref_idx);
         {
+            let store_span = heap_pointer_store_band_span_i64(ctx.target_triple);
             let blk = ctx.block();
-            // A heap pointer iff the box, less `POINTER_TAG << 48 | 1 MiB`,
-            // lands below 2^47 - 1 MiB (`is_valid_obj_ptr`'s ceiling, #7396).
+            // A heap pointer iff the box, less `POINTER_TAG << 48 | floor`,
+            // lands below the target's `is_valid_obj_ptr` ceiling (#7396).
             let band_offset = blk.sub(I64, &arr_bits, HEAP_POINTER_BAND_BASE_I64);
-            let heap_candidate = blk.icmp_ult(I64, &band_offset, HEAP_POINTER_STORE_BAND_SPAN_I64);
+            let heap_candidate = blk.icmp_ult(I64, &band_offset, &store_span);
             blk.cond_br(&heap_candidate, &deref_label, &cold_label);
         }
         ctx.current_block = deref_idx;
@@ -397,30 +415,32 @@ pub(crate) fn lower_index_set_fast(
                 Some(local_id),
                 "js_typed_feedback_array_index_set_fallback_boxed",
                 &fallback,
-                Some(BoundsState::Unknown),
-                None,
-                Some(BufferAccessMode::DynamicFallback),
-                Some(MaterializationReason::RuntimeApi),
-                None,
-                None,
-                Vec::new(),
-                vec![
-                    raw_f64_layout_fact(
-                        Some(local_id),
-                        "rejected",
-                        "numeric_array_index_set_guard",
-                        Some(MaterializationReason::RuntimeApi),
-                    ),
-                    raw_f64_layout_fact(
-                        Some(local_id),
-                        "invalidated",
-                        "runtime_api",
-                        Some(MaterializationReason::RuntimeApi),
-                    ),
-                ],
-                false,
-                false,
-                Vec::new(),
+                FactsRecord {
+                    bounds_state: Some(BoundsState::Unknown),
+                    alias_state: None,
+                    access_mode: Some(BufferAccessMode::DynamicFallback),
+                    materialization_reason: Some(MaterializationReason::RuntimeApi),
+                    scalar_conversion: None,
+                    buffer_access: None,
+                    extra_consumed_facts: Vec::new(),
+                    extra_rejected_facts: vec![
+                        raw_f64_layout_fact(
+                            Some(local_id),
+                            "rejected",
+                            "numeric_array_index_set_guard",
+                            Some(MaterializationReason::RuntimeApi),
+                        ),
+                        raw_f64_layout_fact(
+                            Some(local_id),
+                            "invalidated",
+                            "runtime_api",
+                            Some(MaterializationReason::RuntimeApi),
+                        ),
+                    ],
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
         }
     }
@@ -590,12 +610,14 @@ pub(crate) fn lower_index_set_fast(
             ctx,
             &element_ptr,
             &stored_value,
-            &arr_handle,
-            &idx_i32,
-            layout_note_needed,
-            &arr_handle,
-            &element_addr,
-            false,
+            SlotUpkeep {
+                layout_parent_bits: &arr_handle,
+                slot_index: &idx_i32,
+                layout_note_needed,
+                barrier_parent_bits: &arr_handle,
+                slot_addr: &element_addr,
+                write_barrier_needed: false,
+            },
             "idxset.inbounds",
         );
         let _ = (element_addr, value_bits);
@@ -621,24 +643,26 @@ pub(crate) fn lower_index_set_fast(
             Some(local_id),
             "js_array_numeric_set_f64_unboxed",
             &stored,
-            Some(BoundsState::Guarded {
-                guard_id: "numeric_array_index_set_guard".to_string(),
-            }),
-            None,
-            Some(BufferAccessMode::CheckedNative),
-            None,
-            None,
-            None,
-            vec![raw_f64_layout_fact(
-                Some(local_id),
-                "consumed",
-                "numeric_array_index_set_guard",
-                None,
-            )],
-            Vec::new(),
-            false,
-            false,
-            Vec::new(),
+            FactsRecord {
+                bounds_state: Some(BoundsState::Guarded {
+                    guard_id: "numeric_array_index_set_guard".to_string(),
+                }),
+                alias_state: None,
+                access_mode: Some(BufferAccessMode::CheckedNative),
+                materialization_reason: None,
+                scalar_conversion: None,
+                buffer_access: None,
+                extra_consumed_facts: vec![raw_f64_layout_fact(
+                    Some(local_id),
+                    "consumed",
+                    "numeric_array_index_set_guard",
+                    None,
+                )],
+                extra_rejected_facts: Vec::new(),
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: Vec::new(),
+            },
         );
     }
 
@@ -878,12 +902,14 @@ pub(crate) fn lower_index_set_fast(
             blk,
             &element_ptr,
             &ext_value,
-            &arr_handle,
-            &idx_i32,
-            false,
-            &arr_handle,
-            &element_addr,
-            false,
+            SlotUpkeep {
+                layout_parent_bits: &arr_handle,
+                slot_index: &idx_i32,
+                layout_note_needed: false,
+                barrier_parent_bits: &arr_handle,
+                slot_addr: &element_addr,
+                write_barrier_needed: false,
+            },
         );
         // Bump length: store idx+1 to arr_ptr+0.
         let new_len = blk.add(I32, &idx_i32, "1");

@@ -8,11 +8,7 @@ fn lower(src: &str, name: &str) -> perry_hir::Module {
     let path = format!("{name}.ts");
     let ast = perry_parser::parse_typescript(src, &path).expect("parses");
     let mut hir = perry_hir::lower_module(&ast, name, &path).expect("lowers");
-    for imp in &mut hir.imports {
-        if let Some(n) = imp.source.strip_prefix("./") {
-            imp.resolved_path = Some(format!("{n}.ts"));
-        }
-    }
+    super::resolve_siblings(&mut hir);
     hir
 }
 
@@ -41,11 +37,11 @@ fn move_call(hir: &mut perry_hir::Module, from: u32, to: u32) {
         let perry_hir::Stmt::Expr(perry_hir::Expr::Call { callee, .. }) = stmt else {
             continue;
         };
-        if let perry_hir::Expr::PropertyGet { byte_offset, .. } = callee.as_mut() {
-            if *byte_offset == from {
-                *byte_offset = to;
-                moved += 1;
-            }
+        if let perry_hir::Expr::PropertyGet { byte_offset, .. } = callee.as_mut()
+            && *byte_offset == from
+        {
+            *byte_offset = to;
+            moved += 1;
         }
     }
     assert_eq!(moved, 1, "the fixture's call is an ordinary member call");

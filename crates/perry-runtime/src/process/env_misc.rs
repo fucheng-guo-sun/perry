@@ -42,14 +42,15 @@ pub extern "C" fn js_process_unref(value: f64) -> f64 {
 
 /// The closure of a capture callback, or Node's `ERR_INVALID_ARG_TYPE`.
 fn uncaught_capture_callback(value: f64, expected: &str) -> *const ClosureHeader {
-    if !is_function_value(value) {
+    let callback = crate::os::os_process_emitter::listener_lookup_ptr(value.to_bits() as i64);
+    if callback.is_null() && !is_function_value(value) {
         let message = format!(
             "The \"fn\" argument must be of type {expected}. Received {}",
             crate::fs::validate::describe_received(value)
         );
         crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
     }
-    crate::os::os_process_emitter::listener_lookup_ptr(value.to_bits() as i64)
+    callback
 }
 
 #[unsafe(no_mangle)]
@@ -147,8 +148,13 @@ pub(crate) fn run_process_exit_sequence(publish: Option<i32>) -> i32 {
     }
     let code = js_process_pending_exit_code();
     crate::os_hook_slots::js_process_emit_exit(code as f64);
-    if crate::gc::gc_log_enabled() {
-        crate::state::state().shapes.report_dynamic_rows("exit");
+    if crate::gc::gc_log_enabled()
+        && let Some(report) = crate::object_value_doors::object_door!(
+            REPORT_SHAPES,
+            crate::object::shapes::report_dynamic_rows
+        )
+    {
+        report("exit");
     }
     js_process_pending_exit_code()
 }
@@ -189,6 +195,15 @@ fn pending_exit_code_or(code: i32) -> i32 {
 /// more, and clearing `process.exitCode` keeps the status `exit` was given.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_run_exit_sequence() {
+    use crate::object_value_doors::object_door;
+    if let Some(run) = object_door!(EXIT_SEQUENCE, run_exit_sequence_with_listeners) {
+        run();
+    }
+}
+
+/// The body of [`js_process_run_exit_sequence`]: without a function value there
+/// is no `exit` listener.
+pub(crate) fn run_exit_sequence_with_listeners() {
     crate::mimalloc_os_tag::keep_allocator_through_exit();
     crate::os_hook_slots::rearm_process_exit_event();
     let code = js_process_pending_exit_code();
@@ -217,6 +232,17 @@ pub extern "C" fn js_process_run_exit_sequence() {
 #[used(compiler)]
 static KEEP_PROCESS_RUN_EXIT_SEQUENCE: extern "C" fn() = js_process_run_exit_sequence;
 
+/// `_exit` of Windows. `ExitProcess` ends the other threads and then runs
+/// destructors, which wait forever for a lock or an answer that such a thread
+/// owed.
+#[cfg(windows)]
+pub(crate) fn end_process_now(exit_code: i32) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: the pseudo handle of this process is always valid.
+    unsafe { TerminateProcess(GetCurrentProcess(), exit_code as u32) };
+    std::process::abort()
+}
+
 /// Terminate without running process-wide cleanup after thread-local GC state
 /// has been torn down.
 fn terminate_without_atexit(exit_code: i32) -> ! {
@@ -242,14 +268,7 @@ fn terminate_without_atexit(exit_code: i32) -> ! {
         libc::_exit(exit_code);
     }
     #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn ExitProcess(uExitCode: u32) -> !;
-        }
-        unsafe {
-            ExitProcess(exit_code as u32);
-        }
-    }
+    end_process_now(exit_code);
     #[cfg(not(any(unix, windows)))]
     std::process::exit(exit_code);
 }
@@ -1064,12 +1083,17 @@ pub extern "C" fn js_process_exit_code_get() -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_exit_code_set(value: f64) -> f64 {
     match validate_exit_code(value) {
-        Some(code) => PROCESS_EXIT_CODE.with(|c| c.set(JSValue::number(code as f64).bits())),
+        Some(code) => store_exit_code(code),
         // Nullish (`process.exitCode = null` / `undefined`) resets to the
         // unset state, so natural exit falls back to 0.
         None => PROCESS_EXIT_CODE.with(|c| c.set(JSValue::undefined().bits())),
     }
     value
+}
+
+/// Store an already validated `process.exitCode`.
+pub(crate) fn store_exit_code(code: i32) {
+    PROCESS_EXIT_CODE.with(|c| c.set(JSValue::number(code as f64).bits()));
 }
 
 /// Resolve the process's final exit status from the stored `process.exitCode`.
@@ -1777,6 +1801,19 @@ pub extern "C" fn js_process_memory_usage() -> f64 {
 
     // Return as NaN-boxed pointer (convert bits to f64)
     f64::from_bits(JSValue::pointer(obj.finish() as *const u8).bits())
+}
+
+/// The function that `process.memoryUsage` carries as `rss`.
+pub(crate) fn memory_usage_rss_info() -> *const crate::closure::JsFunctionInfo {
+    crate::fn_info!(#[realm(process.memoryUsage.rss)] export crate::process::env_misc::process_memory_usage_rss, 0; with_name("rss"), with_declared(0))
+}
+
+/// `process.memoryUsage.rss()`.
+extern "C" fn process_memory_usage_rss(
+    _closure: *const crate::closure::ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    get_rss_bytes() as f64
 }
 
 /// Read a JS string (heap `StringHeader` or inline SSO) into a Rust `String`.

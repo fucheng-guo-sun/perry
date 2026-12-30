@@ -148,7 +148,7 @@ pub(super) fn utf16_boundary_at(s: *const StringHeader, idx: usize) -> Option<(u
 }
 
 #[path = "property_get.rs"]
-mod property_get;
+pub(crate) mod property_get;
 pub use property_get::js_string_index_get_boxed;
 pub(crate) use property_get::string_property_get_canonical;
 
@@ -178,11 +178,17 @@ pub extern "C" fn js_string_index_get(s: *const StringHeader, key: f64) -> f64 {
     // polymorphic index-get (which is fully guarded for every receiver kind,
     // and which routes genuine GC_TYPE_STRING receivers back here, so the
     // `!= GC_TYPE_STRING` gate below is also the recursion breaker).
-    if let Some(h) = unsafe { crate::value::addr_class::try_read_gc_header(s as usize) } {
-        if h.obj_type != crate::gc::GC_TYPE_STRING {
-            return crate::object::js_object_get_index_polymorphic(s as i64, key);
-        }
+    if let Some(h) = unsafe { crate::value::addr_class::try_read_gc_header(s as usize) }
+        && h.obj_type != crate::gc::GC_TYPE_STRING
+    {
+        return crate::object::js_object_get_index_polymorphic(s as i64, key);
     }
+    heap_string_index_get(s, key)
+}
+
+/// `s[key]` of a heap string's own characters.
+pub(crate) fn heap_string_index_get(s: *const StringHeader, key: f64) -> f64 {
+    const UNDEFINED: f64 = f64::from_bits(crate::value::TAG_UNDEFINED);
     let len = unsafe { (*s).utf16_len } as u64;
 
     let idx = match canonical_index_of(key) {

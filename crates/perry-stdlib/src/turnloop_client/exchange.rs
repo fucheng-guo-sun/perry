@@ -24,13 +24,10 @@ use super::{
 /// the message, and the `syscall` when one is known.
 #[derive(Clone, Debug)]
 pub(crate) struct ClientError {
-    /// Node's `cause.code`. `&'static str` because that is what
-    /// `register_error_code_pub` takes, and every producer on this path —
-    /// `turnloop::Error`, `turnloop_net::NodeError`, `turnloop_tls::
-    /// node_error_code` — already has one.
-    pub(crate) code: &'static str,
+    /// Native transports use static names. A page may report arbitrary strings.
+    pub(crate) code: std::borrow::Cow<'static, str>,
     pub(crate) message: String,
-    pub(crate) syscall: Option<&'static str>,
+    pub(crate) syscall: Option<std::borrow::Cow<'static, str>>,
     /// Set for an `AbortSignal` cancellation, which rejects with the
     /// signal's reason rather than a `TypeError` with a cause.
     pub(crate) aborted: bool,
@@ -40,9 +37,12 @@ pub(crate) struct ClientError {
 }
 
 impl ClientError {
-    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(
+        code: impl Into<std::borrow::Cow<'static, str>>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
-            code,
+            code: code.into(),
             message: message.into(),
             syscall: None,
             aborted: false,
@@ -52,7 +52,7 @@ impl ClientError {
 
     pub(super) fn aborted(abort_reason: usize) -> Self {
         Self {
-            code: "ABORT_ERR",
+            code: "ABORT_ERR".into(),
             message: "This operation was aborted".into(),
             syscall: None,
             aborted: true,
@@ -194,11 +194,15 @@ fn start_locked(engine: &mut Engine, id: u64) {
             cancel_idle_timer(engine, conn_id);
             let _ = tl::set_ref(conn_id, true);
             attach(engine, conn_id, id);
-            // As undici does, let the loop poll once more first: a server that
-            // ended the connection behind its response is seen then, and the
-            // request goes out on another connection.
-            let ready = engine.conns.get(&conn_id).map_or(0, |c| c.released) + POLLED;
-            if tl::check_phases() >= ready {
+            // Poll an idle connection before sending if the peer may have closed it.
+            let now = tl::check_phases();
+            let mut ready = engine.conns.get(&conn_id).map_or(0, |c| c.released) + POLLED;
+            if now >= ready && tl::has_unread(conn_id) {
+                ready = now + POLLED;
+            }
+            // Preview 2 can advance check phases without polling the host and
+            // cannot peek at the socket. Hold the request until the pump reads it.
+            if !cfg!(all(target_os = "wasi", target_env = "p2")) && now >= ready {
                 send_head(engine, conn_id);
             } else if let Some(conn) = engine.conns.get_mut(&conn_id) {
                 conn.held = true;
@@ -387,6 +391,11 @@ fn send_head(engine: &mut Engine, conn_id: i64) {
     // that negotiates compression never compresses for Perry, which is what
     // hid the missing decoding for so long.
     apply_default_accept_encoding(&mut head, req.request.url.scheme() == "https");
+    let declared_empty = head.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("content-length")
+            && !h.value.is_empty()
+            && h.value.iter().all(|b| *b == b'0')
+    });
     // Let the encoder synthesize framing: a caller-supplied `content-length` or
     // `transfer-encoding` either duplicates it or conflicts with the body we
     // actually hold, and `Encoder::start` rejects the conflict outright.
@@ -404,7 +413,7 @@ fn send_head(engine: &mut Engine, conn_id: i64) {
         // the real handshake instead; that is `continue_client.rs`.
     });
     let body = std::mem::take(&mut req.request.body);
-    let length = body_length(&req.request.method, body.len());
+    let length = body_length(&req.request.method, body.len(), declared_empty);
     let result = conn
         .http
         .start(&head, length, None, None)
@@ -426,16 +435,22 @@ fn send_head(engine: &mut Engine, conn_id: i64) {
     flush(engine, conn_id);
 }
 
-fn body_length(method: &str, len: usize) -> http1::BodyLength {
-    if len > 0 {
-        return http1::BodyLength::Known(len as u64);
-    }
-    // A bodyless GET/HEAD/OPTIONS/DELETE sends no `content-length`; a bodyless
-    // POST/PUT/PATCH sends `content-length: 0`. That is what both Node's fetch
-    // and reqwest put on the wire.
-    match method {
-        "GET" | "HEAD" | "OPTIONS" | "DELETE" | "TRACE" => http1::BodyLength::Empty,
-        _ => http1::BodyLength::Known(0),
+/// The methods undici gives a payload (`expectsPayload` in its HTTP/1 writer).
+/// Names are case-sensitive: `patch` is not `PATCH`.
+pub(crate) fn expects_payload(method: &str) -> bool {
+    matches!(
+        method,
+        "PUT" | "POST" | "PATCH" | "QUERY" | "PROPFIND" | "PROPPATCH"
+    )
+}
+
+/// The framing Node's fetch puts on the wire. `declared_empty`: the caller set
+/// `content-length: 0`.
+fn body_length(method: &str, len: usize, declared_empty: bool) -> http1::BodyLength {
+    match (len, expects_payload(method)) {
+        (0, false) => http1::BodyLength::Empty,
+        (1.., false) if declared_empty => http1::BodyLength::Chunked,
+        _ => http1::BodyLength::Known(len as u64),
     }
 }
 
@@ -608,10 +623,10 @@ fn on_connect(engine: &mut Engine, conn_id: i64) {
 
 /// Produce the TLS first flight and put it on the socket.
 fn start_tls(engine: &mut Engine, conn_id: i64) {
-    if let Some(conn) = engine.conns.get_mut(&conn_id) {
-        if let Some(session) = conn.tls.as_mut() {
-            session.pump();
-        }
+    if let Some(conn) = engine.conns.get_mut(&conn_id)
+        && let Some(session) = conn.tls.as_mut()
+    {
+        session.pump();
     }
     flush_tls_only(engine, conn_id);
 }
@@ -869,11 +884,11 @@ fn on_data(engine: &mut Engine, conn_id: i64, bytes: &[u8]) {
         buffer.extend_from_slice(&plaintext);
     }
     let consumed = feed(engine, conn_id, &buffer);
-    if let Some(conn) = engine.conns.get_mut(&conn_id) {
-        if !conn.closing {
-            buffer.drain(..consumed.min(buffer.len()));
-            conn.input = buffer;
-        }
+    if let Some(conn) = engine.conns.get_mut(&conn_id)
+        && !conn.closing
+    {
+        buffer.drain(..consumed.min(buffer.len()));
+        conn.input = buffer;
     }
 }
 
@@ -977,7 +992,11 @@ fn feed(engine: &mut Engine, conn_id: i64, input: &[u8]) -> usize {
                     };
                     Ok((consumed, produced))
                 }
-                Err(e) => Err(ClientError::new(e.code, e.message)),
+                Err(e) => {
+                    let (code, reason) =
+                        perry_ffi::refused_response(e.code, e.message, &input[pos..]);
+                    Err(ClientError::new(code, reason))
+                }
             }
         })();
         let (consumed, produced) = match step {
@@ -1002,6 +1021,11 @@ fn feed(engine: &mut Engine, conn_id: i64, input: &[u8]) -> usize {
         // timeout closing the socket: every fetch took five seconds and no
         // connection was ever reusable.
         match produced {
+            Produced::Head(head) if head.status == 101 => {
+                let error = ClientError::new("UND_ERR_SOCKET", "bad upgrade");
+                fail_conn(engine, conn_id, error);
+                return pos;
+            }
             Produced::Head(head) => {
                 if let Err(error) = on_head(engine, conn_id, *head) {
                     fail_conn(engine, conn_id, error);
@@ -1009,10 +1033,10 @@ fn feed(engine: &mut Engine, conn_id: i64, input: &[u8]) -> usize {
                 }
             }
             Produced::End => {
-                if let Some(id) = engine.conns.get(&conn_id).and_then(|c| c.request) {
-                    if let Some(req) = engine.requests.get_mut(&id) {
-                        req.body_end = true;
-                    }
+                if let Some(id) = engine.conns.get(&conn_id).and_then(|c| c.request)
+                    && let Some(req) = engine.requests.get_mut(&id)
+                {
+                    req.body_end = true;
                 }
                 continue;
             }
@@ -1107,10 +1131,10 @@ pub(super) fn resume(engine: &mut Engine, conn_id: i64) {
         }
         let input = std::mem::take(&mut engine.conns.get_mut(&conn_id).unwrap().input);
         let consumed = feed(engine, conn_id, &input);
-        if let Some(conn) = engine.conns.get_mut(&conn_id) {
-            if !conn.closing {
-                conn.input.extend_from_slice(&input[consumed..]);
-            }
+        if let Some(conn) = engine.conns.get_mut(&conn_id)
+            && !conn.closing
+        {
+            conn.input.extend_from_slice(&input[consumed..]);
         }
         if engine
             .requests
@@ -1120,10 +1144,10 @@ pub(super) fn resume(engine: &mut Engine, conn_id: i64) {
             return;
         }
     }
-    if engine.conns.get(&conn_id).is_some_and(|c| !c.closing) {
-        if let Err(err) = tl::read_once(conn_id) {
-            fail_conn(engine, conn_id, from_node_error(err.code, err.syscall));
-        }
+    if engine.conns.get(&conn_id).is_some_and(|c| !c.closing)
+        && let Err(err) = tl::read_once(conn_id)
+    {
+        fail_conn(engine, conn_id, from_node_error(err.code, err.syscall));
     }
 }
 
@@ -1166,26 +1190,27 @@ fn on_head(engine: &mut Engine, conn_id: i64, head: http1::Head) -> Result<(), C
             .map_err(|e| ClientError::new(e.code, e.message))?
     };
     if !will_follow {
-        if req.request.method != "HEAD" && !matches!(head.status, 204 | 205 | 304) {
-            if let Some(encoding) = head.get("content-encoding") {
-                let value = String::from_utf8_lossy(encoding);
-                match ContentDecoder::for_header(
-                    &value,
-                    if req.sink.capacity.is_some() {
-                        usize::MAX
-                    } else {
-                        BODY_LIMIT
-                    },
-                ) {
-                    Ok(Some(decoder)) => {
-                        DECODED.fetch_add(1, Ordering::Relaxed);
-                        req.decoder = Some(Box::new(decoder));
-                    }
-                    // A coding undici does not decode (or `identity`): the body is
-                    // delivered as received, as Node does.
-                    Ok(None) => {}
-                    Err(error) => return Err(error),
+        if req.request.method != "HEAD"
+            && !matches!(head.status, 204 | 205 | 304)
+            && let Some(encoding) = head.get("content-encoding")
+        {
+            let value = String::from_utf8_lossy(encoding);
+            match ContentDecoder::for_header(
+                &value,
+                if req.sink.capacity.is_some() {
+                    usize::MAX
+                } else {
+                    BODY_LIMIT
+                },
+            ) {
+                Ok(Some(decoder)) => {
+                    DECODED.fetch_add(1, Ordering::Relaxed);
+                    req.decoder = Some(Box::new(decoder));
                 }
+                // A coding undici does not decode (or `identity`): the body is
+                // delivered as received, as Node does.
+                Ok(None) => {}
+                Err(error) => return Err(error),
             }
         }
         if req.sink.on_head.is_some() {
@@ -1196,7 +1221,6 @@ fn on_head(engine: &mut Engine, conn_id: i64, head: http1::Head) -> Result<(), C
                     status: head.status,
                     status_text: reason(head.status),
                     headers: header_pairs(&head),
-                    body: Vec::new(),
                     body_present: req.request.method != "HEAD"
                         && !matches!(head.status, 204 | 205 | 304),
                     final_url: req.request.url.as_str().to_string(),
@@ -1300,27 +1324,25 @@ fn finish_response(engine: &mut Engine, conn_id: i64, complete: bool) {
         }
         Some(Err(error)) => deliver(engine, req_id, Outcome::Err(error)),
         None => {
-            let response = engine.requests.get_mut(&req_id).map(|req| {
-                let body = if req.decoder.is_some() {
-                    std::mem::take(&mut req.decoded)
-                } else {
-                    std::mem::take(&mut req.body)
-                };
-                Box::new(ResponseOut {
-                    status: head.status,
-                    status_text: reason(head.status),
-                    headers: header_pairs(&head),
-                    body: if req.streaming { Vec::new() } else { body },
-                    body_present: req.request.method != "HEAD"
-                        && !matches!(head.status, 204 | 205 | 304),
-                    final_url: req.request.url.as_str().to_string(),
-                    redirected: req.redirected,
-                    cross_origin_redirect: req.cross_origin_redirect,
-                })
-            });
-            if let Some(response) = response {
-                deliver(engine, req_id, Outcome::Ok(response));
-            }
+            #[cfg(test)]
+            let body = engine
+                .requests
+                .get_mut(&req_id)
+                .map_or_else(Vec::new, |req| {
+                    match (req.streaming, req.decoder.is_some()) {
+                        (true, _) => Vec::new(),
+                        (false, true) => std::mem::take(&mut req.decoded),
+                        (false, false) => std::mem::take(&mut req.body),
+                    }
+                });
+            deliver(
+                engine,
+                req_id,
+                Outcome::Ok {
+                    #[cfg(test)]
+                    body,
+                },
+            );
         }
     }
 }
@@ -1438,10 +1460,10 @@ fn arm_idle_timer(engine: &mut Engine, conn_id: i64, idle: Duration) {
 }
 
 fn cancel_idle_timer(engine: &mut Engine, conn_id: i64) {
-    if let Some(conn) = engine.conns.get_mut(&conn_id) {
-        if let Some(timer_id) = conn.idle_timer.take() {
-            let _ = tl::timer_cancel(timer_id);
-        }
+    if let Some(conn) = engine.conns.get_mut(&conn_id)
+        && let Some(timer_id) = conn.idle_timer.take()
+    {
+        let _ = tl::timer_cancel(timer_id);
     }
 }
 
@@ -1535,10 +1557,10 @@ fn on_eof(engine: &mut Engine, conn_id: i64) {
         .is_some_and(|req| req.head.is_some());
     let ended = conn.http.eof().is_ok();
     if had_head && ended {
-        if let Some(id) = conn.request {
-            if let Some(req) = requests.get_mut(&id) {
-                req.body_end = true;
-            }
+        if let Some(id) = conn.request
+            && let Some(req) = requests.get_mut(&id)
+        {
+            req.body_end = true;
         }
         // End-of-input is retained in the request if decoding pauses. The
         // HTTP codec is terminal, and won't rearm a read after completion.
@@ -1589,16 +1611,14 @@ fn fail_request(engine: &mut Engine, req_id: u64, mut error: ClientError) {
     // resolve, and callers match on that text. The socket layer reports the
     // code and the syscall; the host is the request's, so it is appended here
     // rather than threaded through `turnloop_net`'s error table.
-    if error.code == "ENOTFOUND" {
-        if let Some(host) = engine
+    if error.code == "ENOTFOUND"
+        && let Some(host) = engine
             .requests
             .get(&req_id)
             .and_then(|req| req.request.url.host_str())
-        {
-            if !error.message.ends_with(host) {
-                error.message = format!("{} {host}", error.message);
-            }
-        }
+        && !error.message.ends_with(host)
+    {
+        error.message = format!("{} {host}", error.message);
     }
     deliver(engine, req_id, Outcome::Err(error));
 }
@@ -1635,13 +1655,13 @@ pub(super) fn abort(req_id: u64, abort_reason: usize) {
 
 fn from_node_error(code: &'static str, syscall: &'static str) -> ClientError {
     ClientError {
-        code,
+        code: code.into(),
         message: if syscall.is_empty() {
             code.to_string()
         } else {
             format!("{syscall} {code}")
         },
-        syscall: (!syscall.is_empty()).then_some(syscall),
+        syscall: (!syscall.is_empty()).then_some(syscall.into()),
         aborted: false,
         abort_reason: 0,
     }
@@ -1654,8 +1674,12 @@ fn from_node_error(code: &'static str, syscall: &'static str) -> ClientError {
 // workload.
 
 #[cfg(test)]
-pub(super) fn body_length_for_test(method: &str, len: usize) -> http1::BodyLength {
-    body_length(method, len)
+pub(super) fn body_length_for_test(
+    method: &str,
+    len: usize,
+    declared_empty: bool,
+) -> http1::BodyLength {
+    body_length(method, len, declared_empty)
 }
 
 #[cfg(test)]

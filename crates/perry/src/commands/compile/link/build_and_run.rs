@@ -7,6 +7,54 @@
 use super::*;
 use rayon::prelude::*;
 
+/// One link of an executable.
+#[derive(Clone, Copy)]
+pub(crate) struct LinkInvocation<'a> {
+    pub(crate) args_input: &'a Path,
+    pub(crate) ctx: &'a CompilationContext,
+    pub(crate) target: Option<&'a str>,
+    pub(crate) obj_paths: &'a [PathBuf],
+    pub(crate) obj_fingerprints: &'a [Option<String>],
+    pub(crate) compiled_features: &'a [String],
+    pub(crate) runtime_lib: &'a Path,
+    pub(crate) stdlib_lib: &'a Option<PathBuf>,
+    pub(crate) geisterhand_libs: Option<&'a super::super::geisterhand::GeisterhandLibs>,
+    /// #466 Phase 4 step 2: well-known native binding archives. Added
+    /// to the link line right after `stdlib_lib`. The matching
+    /// perry-stdlib feature was already stripped during the auto-
+    /// optimize rebuild, so the resulting link contains exactly one
+    /// copy of each `_js_<package>_*` symbol — no duplicates.
+    pub(crate) well_known_libs: &'a [PathBuf],
+    /// No-auto / auto-fallback keeps the full prebuilt stdlib, so the
+    /// matching perry-stdlib feature was not stripped. Put wrappers first
+    /// in that shape so wrapper-only handles keep using their own surface
+    /// symbols instead of the bundled stdlib copies, but only after archive
+    /// preparation has removed unsafe duplicate allocator/runtime objects.
+    pub(crate) prefer_well_known_before_stdlib: bool,
+    /// Issue #76 — `libperry_wasm_host.a` (wasmi-backed WebAssembly host
+    /// runtime). Only `Some(...)` when the user passed `--enable-wasm-runtime`
+    /// and the archive was located. Appended to the link command after the
+    /// stdlib block so the linker resolves `perry_wasm_host_*`
+    /// symbols referenced by `js_webassembly_*` shims in `perry-runtime`.
+    pub(crate) wasm_host_lib: &'a Option<PathBuf>,
+    pub(crate) exe_path: &'a Path,
+    pub(crate) format: OutputFormat,
+    /// `--debug-symbols`: keep symbols / emit a PDB so RUST_BACKTRACE
+    /// panics in the compiled app symbolize. Windows-active today.
+    pub(crate) debug_symbols: bool,
+    /// `--verbose` (#6899): print the exact linker invocation before spawning
+    /// it and its exit status after. The hang reported in #6899 sits between
+    /// the `[strip-dedup]` line and the `Wrote executable:` line, a window that logs
+    /// nothing without `--verbose`, so a report could not tell "linker never spawned" from
+    /// "linker hung" from "post-link step hung". These two lines split that window.
+    pub(crate) verbose: u8,
+    /// The shared-library functions the inputs reference strongly, never
+    /// weakly, and do not define (`symbol_stubs::generate`): a native glibc
+    /// executable binds the ones its `-l` libraries define lazily
+    /// (`lazy_imports`).
+    pub(crate) lazy_import_candidates: &'a std::collections::BTreeSet<String>,
+}
+
 /// Construct the platform-specific linker command, append every required
 /// argument (object files, libraries, frameworks, system libs, native libs,
 /// geisterhand libs), invoke it, and bail on non-zero status.
@@ -15,51 +63,26 @@ use rayon::prelude::*;
 /// only covers executable link. `args_input` is the user-supplied entry
 /// `.ts` path (used for objcopy entry-stem matching on watchOS / visionOS /
 /// iOS game-loop renames).
-pub(crate) fn build_and_run_link(
-    args_input: &Path,
-    ctx: &CompilationContext,
-    target: Option<&str>,
-    obj_paths: &[PathBuf],
-    obj_fingerprints: &[Option<String>],
-    compiled_features: &[String],
-    runtime_lib: &Path,
-    stdlib_lib: &Option<PathBuf>,
-    geisterhand_libs: Option<&super::super::geisterhand::GeisterhandLibs>,
-    // #466 Phase 4 step 2: well-known native binding archives. Added
-    // to the link line right after `stdlib_lib`. The matching
-    // perry-stdlib feature was already stripped during the auto-
-    // optimize rebuild, so the resulting link contains exactly one
-    // copy of each `_js_<package>_*` symbol — no duplicates.
-    well_known_libs: &[PathBuf],
-    // No-auto / auto-fallback keeps the full prebuilt stdlib, so the
-    // matching perry-stdlib feature was not stripped. Put wrappers first
-    // in that shape so wrapper-only handles keep using their own surface
-    // symbols instead of the bundled stdlib copies, but only after archive
-    // preparation has removed unsafe duplicate allocator/runtime objects.
-    prefer_well_known_before_stdlib: bool,
-    // Issue #76 — `libperry_wasm_host.a` (wasmi-backed WebAssembly host
-    // runtime). Only `Some(...)` when the user passed `--enable-wasm-runtime`
-    // and the archive was located. Appended to the link command after the
-    // stdlib block so the linker resolves `perry_wasm_host_*`
-    // symbols referenced by `js_webassembly_*` shims in `perry-runtime`.
-    wasm_host_lib: &Option<PathBuf>,
-    exe_path: &Path,
-    format: OutputFormat,
-    // `--debug-symbols`: keep symbols / emit a PDB so RUST_BACKTRACE
-    // panics in the compiled app symbolize. Windows-active today.
-    debug_symbols: bool,
-    // `--verbose` (#6899): print the exact linker invocation before spawning
-    // it and its exit status after. The hang reported in #6899 sits between
-    // the `[strip-dedup]` line and the `Wrote executable:` line, a window that logs
-    // nothing without `--verbose`, so a report could not tell "linker never spawned" from
-    // "linker hung" from "post-link step hung". These two lines split that window.
-    verbose: u8,
-    // The shared-library functions the inputs reference strongly, never
-    // weakly, and do not define (`symbol_stubs::generate`): a native glibc
-    // executable binds the ones its `-l` libraries define lazily
-    // (`lazy_imports`).
-    lazy_import_candidates: &std::collections::BTreeSet<String>,
-) -> Result<LinkCacheStatus> {
+pub(crate) fn build_and_run_link(link: LinkInvocation<'_>) -> Result<LinkCacheStatus> {
+    let LinkInvocation {
+        args_input,
+        ctx,
+        target,
+        obj_paths,
+        obj_fingerprints,
+        compiled_features,
+        runtime_lib,
+        stdlib_lib,
+        geisterhand_libs,
+        well_known_libs,
+        prefer_well_known_before_stdlib,
+        wasm_host_lib,
+        exe_path,
+        format,
+        debug_symbols,
+        verbose,
+        lazy_import_candidates,
+    } = link;
     // #498 - supply-chain gate. Before any prebuilt archive hits the
     // linker, hash it and compare against `perry.lock`. First build
     // writes the lockfile; subsequent builds verify. Mismatch fails
@@ -74,13 +97,22 @@ pub(crate) fn build_and_run_link(
         super::super::library_search::check_missing_stdlib(target)?;
     }
 
-    let is_ios = matches!(target, Some("ios-simulator") | Some("ios"));
-    let is_visionos = matches!(target, Some("visionos-simulator") | Some("visionos"));
-    // Wear OS and every Android architecture share the NDK/cdylib link path.
-    let is_android = is_android_target(target);
-    let is_harmonyos = matches!(target, Some("harmonyos") | Some("harmonyos-simulator"));
-    let is_linux = matches!(target, Some(t) if t.starts_with("linux"))
-        || (target.is_none() && cfg!(target_os = "linux"));
+    let platform = LinkPlatform::of(target);
+    let LinkPlatform {
+        is_ios,
+        is_visionos,
+        is_android,
+        is_harmonyos,
+        is_linux,
+        is_windows,
+        is_watchos,
+        is_tvos,
+        is_cross_ios,
+        is_cross_visionos,
+        is_cross_macos,
+        is_cross_tvos,
+        ..
+    } = platform;
     // Fully-static musl Linux target (#4826) — a sub-case of is_linux. The
     // link command itself is built in select_linker_command (musl driver +
     // `-static`); here it only changes which system libs we request.
@@ -111,14 +143,6 @@ pub(crate) fn build_and_run_link(
     let mut android_exports_script: Option<PathBuf> = None;
     let mut android_companion_imports: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
-    let is_windows = is_windows_target(target);
-    let is_cross_windows = is_windows && !cfg!(target_os = "windows");
-    let is_cross_ios = is_ios && !cfg!(target_os = "macos");
-    let is_cross_visionos = is_visionos && !cfg!(target_os = "macos");
-    let is_cross_macos = matches!(target, Some("macos")) && !cfg!(target_os = "macos");
-    let is_watchos = matches!(target, Some("watchos") | Some("watchos-simulator"));
-    let is_tvos = matches!(target, Some("tvos") | Some("tvos-simulator"));
-    let is_cross_tvos = is_tvos && !cfg!(target_os = "macos");
 
     let mut cmd = select_linker_command(
         args_input,
@@ -126,19 +150,7 @@ pub(crate) fn build_and_run_link(
         target,
         obj_paths,
         compiled_features,
-        is_ios,
-        is_visionos,
-        is_android,
-        is_harmonyos,
-        is_linux,
-        is_windows,
-        is_cross_windows,
-        is_cross_ios,
-        is_cross_visionos,
-        is_cross_macos,
-        is_watchos,
-        is_tvos,
-        is_cross_tvos,
+        platform,
     )?;
 
     // When ios-game-loop is enabled, rename _main to _perry_user_main in the
@@ -344,21 +356,17 @@ pub(crate) fn build_and_run_link(
         super::function_layout::add_link_args(
             &mut cmd,
             &ctx.cache_dir,
-            is_linux,
-            is_android,
-            is_harmonyos,
-            is_cross_ios || is_cross_visionos || is_cross_macos || is_cross_tvos,
-            is_watchos || is_visionos,
-            &runtime_archives,
-            runs_lld,
-            // The default hot-data order: native glibc Linux executables,
-            // where it was recorded and measured (`hot_data_order`).
-            cfg!(target_os = "linux")
-                && is_linux
-                && !is_musl
-                && matches!(target, None | Some("linux")),
-            // Layout only, and the shortest link is lld's without them.
-            !(runs_lld && super::super::bootstrap::is_debug_build()),
+            platform,
+            super::function_layout::DefaultOrders {
+                runtime_archives: &runtime_archives,
+                lld: runs_lld, // The default hot-data order: native glibc Linux executables,
+                // where it was recorded and measured (`hot_data_order`).
+                data_order: cfg!(target_os = "linux")
+                    && is_linux
+                    && !is_musl
+                    && matches!(target, None | Some("linux")), // Layout only, and the shortest link is lld's without them.
+                enabled: !(runs_lld && super::super::bootstrap::is_debug_build()),
+            },
             verbose,
         )?;
         // PERRY_LINK_MAP=<path> — emit a linker map (which archive each symbol
@@ -384,23 +392,24 @@ pub(crate) fn build_and_run_link(
     } else {
         // MSVC link.exe / lld-link equivalents:
         //   /OPT:REF — drop unreferenced functions/data (= --gc-sections)
-        //   /OPT:ICF — fold identical COMDATs (= --icf=safe)
-        // These are documented as defaults under /RELEASE, but Perry doesn't
+        //   /OPT:NOICF — keep every COMDAT. The table of a function's landing pads is
+        //     its own `.xdata` section, found only because it follows the unwind info.
+        //     Folding two equal unwind infos gives both functions one table, and a
+        //     `catch` then resumes in the middle of an instruction.
+        // /OPT:REF is documented as a default under /RELEASE, but Perry does not
         // pass /RELEASE so the linker falls back to /OPT:NOREF, pulling in the
         // entire perry-stdlib archive even when only a fraction is used.
-        cmd.arg("/OPT:REF");
+        cmd.args(["/OPT:REF", "/OPT:NOICF"]);
+        // A hash of the content instead of the time of the link: two builds of
+        // one program are the same file.
+        cmd.arg("/Brepro");
         if debug_symbols {
             // `/DEBUG` makes lld-link emit a PDB next to the .exe from the
             // debug info already present in the input objects/libs. Without
             // it, perry binaries have no symbol table and a RUST_BACKTRACE
             // panic is an unreadable list of `<unknown>` — there is no other
             // way to diagnose a runtime crash in a compiled Windows app.
-            // Skip /OPT:ICF here: COMDAT folding collapses distinct
-            // identical-bodied functions to one symbol, which would make the
-            // very backtrace this flag exists to produce ambiguous.
             cmd.arg("/DEBUG");
-        } else {
-            cmd.arg("/OPT:ICF");
         }
     }
 
@@ -763,38 +772,37 @@ pub(crate) fn build_and_run_link(
                             .args(["--extern-only", "--defined-only"])
                             .arg(lib)
                             .output()
+                            && out.status.success()
                         {
-                            if out.status.success() {
-                                let text = String::from_utf8_lossy(&out.stdout);
-                                for line in text.lines() {
-                                    // llvm-nm format: "<addr> <type> <name>" e.g.
-                                    //   "00000000 T _js_array_alloc"
-                                    //   "00000000 B PERRY_CLASS_FIELD_INLINE_GUARD_DISABLED"
-                                    //   "00000000 D __imp_PERRY_CLASS_FIELD_INLINE_GUARD_DISABLED"
-                                    // We capture T (text), B (BSS), D (data), R (rodata) and
-                                    // skip the __imp_ PE-import stubs (the leading-underscore
-                                    // non-prefixed name is the actual export).
-                                    let mut parts = line.split_whitespace();
-                                    let _addr = parts.next();
-                                    let ty = parts.next();
-                                    let name_field = parts.next();
-                                    if let (Some(ty), Some(rest)) = (ty, name_field) {
-                                        if !matches!(ty, "T" | "B" | "D" | "R") {
-                                            continue;
-                                        }
-                                        let bare = rest.strip_prefix('_').unwrap_or(rest);
-                                        let export_name =
-                                            if let Some(stripped) = bare.strip_prefix("__imp_") {
-                                                stripped
-                                            } else {
-                                                bare
-                                            };
-                                        if export_name.starts_with("js_")
-                                            || export_name.starts_with("perry_")
-                                            || export_name.starts_with("PERRY_")
-                                        {
-                                            all_syms.insert(export_name.to_string());
-                                        }
+                            let text = String::from_utf8_lossy(&out.stdout);
+                            for line in text.lines() {
+                                // llvm-nm format: "<addr> <type> <name>" e.g.
+                                //   "00000000 T _js_array_alloc"
+                                //   "00000000 B PERRY_CLASS_FIELD_INLINE_GUARD_DISABLED"
+                                //   "00000000 D __imp_PERRY_CLASS_FIELD_INLINE_GUARD_DISABLED"
+                                // We capture T (text), B (BSS), D (data), R (rodata) and
+                                // skip the __imp_ PE-import stubs (the leading-underscore
+                                // non-prefixed name is the actual export).
+                                let mut parts = line.split_whitespace();
+                                let _addr = parts.next();
+                                let ty = parts.next();
+                                let name_field = parts.next();
+                                if let (Some(ty), Some(rest)) = (ty, name_field) {
+                                    if !matches!(ty, "T" | "B" | "D" | "R") {
+                                        continue;
+                                    }
+                                    let bare = rest.strip_prefix('_').unwrap_or(rest);
+                                    let export_name =
+                                        if let Some(stripped) = bare.strip_prefix("__imp_") {
+                                            stripped
+                                        } else {
+                                            bare
+                                        };
+                                    if export_name.starts_with("js_")
+                                        || export_name.starts_with("perry_")
+                                        || export_name.starts_with("PERRY_")
+                                    {
+                                        all_syms.insert(export_name.to_string());
                                     }
                                 }
                             }
@@ -1357,13 +1365,13 @@ pub(crate) fn build_and_run_link(
                     // For HarmonyOS, point cargo at the OHOS SDK's clang + sysroot
                     // so cc-rs and rustc's linker invocation actually use the
                     // cross-toolchain instead of falling back to the host `cc`.
-                    if is_harmonyos {
-                        if let Some(sdk) = super::super::library_search::find_harmonyos_sdk() {
-                            for (k, v) in
-                                super::super::library_search::harmonyos_cross_env(&sdk, target)
-                            {
-                                cargo_cmd.env(k, v);
-                            }
+                    if is_harmonyos
+                        && let Some(sdk) = super::super::library_search::find_harmonyos_sdk()
+                    {
+                        for (k, v) in
+                            super::super::library_search::harmonyos_cross_env(&sdk, target)
+                        {
+                            cargo_cmd.env(k, v);
                         }
                     }
                     // #1508: For Android, do the same with the NDK so cc-rs can
@@ -1372,14 +1380,12 @@ pub(crate) fn build_and_run_link(
                     // back to the host `cc` and fails with
                     // `failed to find tool "clang.exe"` on Windows (and
                     // architecturally-mismatched objects on Unix).
-                    if is_android {
-                        if let Some(ndk) = std::env::var_os("ANDROID_NDK_HOME") {
-                            for (k, v) in super::super::library_search::android_cross_env(
-                                std::path::Path::new(&ndk),
-                                target,
-                            ) {
-                                cargo_cmd.env(k, v);
-                            }
+                    if is_android && let Some(ndk) = std::env::var_os("ANDROID_NDK_HOME") {
+                        for (k, v) in super::super::library_search::android_cross_env(
+                            std::path::Path::new(&ndk),
+                            target,
+                        ) {
+                            cargo_cmd.env(k, v);
                         }
                     }
 
@@ -1392,12 +1398,11 @@ pub(crate) fn build_and_run_link(
                     // worker (where the dev's shell env doesn't transfer, but
                     // the uploaded perry.toml + dir do). If the env var is
                     // already set we re-export the same value — idempotent.
-                    if let Some(env_name) = target_config.frameworks_env.as_deref() {
-                        if let Some(dir) = resolve_optional_framework_dir(env_name, args_input) {
-                            if dir.is_dir() {
-                                cargo_cmd.env(env_name, &dir);
-                            }
-                        }
+                    if let Some(env_name) = target_config.frameworks_env.as_deref()
+                        && let Some(dir) = resolve_optional_framework_dir(env_name, args_input)
+                        && dir.is_dir()
+                    {
+                        cargo_cmd.env(env_name, &dir);
                     }
 
                     crate::commands::cargo_paths::remap_paths(
@@ -1512,36 +1517,36 @@ pub(crate) fn build_and_run_link(
             // var (local) or, when unset, the project-relative
             // `perry.toml [google_auth].framework_dir` (so a `perry publish`
             // worker build links the real SDK instead of the stub).
-            if let Some(env_name) = target_config.frameworks_env.as_deref() {
-                if !target_config.optional_frameworks.is_empty() {
-                    match resolve_optional_framework_dir(env_name, args_input) {
-                        Some(dir) if dir.is_dir() => {
-                            cmd.arg("-F").arg(&dir);
-                            for framework in &target_config.optional_frameworks {
-                                cmd.arg("-framework").arg(framework);
-                            }
-                            if let OutputFormat::Text = format {
-                                println!(
-                                    "Linking {} optional framework(s) for {} ({})",
-                                    target_config.optional_frameworks.len(),
-                                    native_lib.module,
-                                    dir.display()
-                                );
-                            }
+            if let Some(env_name) = target_config.frameworks_env.as_deref()
+                && !target_config.optional_frameworks.is_empty()
+            {
+                match resolve_optional_framework_dir(env_name, args_input) {
+                    Some(dir) if dir.is_dir() => {
+                        cmd.arg("-F").arg(&dir);
+                        for framework in &target_config.optional_frameworks {
+                            cmd.arg("-framework").arg(framework);
                         }
-                        Some(dir) => {
-                            if let OutputFormat::Text = format {
-                                println!(
-                                    "Skipping optional frameworks for {}: {:?} is not a directory",
-                                    native_lib.module,
-                                    dir.display()
-                                );
-                            }
+                        if let OutputFormat::Text = format {
+                            println!(
+                                "Linking {} optional framework(s) for {} ({})",
+                                target_config.optional_frameworks.len(),
+                                native_lib.module,
+                                dir.display()
+                            );
                         }
-                        None => {
-                            // Neither env var nor framework_dir → silent skip
-                            // (the wrapper's canImport fallback keeps linking).
+                    }
+                    Some(dir) => {
+                        if let OutputFormat::Text = format {
+                            println!(
+                                "Skipping optional frameworks for {}: {:?} is not a directory",
+                                native_lib.module,
+                                dir.display()
+                            );
                         }
+                    }
+                    None => {
+                        // Neither env var nor framework_dir → silent skip
+                        // (the wrapper's canImport fallback keeps linking).
                     }
                 }
             }
@@ -1572,28 +1577,27 @@ pub(crate) fn build_and_run_link(
             // Add pkg-config libraries
             for pkg in &target_config.pkg_config {
                 pkg_config::validate_pkg_config_name(pkg)?;
-                if let Ok(output) = Command::new("pkg-config").args(["--libs", pkg]).output() {
-                    if output.status.success() {
-                        let libs = String::from_utf8_lossy(&output.stdout);
-                        for flag in libs.split_whitespace() {
-                            cmd.arg(flag);
-                        }
+                if let Ok(output) = Command::new("pkg-config").args(["--libs", pkg]).output()
+                    && output.status.success()
+                {
+                    let libs = String::from_utf8_lossy(&output.stdout);
+                    for flag in libs.split_whitespace() {
+                        cmd.arg(flag);
                     }
                 }
             }
 
             for backend in &target_config.backends {
-                if !backend.available {
-                    if let (OutputFormat::Text, Some(reason)) =
+                if !backend.available
+                    && let (OutputFormat::Text, Some(reason)) =
                         (format, backend.unavailable_reason.as_deref())
-                    {
-                        println!(
-                            "Skipping {} backend for {}: {}",
-                            backend.backend.as_str(),
-                            native_lib.module,
-                            reason
-                        );
-                    }
+                {
+                    println!(
+                        "Skipping {} backend for {}: {}",
+                        backend.backend.as_str(),
+                        native_lib.module,
+                        reason
+                    );
                 }
             }
 
@@ -1640,12 +1644,12 @@ pub(crate) fn build_and_run_link(
                 }
                 for pkg in &backend.pkg_config {
                     pkg_config::validate_pkg_config_name(pkg)?;
-                    if let Ok(output) = Command::new("pkg-config").args(["--libs", pkg]).output() {
-                        if output.status.success() {
-                            let libs = String::from_utf8_lossy(&output.stdout);
-                            for flag in libs.split_whitespace() {
-                                cmd.arg(flag);
-                            }
+                    if let Ok(output) = Command::new("pkg-config").args(["--libs", pkg]).output()
+                        && output.status.success()
+                    {
+                        let libs = String::from_utf8_lossy(&output.stdout);
+                        for flag in libs.split_whitespace() {
+                            cmd.arg(flag);
                         }
                     }
                 }
@@ -1822,10 +1826,10 @@ pub(crate) fn build_and_run_link(
         }
     }
 
-    if let Some(script) = &android_exports_script {
-        if !android_companion_imports.is_empty() {
-            fs::write(script, android_exports_map(&android_companion_imports))?;
-        }
+    if let Some(script) = &android_exports_script
+        && !android_companion_imports.is_empty()
+    {
+        fs::write(script, android_exports_map(&android_companion_imports))?;
     }
 
     let mut link_cache_status = prepare_link_cache_status(
@@ -1986,13 +1990,22 @@ pub(crate) fn build_and_run_link(
     if let Some(path) = embedded_info_plist_path {
         let _ = fs::remove_file(path);
     }
-    let (status, linker_errors) = status_result?;
+    let (status, linker_errors) = anyhow::Context::with_context(status_result, || {
+        let linker = Path::new(cmd.get_program());
+        format!("Cannot start the linker {}", linker.display())
+    })?;
 
     if !status.success() {
         // A name a native file declares as a C function and nothing defines.
         if let Some(missing) = super::super::native_files::missing_c_functions(ctx, &linker_errors)
         {
             return Err(anyhow!("Linking failed: {missing}"));
+        }
+        if output_in_use(exe_path) {
+            return Err(anyhow!(
+                "Linking failed: the output file {} is in use. Close the program that uses it and build again",
+                exe_path.display()
+            ));
         }
         return Err(anyhow!("Linking failed"));
     }
@@ -2008,6 +2021,17 @@ pub(crate) fn build_and_run_link(
 /// The optional device check of a native library, which `perry-ui-android`'s
 /// `device_check` finds with `dlsym`.
 const ANDROID_DEVICE_CHECK_HOOK: &str = "perry_device_unsupported_reason";
+
+fn output_in_use(exe_path: &Path) -> bool {
+    // ERROR_SHARING_VIOLATION. The text of the linker is in the language of the
+    // system, and its LNK1104 names a missing library just as well. Windows lets
+    // a running program be opened for appending, so it is opened for writing.
+    cfg!(windows)
+        && fs::OpenOptions::new()
+            .write(true)
+            .open(exe_path)
+            .is_err_and(|e| e.raw_os_error() == Some(32))
+}
 
 /// The Android version script: the JNI entry points and the device check hook
 /// (patterns: lld rejects a named global the program doesn't define) plus, by
@@ -2126,5 +2150,37 @@ mod workspace_build_std_tests {
                 "-Zbuild-std-features=".to_string(),
             ]
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod output_in_use_tests {
+    use super::output_in_use;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn only_a_held_output_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        assert!(!output_in_use(&exe), "a missing output");
+        std::fs::write(&exe, b"MZ").unwrap();
+        assert!(!output_in_use(&exe), "a free output");
+        let running = dir.path().join("running.exe");
+        std::fs::copy(std::env::var_os("ComSpec").unwrap(), &running).unwrap();
+        let mut child = std::process::Command::new(&running)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let in_use = output_in_use(&running);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(in_use, "a running output");
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&exe)
+            .unwrap();
+        assert!(output_in_use(&exe), "an output held for reading only");
     }
 }

@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use super::input::{OnChange, quietly};
 
 struct RichTextEntry {
-    text_view: gtk4::TextView,
     buffer: gtk4::TextBuffer,
     bold_tag: gtk4::TextTag,
     italic_tag: gtk4::TextTag,
@@ -68,7 +67,6 @@ pub fn create(width: f64, height: f64, on_change: f64) -> i64 {
         m.borrow_mut().insert(
             handle,
             RichTextEntry {
-                text_view,
                 buffer,
                 bold_tag,
                 italic_tag,
@@ -134,7 +132,7 @@ fn apply_or_remove_tag(handle: i64, tag_kind: TagKind) {
             TagKind::Underline => &entry.underline_tag,
         };
         // Toggle: if start already has the tag, remove it; else apply.
-        let probe = start.clone();
+        let probe = start;
         let already_on = probe.has_tag(tag);
         if already_on {
             entry.buffer.remove_tag(tag, &start, &end);

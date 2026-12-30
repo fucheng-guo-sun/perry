@@ -111,45 +111,41 @@ fn hash_value(value: f64, insert: bool) -> Option<u32> {
         unsafe { (*addr).id }.hash(&mut hasher);
         return Some(hasher.finish() as u32);
     }
-    if is_string_like(bits) {
-        if let Some(hash) = string_hash(bits) {
-            return Some(hash);
-        }
+    if is_string_like(bits)
+        && let Some(hash) = string_hash(bits)
+    {
+        return Some(hash);
     }
     let tag = bits >> 48;
     let addr = (bits & crate::value::POINTER_MASK) as usize;
-    if matches!(tag, 0x7FFD | 0x7FFA) {
-        if let Some(header) = unsafe { crate::value::addr_class::try_read_gc_header(addr) }
+    if matches!(tag, 0x7FFD | 0x7FFA)
+        && let Some(header) = unsafe { crate::value::addr_class::try_read_gc_header(addr) }
             .filter(|h| crate::gc::gc_type_is_movable(h.obj_type))
-        {
-            let kind = header.obj_type;
-            if kind == crate::gc::GC_TYPE_BIGINT {
-                unsafe {
-                    crate::bigint::BigIntHeader::all_limbs(
-                        addr as *const crate::bigint::BigIntHeader,
-                    )
-                }
-                .hash(&mut hasher);
-            } else if matches!(
-                kind,
-                crate::gc_object_type_pat!()
-                    | crate::gc_array_type_pat!()
-                    | crate::gc::GC_TYPE_CLOSURE
-                    | crate::gc::GC_TYPE_PROMISE
-                    | crate::gc::GC_TYPE_ERROR
-                    | crate::gc::GC_TYPE_MAP
-                    | crate::gc::GC_TYPE_SET
-            ) {
-                let id = unsafe { key_identity(addr, insert) }?;
-                (tag, id).hash(&mut hasher);
-            } else {
-                // Internal non-object cells have no public identity slot.
-                // A type hash is relocation-stable; authoritative element
-                // equality resolves collisions without retaining addresses.
-                (tag, kind).hash(&mut hasher);
-            }
-            return Some(hasher.finish() as u32);
+    {
+        let kind = header.obj_type;
+        if kind == crate::gc::GC_TYPE_BIGINT {
+            hasher.write_u64(unsafe {
+                crate::bigint::BigIntHeader::value_hash(addr as *const crate::bigint::BigIntHeader)
+            });
+        } else if matches!(
+            kind,
+            crate::gc_object_type_pat!()
+                | crate::gc_array_type_pat!()
+                | crate::gc::GC_TYPE_CLOSURE
+                | crate::gc::GC_TYPE_PROMISE
+                | crate::gc::GC_TYPE_ERROR
+                | crate::gc::GC_TYPE_MAP
+                | crate::gc::GC_TYPE_SET
+        ) {
+            let id = unsafe { key_identity(addr, insert) }?;
+            (tag, id).hash(&mut hasher);
+        } else {
+            // Internal non-object cells have no public identity slot.
+            // A type hash is relocation-stable; authoritative element
+            // equality resolves collisions without retaining addresses.
+            (tag, kind).hash(&mut hasher);
         }
+        return Some(hasher.finish() as u32);
     }
     // String/symbol/identity paths return above. Only the remaining numeric
     // domain needs an avalanche; ordinary string startup probes pay no new
@@ -374,6 +370,14 @@ pub(super) unsafe fn rebuild_index(set: *mut SetHeader) {
     install_owned_index(set, index);
 }
 
+/// Gives `set`, whose elements are those of `from` at the same raw indices, a
+/// copy of its index.
+pub(super) unsafe fn copy_index(set: *mut SetHeader, from: *const SetHeader) {
+    if let Some(source) = index_ptr(from).as_ref() {
+        install_owned_index(set, Box::new(source.clone_owned()));
+    }
+}
+
 unsafe fn install_owned_index(set: *mut SetHeader, mut index: Box<SetIndex>) {
     // This bounded metadata allocation must not collect while `set` is a raw
     // pointer. No user code runs here; normal allocation pacing resumes below.
@@ -468,6 +472,11 @@ pub(crate) unsafe fn test_index_buckets(set: *const SetHeader) -> (Vec<(u32, u32
         index.live_len(),
         index.occupied_len(),
     )
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn test_key_identity(addr: usize) -> Option<u64> {
+    key_identity(addr, false)
 }
 
 #[cfg(test)]
@@ -664,11 +673,10 @@ mod tests {
             // object that happens to live at that address.
             let object = crate::object::js_object_alloc(0, 0) as usize;
             let id = key_identity(object, true).unwrap();
-            let mut identity = crate::fast_hash::PtrHasher.build_hasher();
-            (0u64, id).hash(&mut identity);
+
             assert_ne!(
                 existing_hash(f64::from_bits(object as u64)),
-                Some(identity.finish() as u32)
+                Some(crate::fast_hash::PtrHasher.hash_one((0u64, id)) as u32)
             );
         }
     }
@@ -851,9 +859,4 @@ mod tests {
             finalize_set_side_allocation_for_gc(set);
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) unsafe fn test_key_identity(addr: usize) -> Option<u64> {
-    key_identity(addr, false)
 }

@@ -38,10 +38,13 @@ impl<'a> Gen<'a> {
         let modules = self.modules.clone();
         // RPG1b: the once closures and the evaluation order (`derive`'s
         // ordered writers).
-        (self.once_ids, self.exports_keys) = modules
-            .iter()
-            .map(|(_, m)| once::once_closures(m, !self.exportskey_sabotage))
-            .unzip();
+        let written = self.m.run_own_sabotage != RunOwnSabotage::Written;
+        for (_, m) in &modules {
+            let o = once::once_closures(m, !self.exportskey_sabotage, written);
+            self.once_ids.push(o.once);
+            self.exports_keys.push(o.exports);
+            self.run_own.push(o.run_own);
+        }
         // Rule ONCE: the declared functions are registered already
         // (`Gen::new`); closures take theirs in `register_fn`.
         for mi in 0..self.once_ids.len() {
@@ -98,7 +101,6 @@ impl<'a> Gen<'a> {
             && self.m.rest_elems
             && self.m.array_reps
             && self.arr_lengths
-            && !self.m.unit_mode
             && !self.m.arr_floor_off
             // A direct eval in the constructor reaches `this` without naming it.
             && !self.m.interp_linked
@@ -145,6 +147,22 @@ impl<'a> Gen<'a> {
                 w.globals.extend(gs);
                 w.keys.extend(ks);
                 w.classes.extend(classes);
+            }
+        }
+        // Interpreted code reaches a module's bindings by their text. A second
+        // net: a direct eval is lowered with accessors for every name in its
+        // reach (`perry-hir` `lower/dynamic_eval.rs`), so it names the carriers
+        // like any code, and it hands them to unknown code
+        // (`js_eval_in_scope`), which `present_from_start` refuses. Other text
+        // runs as global code and reaches what the program put there by name.
+        // (`protofill-off`: no windows, to measure the rule.)
+        if (!self.m.interp_linked || super::proto_filled::sabotage("eval"))
+            && !super::proto_filled::sabotage("off")
+        {
+            let on_cycle = self.modules_on_cycle();
+            for (mi, (_, module)) in modules.iter().enumerate() {
+                let ws = super::proto_filled::proto_windows(mi as u32, module, on_cycle[mi]);
+                self.m.proto_windows.extend(ws);
             }
         }
         // Birth keys: root → leaf.
@@ -256,7 +274,7 @@ impl<'a> Gen<'a> {
                 }
             });
         }
-        if unnamed || self.m.unit_mode {
+        if unnamed {
             return vec![true; n];
         }
         let mut side = vec![false; n];
@@ -311,7 +329,7 @@ impl<'a> Gen<'a> {
         for mi in 0..n {
             let imports = self.imports_of(mi);
             let target = |source: &str| self.reexport_target(mi as u32, source);
-            for i in &imports {
+            for i in imports {
                 if i.type_only || i.runtime_erased {
                     continue;
                 }
@@ -422,7 +440,7 @@ impl<'a> Gen<'a> {
                 self.m.edge(rt, self.m.lazy_raise);
             }
         }
-        let region = std::mem::replace(&mut self.m.gen_region, Some(r));
+        let region = self.m.gen_region.replace(r);
         self.walk_module_inner(mi, init_fn);
         self.m.gen_region = region;
     }
@@ -519,27 +537,21 @@ impl<'a> Gen<'a> {
         let list_saved = self.list_enter_body();
         // The whole top-level body is one narrowing body; a unit's slice of
         // it is not (its locals are the whole body's).
-        let top = self
-            .unit_view(mi as usize)
-            .is_none()
-            .then(|| self.narrow_enter_top(mi, init_fn));
+        let top = self.narrow_enter_top(mi, init_fn);
         for s in self.init_of(mi as usize) {
             self.stmt(&fx, s);
-            self.name_enum_object(mi, s);
         }
-        if let Some(top) = top {
-            self.narrow_exit_body(top);
-        }
+        self.narrow_exit_body(top);
         (self.order_ok, self.loop_depth) = saved;
         self.at_most_once_pos = amo_saved;
         self.list_body = list_saved;
         // Codegen invokes this owned body when the module evaluates. Follow
         // that explicit FuncId edge only after the owning init is activated.
-        if let Some(id) = self.modules[mi as usize].1.async_init_function {
-            if let Some(&f) = self.mods[mi as usize].funcs.get(&id) {
-                self.m
-                    .effect_in(init_fn, crate::model::Effect::Activate(f, "module-init"));
-            }
+        if let Some(id) = self.modules[mi as usize].1.async_init_function
+            && let Some(&f) = self.mods[mi as usize].funcs.get(&id)
+        {
+            self.m
+                .effect_in(init_fn, crate::model::Effect::Activate(f, "module-init"));
         }
         for f in self.functions_of(mi as usize) {
             if self.m.past_work_bound() || self.m.aborted {

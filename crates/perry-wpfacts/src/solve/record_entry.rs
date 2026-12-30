@@ -33,17 +33,6 @@
 //! Once one of them fails, `settle_record_entry` passes the token
 //! (monotone: a released token stays released).
 //!
-//! The same filter serves a for-of over a source annotated `Map` or `Set`
-//! (perry-hir `collection_walk`): `collectionWalkIterator(c, ..)` answers
-//! `undefined`, and the loop reads the entries itself, for a genuine
-//! collection of that kind whose own and inherited `@@iterator` is the
-//! intrinsic one (`js_collection_walk_iterator`). A token born by the builtin
-//! constructor with `born_iteration` is one. No other condition is needed:
-//! the runtime refuses every write that would change the `@@iterator` of
-//! `%Map.prototype%` / `%Set.prototype%`, or `next` / `return` on the
-//! chain of their iterators (a write of an unknown key can only add another
-//! member).
-//!
 //! Rule RP2-false: the array arm (`arrayRecordNeedsIterator(s)` false) sees
 //! `s` only as a value the runtime answers false for
 //! (`Cons::ArrayRecordEntry`). `array_record_enter` answers false only for
@@ -68,16 +57,7 @@ impl Model {
         let TokKind::Obj(tm, _) = self.toks[t as usize] else {
             return false;
         };
-        let is = |name| matches!(self.tmpls[tm as usize].kind, TmplKind::BObj { what, .. } if what == name);
-        let born = match of {
-            RecordOf::Array => {
-                return self.ordinary_arrays.contains(&tm) && self.iterates_intrinsically(t);
-            }
-            RecordOf::Map => is("Map"),
-            RecordOf::Set => is("Set"),
-            RecordOf::Spreadable => false,
-        };
-        born && self.born_iteration(t)
+        self.ordinary_arrays.contains(&tm) && self.iterates_intrinsically(t)
     }
 
     /// `born_iteration`, and no write may change the `@@iterator` a builtin
@@ -193,8 +173,8 @@ impl Model {
     }
 
     /// Rule RP2-false: may the array arm of a guarded record see `t`
-    /// (`array_record_enter` answer false for it)? ⊤ and markers (values of
-    /// other units) may be Arrays; so may an Array or `arguments` birth, a
+    /// (array_record_enter answers false for it)? TOP may be an Array, as may an
+    /// Array or
     /// builtin value whose kind may be an array (`builtins::bobj_may_be_array`,
     /// `builtins::ns_may_be_array`), an instance of a class whose chain
     /// reaches a native parent or a value parent (`class A extends Array`),
@@ -202,7 +182,7 @@ impl Model {
     /// exotic object, ECMA-262 23.1.3). No function, Proxy, prototype object,
     /// module namespace, ordinary object or plain class instance is.
     pub(crate) fn array_arm_may_see(&self, t: Tok) -> bool {
-        if t == TOP || self.is_marker(t) {
+        if t == TOP {
             return true;
         }
         match &self.toks[t as usize] {
@@ -228,11 +208,11 @@ impl Model {
     }
 
     /// May `t` be a typed array (a TypedArray exotic object, ECMA-262
-    /// 10.4.5)? ⊤, a marker, a view's birth and an instance of a class whose
+    /// 10.4.5)? ⊤, a view's birth and an instance of a class whose
     /// chain reaches a native or a value parent may; the kind of any other
     /// object is fixed at its birth, whatever its [[Prototype]] is later.
     pub(crate) fn may_be_typed_array(&self, t: Tok) -> bool {
-        if t == TOP || self.is_marker(t) {
+        if t == TOP {
             return true;
         }
         let TokKind::Obj(tm, _) = self.toks[t as usize] else {

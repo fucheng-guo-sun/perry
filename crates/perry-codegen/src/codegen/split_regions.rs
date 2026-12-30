@@ -61,15 +61,6 @@ mod literal;
 /// the `#` into `_`, so the symbol is `..._{parent}_region_{n}`.
 pub(crate) const REGION_MARK: &str = "#region_";
 
-/// `PERRY_SPLIT=0` turns splitting off (keyed into the object cache through
-/// the HIR it changes, and listed in compile_env).
-fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_SPLIT").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
-
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -144,13 +135,8 @@ pub(crate) struct Limits {
     pub guard_min: usize,
     pub chunk_min: usize,
     pub closures: bool,
-    /// Sink hoisted function declarations to their first use.
-    pub sink: bool,
     /// Nodes a run region must hold per value crossing its boundary.
     pub interface_nodes: usize,
-    /// Give region parameters the parent's proofs (`PERRY_SPLIT_TYPED=0`:
-    /// every parameter untyped, an A/B control).
-    pub typed: bool,
     /// Stop after this many regions (`PERRY_SPLIT_MAX_REGIONS`, a bisection
     /// aid; unlimited by default).
     pub max_regions: usize,
@@ -165,15 +151,7 @@ impl Limits {
             chunk_min: chunk_min_nodes(),
             closures: closure_regions_enabled(),
             interface_nodes: INTERFACE_NODES,
-            sink: !matches!(
-                std::env::var("PERRY_SPLIT_SINK").as_deref(),
-                Ok("0") | Ok("off") | Ok("false")
-            ),
             max_regions: env_usize("PERRY_SPLIT_MAX_REGIONS", usize::MAX),
-            typed: !matches!(
-                std::env::var("PERRY_SPLIT_TYPED").as_deref(),
-                Ok("0") | Ok("off") | Ok("false")
-            ),
         }
     }
 }
@@ -268,6 +246,9 @@ fn frame_bound_expr(e: &Expr, facts: &ModuleFacts) -> Option<&'static str> {
         | Expr::PrivateLexicalBrandPush(_) => "class-environment",
         Expr::LinkGeneratorPrototype { .. }
         | Expr::CurrentStepClosure
+        | Expr::IterResultSet(..)
+        | Expr::IterResultGetValue
+        | Expr::IterResultGetDone
         | Expr::AsyncFirstCall { .. }
         | Expr::AsyncGenResume { .. } => "generator-frame",
         Expr::Closure {
@@ -481,8 +462,11 @@ fn guard_proof(cond: &Expr) -> Option<(u32, Type)> {
             ..
         } => guard_proof(left),
         Expr::Compare {
-            op, left, right, ..
-        } if matches!(op, CompareOp::Eq | CompareOp::LooseEq) => {
+            op: CompareOp::Eq | CompareOp::LooseEq,
+            left,
+            right,
+            ..
+        } => {
             let (tested, lit) = match (left.as_ref(), right.as_ref()) {
                 (Expr::TypeOf(x), Expr::String(s)) | (Expr::String(s), Expr::TypeOf(x)) => (x, s),
                 _ => return None,
@@ -601,7 +585,7 @@ fn try_extract(
 
     // A class expression's evaluation owner is written by codegen where the
     // class is evaluated: it stays in one body with all its uses.
-    for (id, _) in &range_counts {
+    for id in range_counts.keys() {
         if ctx.facts.class_owners.contains(id) && (!inside_decl.contains(id) || outside(ctx, *id)) {
             reject(sh, ctx, "class-expression-owner", *id);
             return None;
@@ -797,7 +781,6 @@ fn try_extract(
                 .flatten()
             })
             .filter(is_proof_type)
-            .filter(|_| ctx.facts.limits.typed)
             .unwrap_or(Type::Any);
         let name = ctx
             .names
@@ -826,10 +809,10 @@ fn try_extract(
     // The remap rewrites uses only; a live-out declared here is declared
     // under its fresh id inside the region.
     for s in body.iter_mut() {
-        if let Stmt::Let { id, .. } = s {
-            if let Some(new_id) = remap.get(id) {
-                *id = *new_id;
-            }
+        if let Stmt::Let { id, .. } = s
+            && let Some(new_id) = remap.get(id)
+        {
+            *id = *new_id;
         }
     }
     {
@@ -892,13 +875,11 @@ fn try_extract(
             .collect();
     }
     let outs: Vec<u32> = out_decl.iter().chain(out_outer.iter()).copied().collect();
-    if value {
-        if let Some(Stmt::Expr(e)) = body.pop() {
-            body.push(Stmt::Return(
-                Some(e),
-                0, /* compiler-split region plumbing, not a source site */
-            ));
-        }
+    if value && let Some(Stmt::Expr(e)) = body.pop() {
+        body.push(Stmt::Return(
+            Some(e),
+            0, /* compiler-split region plumbing, not a source site */
+        ));
     }
     match outs.len() {
         0 => {}
@@ -942,10 +923,10 @@ fn try_extract(
         let mut positions: Vec<u32> = Vec::new();
         for st in range {
             let mut pos = 0u32;
-            if let Stmt::Let { id, .. } = st {
-                if let Some(sp) = sh.spans.get(id) {
-                    pos = pos.max(sp.start);
-                }
+            if let Stmt::Let { id, .. } = st
+                && let Some(sp) = sh.spans.get(id)
+            {
+                pos = pos.max(sp.start);
             }
             visit_stmt(st, false, &mut |_| {}, &mut |e| match e {
                 Expr::Call { byte_offset, .. } | Expr::New { byte_offset, .. } => {
@@ -1203,13 +1184,19 @@ fn sanitize_tsv(s: &str) -> String {
         .collect()
 }
 
+/// Statements `a..b` of a list.
+#[derive(Clone, Copy)]
+pub(crate) struct StmtSpan {
+    pub(crate) a: usize,
+    pub(crate) b: usize,
+}
+
 /// Extract `list[a..b]`; on failure, halves down to the minimum chunk size.
 /// Returns the replacement statements for `list[a..b]`.
 fn extract_or_halve(
     list: &[Stmt],
     weights: &[usize],
-    a: usize,
-    b: usize,
+    StmtSpan { a, b }: StmtSpan,
     ctx: &mut BodyCtx<'_>,
     sh: &mut Shared<'_>,
     dominating_before: &HashSet<u32>,
@@ -1253,8 +1240,24 @@ fn extract_or_halve(
             break;
         }
     }
-    let right = extract_or_halve(list, weights, mid, b, ctx, sh, dominating_before, proofs);
-    let left = extract_or_halve(list, weights, a, mid, ctx, sh, dominating_before, proofs);
+    let right = extract_or_halve(
+        list,
+        weights,
+        StmtSpan { a: mid, b },
+        ctx,
+        sh,
+        dominating_before,
+        proofs,
+    );
+    let left = extract_or_halve(
+        list,
+        weights,
+        StmtSpan { a, b: mid },
+        ctx,
+        sh,
+        dominating_before,
+        proofs,
+    );
     let mut out = left;
     out.extend(right);
     out
@@ -1281,11 +1284,11 @@ fn live_across(list: &[Stmt]) -> Vec<usize> {
     }
     let mut diff = vec![0i64; n + 2];
     for (id, d) in &decl_at {
-        if let Some(&u) = last_use.get(id) {
-            if u > *d {
-                diff[d + 1] += 1;
-                diff[u + 1] -= 1;
-            }
+        if let Some(&u) = last_use.get(id)
+            && u > *d
+        {
+            diff[d + 1] += 1;
+            diff[u + 1] -= 1;
         }
     }
     let mut out = vec![0usize; n + 1];
@@ -1310,12 +1313,12 @@ fn split_list(
     // 1. Inside statements: typed guard arms become their own regions, and
     //    big arms/blocks (never loop bodies) are split in turn.
     let mut dom = dominating.clone();
-    for i in 0..list.len() {
+    for stmt in list.iter_mut() {
         // A giant literal birth's values move into chunk functions first; the
         // statement then stays as small as any other.
-        literal::chunk_giant_literal(&mut list[i], ctx, sh, &dom, proofs, None);
-        let weight = sh.cost.body(std::slice::from_ref(&list[i]));
-        match &mut list[i] {
+        literal::chunk_giant_literal(stmt, ctx, sh, &dom, proofs, None);
+        let weight = sh.cost.body(std::slice::from_ref(stmt));
+        match stmt {
             Stmt::If {
                 condition,
                 then_branch,
@@ -1337,10 +1340,10 @@ fn split_list(
                         None => *then_branch = arm,
                     }
                 }
-                if let Some(e) = else_branch {
-                    if sh.cost.body(e) > target {
-                        split_list(e, ctx, sh, &dom, proofs);
-                    }
+                if let Some(e) = else_branch
+                    && sh.cost.body(e) > target
+                {
+                    split_list(e, ctx, sh, &dom, proofs);
                 }
             }
             Stmt::Try {
@@ -1352,19 +1355,19 @@ fn split_list(
                 if sh.cost.body(body) > target {
                     split_list(body, ctx, sh, &dom, proofs);
                 }
-                if let Some(c) = catch {
-                    if sh.cost.body(&c.body) > target {
-                        let mut d = dom.clone();
-                        if let Some((id, _)) = &c.param {
-                            d.insert(*id);
-                        }
-                        split_list(&mut c.body, ctx, sh, &d, proofs);
+                if let Some(c) = catch
+                    && sh.cost.body(&c.body) > target
+                {
+                    let mut d = dom.clone();
+                    if let Some((id, _)) = &c.param {
+                        d.insert(*id);
                     }
+                    split_list(&mut c.body, ctx, sh, &d, proofs);
                 }
-                if let Some(f) = finally {
-                    if sh.cost.body(f) > target {
-                        split_list(f, ctx, sh, &dom, proofs);
-                    }
+                if let Some(f) = finally
+                    && sh.cost.body(f) > target
+                {
+                    split_list(f, ctx, sh, &dom, proofs);
                 }
             }
             Stmt::Switch { cases, .. } if weight > target => {
@@ -1379,10 +1382,10 @@ fn split_list(
                 // labeled `if (true)`-like block in some paths; only lists
                 // that run once per execution are split, so recurse into an
                 // `If` body only.
-                if let Stmt::If { then_branch, .. } = body.as_mut() {
-                    if sh.cost.body(then_branch) > target {
-                        split_list(then_branch, ctx, sh, &dom, proofs);
-                    }
+                if let Stmt::If { then_branch, .. } = body.as_mut()
+                    && sh.cost.body(then_branch) > target
+                {
+                    split_list(then_branch, ctx, sh, &dom, proofs);
                 }
             }
             _ => {}
@@ -1390,29 +1393,29 @@ fn split_list(
         // A statement that stays in the parent (it returns, or declares a
         // preallocated cell, or assigns a shared binding) can still give its
         // big value away: the value becomes a region the parent calls.
-        let stays = stmt_is_pinned(&list[i], ctx.facts)
-            || matches!(&list[i], Stmt::Let { id, .. } if declaration_stays(ctx.facts, *id))
+        let stays = stmt_is_pinned(stmt, ctx.facts)
+            || matches!(stmt, Stmt::Let { id, .. } if declaration_stays(ctx.facts, *id))
             || (!ctx.facts.limits.closures
-                && matches!(&list[i], Stmt::Expr(Expr::LocalSet(id, _)) if shared_mutable(ctx, *id)));
+                && matches!(stmt, Stmt::Expr(Expr::LocalSet(id, _)) if shared_mutable(ctx, *id)));
         if stays {
-            let slot: Option<&mut Expr> = match &mut list[i] {
+            let slot: Option<&mut Expr> = match stmt {
                 Stmt::Let { init: Some(e), .. } | Stmt::Return(Some(e), _) => Some(e),
                 Stmt::Expr(Expr::LocalSet(_, e)) => Some(e.as_mut()),
                 _ => None,
             };
-            if let Some(e) = slot {
-                if sh.cost.body(&[Stmt::Expr(e.clone())]) >= ctx.facts.limits.chunk_min {
-                    let range = vec![Stmt::Expr(std::mem::replace(e, Expr::Undefined))];
-                    match try_extract(&range, ctx, sh, &dom, proofs, "value") {
-                        Some(mut x) => {
-                            if let Some(Stmt::Expr(call)) = x.calls.pop() {
-                                *e = call;
-                            }
+            if let Some(e) = slot
+                && sh.cost.body(&[Stmt::Expr(e.clone())]) >= ctx.facts.limits.chunk_min
+            {
+                let range = vec![Stmt::Expr(std::mem::replace(e, Expr::Undefined))];
+                match try_extract(&range, ctx, sh, &dom, proofs, "value") {
+                    Some(mut x) => {
+                        if let Some(Stmt::Expr(call)) = x.calls.pop() {
+                            *e = call;
                         }
-                        None => {
-                            if let Some(Stmt::Expr(orig)) = range.into_iter().next() {
-                                *e = orig;
-                            }
+                    }
+                    None => {
+                        if let Some(Stmt::Expr(orig)) = range.into_iter().next() {
+                            *e = orig;
                         }
                     }
                 }
@@ -1422,7 +1425,7 @@ fn split_list(
         // value; only a declaration with an initializer does.
         if let Stmt::Let {
             id, init: Some(_), ..
-        } = &list[i]
+        } = stmt
         {
             dom.insert(*id);
         }
@@ -1527,7 +1530,15 @@ fn split_list(
     }
     // Right to left, so indices before a chunk stay valid.
     for (a, b) in merged.into_iter().rev() {
-        let replacement = extract_or_halve(list, &weights, a, b, ctx, sh, dominating, proofs);
+        let replacement = extract_or_halve(
+            list,
+            &weights,
+            StmtSpan { a, b },
+            ctx,
+            sh,
+            dominating,
+            proofs,
+        );
         list.splice(a..b, replacement);
     }
 }
@@ -1599,17 +1610,28 @@ fn sink_hoisted_functions(body: &mut Vec<Stmt>, facts: &ModuleFacts) {
     *body = entries.into_iter().map(|(s, _)| s).collect();
 }
 
+/// The function whose body is split.
+#[derive(Clone, Copy)]
+pub(crate) struct ParentFn<'a> {
+    pub(crate) parent: &'a str,
+    pub(crate) parent_id: u32,
+    pub(crate) is_strict: bool,
+    pub(crate) is_async: bool,
+    pub(crate) is_generator: bool,
+}
+
 /// Split one body (a function's or a closure's) when it is large enough.
-#[allow(clippy::too_many_arguments)]
 fn split_body(
     body: &mut Vec<Stmt>,
     params: &[Param],
     captures: &[u32],
-    parent: &str,
-    parent_id: u32,
-    is_strict: bool,
-    is_async: bool,
-    is_generator: bool,
+    ParentFn {
+        parent,
+        parent_id,
+        is_strict,
+        is_async,
+        is_generator,
+    }: ParentFn<'_>,
     facts: &ModuleFacts,
     sh: &mut Shared<'_>,
 ) {
@@ -1635,10 +1657,8 @@ fn split_body(
     // The sinking only serves a region that can then own a declaration: a
     // body that ends up with no region keeps its original order (moving a
     // closure's creation is not free on its own).
-    let unsunk = facts.limits.sink.then(|| body.clone());
-    if facts.limits.sink {
-        sink_hoisted_functions(body, facts);
-    }
+    let unsunk = body.clone();
+    sink_hoisted_functions(body, facts);
     let declared = declared_ids(body, false);
     let mut captured = closure_captured_ids(body);
     // Constructor capture params are also read by member/field closures,
@@ -1716,9 +1736,7 @@ fn split_body(
         .collect();
     split_list(body, &mut ctx, sh, &dominating, &HashMap::new());
     if sh.out.len() + sh.closure_names.len() == before {
-        if let Some(original) = unsunk {
-            *body = original;
-        }
+        *body = unsunk;
     }
     if dump {
         eprintln!("perry-split dump AFTER {parent}: {body:#?}");
@@ -1763,11 +1781,13 @@ fn split_closures_in_expr(
             body,
             params,
             &caps,
-            &parent,
-            *func_id,
-            *is_strict,
-            *is_async,
-            *is_generator,
+            ParentFn {
+                parent: &parent,
+                parent_id: *func_id,
+                is_strict: *is_strict,
+                is_async: *is_async,
+                is_generator: *is_generator,
+            },
             facts,
             sh,
         );
@@ -1876,11 +1896,13 @@ fn split_function(
         &mut f.body,
         &f.params,
         &f.captures,
-        parent,
-        f.id,
-        f.is_strict,
-        f.is_async || f.was_plain_async,
-        f.is_generator,
+        ParentFn {
+            parent,
+            parent_id: f.id,
+            is_strict: f.is_strict,
+            is_async: f.is_async || f.was_plain_async,
+            is_generator: f.is_generator,
+        },
         facts,
         sh,
     );
@@ -1897,9 +1919,6 @@ pub fn split_large_bodies_in_program(
     hir: &mut HirModule,
     namespace_members: &dyn Fn(&str) -> usize,
 ) -> usize {
-    if !enabled() {
-        return 0;
-    }
     split_large_bodies_with_cost(hir, Limits::from_env(), namespace_members)
 }
 
@@ -1931,10 +1950,8 @@ pub(crate) fn split_large_bodies_with_cost(
                 break;
             }
             visit_stmts(body, true, &mut |_| {}, &mut |e| {
-                if !big {
-                    if let Expr::Closure { body, .. } = e {
-                        big |= cost.body(body) > min;
-                    }
+                if !big && let Expr::Closure { body, .. } = e {
+                    big |= cost.body(body) > min;
                 }
             });
         }

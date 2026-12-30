@@ -187,9 +187,9 @@ pub(crate) extern "C" fn math_round_thunk(
 ///     `1.0` in f64, so `floor` yields 1 — but the true value is < 0.5 and must
 ///     round to +0.
 ///   * large odd integers where `x + 0.5 == x` loses the `.5`.
-/// Rounding via `r = floor(x)` then comparing the *exact* fractional part
-/// `x - r` against 0.5 avoids the pre-rounding of the `+ 0.5` add. Half rounds
-/// toward +∞ (the larger integer), and the `[-0.5, -0)` band returns -0.
+///     Rounding via `r = floor(x)` then comparing the *exact* fractional part
+///     `x - r` against 0.5 avoids the pre-rounding of the `+ 0.5` add. Half rounds
+///     toward +∞ (the larger integer), and the `[-0.5, -0)` band returns -0.
 pub(crate) fn js_math_round_value(x: f64) -> f64 {
     if x == 0.0 || x.is_nan() || x.is_infinite() {
         return x;
@@ -477,12 +477,16 @@ pub(crate) extern "C" fn global_this_symbol_thunk(
 }
 
 pub(crate) extern "C" fn global_this_error_capture_stack_trace_thunk(
-    _closure: *const crate::closure::ClosureHeader,
+    closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
     target: f64,
     constructor_opt: f64,
 ) -> f64 {
-    crate::error::js_error_capture_stack_trace(target, constructor_opt)
+    // R-INTERP-NS: called by interpreted code, it writes for that code.
+    crate::dyn_eval_hooks::interp_write_scope(
+        crate::object::builtin_proto::interp_target(closure, target),
+        || crate::error::js_error_capture_stack_trace(target, constructor_opt),
+    )
 }
 
 /// #2904: `Error.isError(value)` thunk — delegates to the runtime duck-check.
@@ -516,13 +520,28 @@ pub extern "C-unwind" fn js_function_ctor_from_strings(
     args_ptr: *const f64,
     args_len: usize,
 ) -> f64 {
-    js_function_ctor_from_strings_impl(args_ptr, args_len)
+    direct_function(args_ptr, args_len)
 }
 
 #[unsafe(no_mangle)]
 #[cfg(panic = "abort")]
 pub extern "C" fn js_function_ctor_from_strings(args_ptr: *const f64, args_len: usize) -> f64 {
-    js_function_ctor_from_strings_impl(args_ptr, args_len)
+    direct_function(args_ptr, args_len)
+}
+
+/// A call that names `Function`: the build judged its text, so a mark on it
+/// (`crate::text_rule`) has done its work.
+fn direct_function(args_ptr: *const f64, args_len: usize) -> f64 {
+    let _ = crate::text_rule::enter();
+    js_function_ctor_from_strings_impl(args_ptr, args_len, None)
+}
+
+/// `Function(...)` or `new Function(...)` through the value, where the text
+/// passes the rule of `perry.permissions`. `args` is a plain copy, and is read
+/// before anything can allocate.
+pub(crate) fn function_from_value(args: &[f64]) -> f64 {
+    let entered = crate::text_rule::enter();
+    js_function_ctor_from_strings_impl(args.as_ptr(), args.len(), Some(entered))
 }
 
 /// #10424: CreateDynamicFunction applies ToString to every argument, left to
@@ -575,7 +594,11 @@ fn function_ctor_arg_strings(args_ptr: *const f64, args_len: usize) -> Vec<Strin
         .collect()
 }
 
-fn js_function_ctor_from_strings_impl(args_ptr: *const f64, args_len: usize) -> f64 {
+fn js_function_ctor_from_strings_impl(
+    args_ptr: *const f64,
+    args_len: usize,
+    entered: Option<crate::text_rule::Entered>,
+) -> f64 {
     let args_vec = function_ctor_arg_strings(args_ptr, args_len);
     let arg_str = |i: usize| -> &str { args_vec.get(i).map(String::as_str).unwrap_or("") };
     // depd `wrapfunction`: `new Function("fn","log","deprecate","message",
@@ -603,6 +626,9 @@ fn js_function_ctor_from_strings_impl(args_ptr: *const f64, args_len: usize) -> 
                 return crate::value::js_nanbox_pointer(closure as i64);
             }
         }
+    }
+    if let Some(entered) = entered {
+        entered.check_function(&args_vec);
     }
     // #6559: unrecognized dynamic-Function shape → the scoped interpreter.
     // The generated source is parsed with perry-parser (the compiler's own
@@ -659,8 +685,7 @@ pub(crate) extern "C" fn global_this_function_call_thunk(
 fn function_call_thunk_impl(rest: f64) -> f64 {
     // A plain copy of the rest array's slots; the impl reads them before
     // anything can allocate, and roots them before running user code.
-    let values = global_this_rest_array_values(rest);
-    js_function_ctor_from_strings_impl(values.as_ptr(), values.len())
+    function_from_value(&global_this_rest_array_values(rest))
 }
 
 fn refuse_dynamic_function(args_len: usize, body: &str) -> ! {

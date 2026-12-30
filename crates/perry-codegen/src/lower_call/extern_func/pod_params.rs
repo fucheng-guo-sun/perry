@@ -5,19 +5,36 @@
 //! pure relocation.
 
 use super::*;
+use crate::expr::record_value::AccessRecord;
+use crate::expr::record_value::PodLayoutRecord;
+use crate::expr::record_value::PodViewRecord;
+use crate::expr::record_value::ValueRecord;
+
+/// What is recorded of a record argument.
+pub(crate) struct PodParamRecord<'a> {
+    pub(crate) layout: &'a PodLayoutManifest,
+    pub(crate) runtime_guard: Option<(&'static str, &'static str)>,
+    pub(crate) access_mode: Option<BufferAccessMode>,
+    pub(crate) materialization_reason: Option<MaterializationReason>,
+    pub(crate) notes: Vec<String>,
+}
 
 fn record_native_abi_pod_param(
     ctx: &mut FnCtx<'_>,
     descriptor: &NativeAbiType,
     local_id: Option<u32>,
-    js_argument_index: usize,
-    abi_slot_index: usize,
+    ArgIndex {
+        js_argument_index,
+        abi_slot_index,
+    }: ArgIndex,
     data_ptr: &str,
-    layout: &PodLayoutManifest,
-    runtime_guard: Option<(&'static str, &'static str)>,
-    access_mode: Option<BufferAccessMode>,
-    materialization_reason: Option<MaterializationReason>,
-    notes: Vec<String>,
+    PodParamRecord {
+        layout,
+        runtime_guard,
+        access_mode,
+        materialization_reason,
+        notes,
+    }: PodParamRecord<'_>,
 ) {
     let mut abi_record = NativeAbiTypeRecord::new(
         descriptor,
@@ -43,11 +60,13 @@ fn record_native_abi_pod_param(
         local_id,
         "native_library.param.pod",
         &lowered,
-        abi_record,
-        Some(layout.clone()),
-        access_mode,
-        materialization_reason,
-        notes,
+        PodLayoutRecord {
+            native_abi_type: abi_record,
+            pod_layout: Some(layout.clone()),
+            access_mode,
+            materialization_reason,
+            notes,
+        },
     );
 }
 
@@ -66,13 +85,15 @@ fn record_native_abi_pod_dynamic_fallback(
         local_id,
         "native_library.param.pod_materialized_object",
         &lowered,
-        None,
-        None,
-        Some(BufferAccessMode::DynamicFallback),
-        Some(MaterializationReason::PodMaterialization),
-        false,
-        false,
-        all_notes,
+        AccessRecord {
+            bounds_state: None,
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::DynamicFallback),
+            materialization_reason: Some(MaterializationReason::PodMaterialization),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: all_notes,
+        },
     );
 }
 
@@ -191,16 +212,18 @@ fn lower_pod_field_from_js_value(
         local_id,
         "native_library.param.pod_field",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            format!("field={}", field.name),
-            format!("native_rep={}", field.native_rep.name()),
-            format!("guard={helper}"),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("field={}", field.name),
+                format!("native_rep={}", field.native_rep.name()),
+                format!("guard={helper}"),
+            ],
+        },
     );
     lowered
 }
@@ -268,8 +291,10 @@ pub(in crate::lower_call) fn lower_manifest_pod_param(
     ctx: &mut FnCtx<'_>,
     descriptor: &NativeAbiType,
     pod: &NativePodAbi,
-    js_argument_index: usize,
-    abi_slot_index: usize,
+    ArgIndex {
+        js_argument_index,
+        abi_slot_index,
+    }: ArgIndex,
     arg: &Expr,
     lowered: &mut Vec<String>,
     arg_types: &mut Vec<crate::types::LlvmType>,
@@ -282,102 +307,110 @@ pub(in crate::lower_call) fn lower_manifest_pod_param(
         )
     })?;
 
-    if let Expr::LocalGet(local_id) = arg {
-        if let Some(local) = ctx.pod_records.get(local_id).cloned() {
-            if local.layout.layout_id != layout.layout_id
-                || local.layout.size != layout.size
-                || local.layout.alignment != layout.alignment
-            {
-                return Err(anyhow!(
-                    "native ABI pod parameter {} expected layout {} (size {}, align {}) but local {} has layout {} (size {}, align {})",
-                    descriptor,
-                    layout.layout_id,
-                    layout.size,
-                    layout.alignment,
-                    local_id,
-                    local.layout.layout_id,
-                    local.layout.size,
-                    local.layout.alignment
-                ));
-            }
-
-            crate::expr::sync_assigned_pod_global(ctx, *local_id, &local.materialized_slot);
-            let current = ctx.block().load(DOUBLE, &local.materialized_slot);
-            let current_bits = ctx.block().bitcast_double_to_i64(&current);
-            let is_unmaterialized =
-                ctx.block()
-                    .icmp_eq(I64, &current_bits, crate::nanbox::TAG_UNDEFINED_I64);
-            let native_idx = ctx.new_block("native.pod.param.raw");
-            let fallback_idx = ctx.new_block("native.pod.param.materialized");
-            let merge_idx = ctx.new_block("native.pod.param.merge");
-            let native_label = ctx.block_label(native_idx);
-            let fallback_label = ctx.block_label(fallback_idx);
-            let merge_label = ctx.block_label(merge_idx);
-            ctx.block()
-                .cond_br(&is_unmaterialized, &native_label, &fallback_label);
-
-            ctx.current_block = native_idx;
-            record_native_abi_pod_param(
-                ctx,
+    if let Expr::LocalGet(local_id) = arg
+        && let Some(local) = ctx.pod_records.get(local_id).cloned()
+    {
+        if local.layout.layout_id != layout.layout_id
+            || local.layout.size != layout.size
+            || local.layout.alignment != layout.alignment
+        {
+            return Err(anyhow!(
+                "native ABI pod parameter {} expected layout {} (size {}, align {}) but local {} has layout {} (size {}, align {})",
                 descriptor,
-                Some(*local_id),
+                layout.layout_id,
+                layout.size,
+                layout.alignment,
+                local_id,
+                local.layout.layout_id,
+                local.layout.size,
+                local.layout.alignment
+            ));
+        }
+
+        crate::expr::sync_assigned_pod_global(ctx, *local_id, &local.materialized_slot);
+        let current = ctx.block().load(DOUBLE, &local.materialized_slot);
+        let current_bits = ctx.block().bitcast_double_to_i64(&current);
+        let is_unmaterialized =
+            ctx.block()
+                .icmp_eq(I64, &current_bits, crate::nanbox::TAG_UNDEFINED_I64);
+        let native_idx = ctx.new_block("native.pod.param.raw");
+        let fallback_idx = ctx.new_block("native.pod.param.materialized");
+        let merge_idx = ctx.new_block("native.pod.param.merge");
+        let native_label = ctx.block_label(native_idx);
+        let fallback_label = ctx.block_label(fallback_idx);
+        let merge_label = ctx.block_label(merge_idx);
+        ctx.block()
+            .cond_br(&is_unmaterialized, &native_label, &fallback_label);
+
+        ctx.current_block = native_idx;
+        record_native_abi_pod_param(
+            ctx,
+            descriptor,
+            Some(*local_id),
+            ArgIndex {
                 js_argument_index,
                 abi_slot_index,
-                &local.data_slot,
-                &layout,
-                None,
-                None,
-                None,
-                vec![
+            },
+            &local.data_slot,
+            PodParamRecord {
+                layout: &layout,
+                runtime_guard: None,
+                access_mode: None,
+                materialization_reason: None,
+                notes: vec![
                     format!("layout_id={}", layout.layout_id),
                     "source=region_local_pod".to_string(),
                 ],
-            );
-            let native_end = ctx.current_block_label();
-            ctx.block().br(&merge_label);
+            },
+        );
+        let native_end = ctx.current_block_label();
+        ctx.block().br(&merge_label);
 
-            ctx.current_block = fallback_idx;
-            let fallback_slot = build_pod_temp_from_object_value(
-                ctx,
-                Some(*local_id),
-                &current,
-                &layout,
-                vec!["source=materialized_pod_object".to_string()],
-            );
-            record_native_abi_pod_param(
-                ctx,
-                descriptor,
-                Some(*local_id),
+        ctx.current_block = fallback_idx;
+        let fallback_slot = build_pod_temp_from_object_value(
+            ctx,
+            Some(*local_id),
+            &current,
+            &layout,
+            vec!["source=materialized_pod_object".to_string()],
+        );
+        record_native_abi_pod_param(
+            ctx,
+            descriptor,
+            Some(*local_id),
+            ArgIndex {
                 js_argument_index,
                 abi_slot_index,
-                &fallback_slot,
-                &layout,
-                Some((
+            },
+            &fallback_slot,
+            PodParamRecord {
+                layout: &layout,
+                runtime_guard: Some((
                     "js_native_abi_check_pod_object",
                     "object_with_manifest_fields",
                 )),
-                None,
-                None,
-                vec![
+                access_mode: None,
+                materialization_reason: None,
+                notes: vec![
                     format!("layout_id={}", layout.layout_id),
                     "source=guarded_materialized_object_copy".to_string(),
                 ],
-            );
-            let fallback_end = ctx.current_block_label();
-            ctx.block().br(&merge_label);
+            },
+        );
+        let fallback_end = ctx.current_block_label();
+        ctx.block().br(&merge_label);
 
-            ctx.current_block = merge_idx;
-            let ptr = ctx.block().phi(
-                PTR,
-                &[
-                    (&local.data_slot, &native_end),
-                    (&fallback_slot, &fallback_end),
-                ],
-            );
-            lowered.push(ptr);
-            arg_types.push(PTR);
-            return Ok(());
-        }
+        ctx.current_block = merge_idx;
+        let ptr = ctx.block().phi(
+            PTR,
+            &[
+                (&local.data_slot, &native_end),
+                (&fallback_slot, &fallback_end),
+            ],
+        );
+        lowered.push(ptr);
+        arg_types.push(PTR);
+        return Ok(());
     }
 
     let object_value = lower_expr(ctx, arg)?;
@@ -392,20 +425,24 @@ pub(in crate::lower_call) fn lower_manifest_pod_param(
         ctx,
         descriptor,
         None,
-        js_argument_index,
-        abi_slot_index,
+        ArgIndex {
+            js_argument_index,
+            abi_slot_index,
+        },
         &data_slot,
-        &layout,
-        Some((
-            "js_native_abi_check_pod_object",
-            "object_with_manifest_fields",
-        )),
-        None,
-        None,
-        vec![
-            format!("layout_id={}", layout.layout_id),
-            "source=guarded_dynamic_object_copy".to_string(),
-        ],
+        PodParamRecord {
+            layout: &layout,
+            runtime_guard: Some((
+                "js_native_abi_check_pod_object",
+                "object_with_manifest_fields",
+            )),
+            access_mode: None,
+            materialization_reason: None,
+            notes: vec![
+                format!("layout_id={}", layout.layout_id),
+                "source=guarded_dynamic_object_copy".to_string(),
+            ],
+        },
     );
     lowered.push(data_slot);
     arg_types.push(PTR);
@@ -427,18 +464,29 @@ fn pod_view_manifest(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What is recorded of a view argument.
+pub(crate) struct PodViewParamRecord<'a> {
+    pub(crate) count: &'a str,
+    pub(crate) layout: &'a PodLayoutManifest,
+    pub(crate) count_source: &'a str,
+    pub(crate) notes: Vec<String>,
+}
+
 fn record_native_abi_pod_view_param(
     ctx: &mut FnCtx<'_>,
     descriptor: &NativeAbiType,
     local_id: Option<u32>,
-    js_argument_index: usize,
-    abi_slot_index: usize,
+    ArgIndex {
+        js_argument_index,
+        abi_slot_index,
+    }: ArgIndex,
     data_ptr: &str,
-    count: &str,
-    layout: &PodLayoutManifest,
-    count_source: &str,
-    notes: Vec<String>,
+    PodViewParamRecord {
+        count,
+        layout,
+        count_source,
+        notes,
+    }: PodViewParamRecord<'_>,
 ) {
     let runtime_view = pod_view_manifest(layout, count_source);
     let mut data_abi = NativeAbiTypeRecord::new(
@@ -467,12 +515,14 @@ fn record_native_abi_pod_view_param(
         local_id,
         "native_library.param.pod+count.data_ptr",
         &data,
-        data_abi,
-        Some(layout.clone()),
-        runtime_view.clone(),
-        None,
-        None,
-        notes.clone(),
+        PodViewRecord {
+            native_abi_type: data_abi,
+            pod_layout: Some(layout.clone()),
+            pod_record_view: runtime_view.clone(),
+            access_mode: None,
+            materialization_reason: None,
+            notes: notes.clone(),
+        },
     );
 
     let count_abi = NativeAbiTypeRecord::new(
@@ -491,12 +541,14 @@ fn record_native_abi_pod_view_param(
         local_id,
         "native_library.param.pod+count.record_count",
         &count_value,
-        count_abi,
-        Some(layout.clone()),
-        runtime_view,
-        None,
-        None,
-        notes,
+        PodViewRecord {
+            native_abi_type: count_abi,
+            pod_layout: Some(layout.clone()),
+            pod_record_view: runtime_view,
+            access_mode: None,
+            materialization_reason: None,
+            notes,
+        },
     );
 }
 
@@ -504,8 +556,10 @@ pub(in crate::lower_call) fn lower_manifest_pod_view_param(
     ctx: &mut FnCtx<'_>,
     descriptor: &NativeAbiType,
     pod: &NativePodAbi,
-    js_argument_index: usize,
-    abi_slot_index: usize,
+    ArgIndex {
+        js_argument_index,
+        abi_slot_index,
+    }: ArgIndex,
     arg: &Expr,
     lowered: &mut Vec<String>,
     arg_types: &mut Vec<crate::types::LlvmType>,
@@ -571,13 +625,17 @@ pub(in crate::lower_call) fn lower_manifest_pod_view_param(
         ctx,
         descriptor,
         local_id,
-        js_argument_index,
-        abi_slot_index,
+        ArgIndex {
+            js_argument_index,
+            abi_slot_index,
+        },
         &data_ptr,
-        &count,
-        &layout,
-        &count_source,
-        vec![format!("layout_id={}", layout.layout_id), source_note],
+        PodViewParamRecord {
+            count: &count,
+            layout: &layout,
+            count_source: &count_source,
+            notes: vec![format!("layout_id={}", layout.layout_id), source_note],
+        },
     );
     lowered.push(data_ptr);
     arg_types.push(PTR);

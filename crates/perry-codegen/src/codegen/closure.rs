@@ -1,6 +1,7 @@
 //! Closure-body compilation. Split out of `codegen.rs` (now
 //! `codegen/mod.rs`). Only contains `compile_closure`.
 
+use crate::collectors::hir_facts::RegionFactInputs;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
@@ -400,7 +401,6 @@ pub(super) fn compile_typed_i32_closure(
 /// `closure_captures` field on `FnCtx` carries the LocalId → capture
 /// index map; `current_closure_ptr` carries the closure pointer SSA
 /// value name.
-#[allow(clippy::too_many_arguments)]
 /// The [`ReturnedCapture`](crate::fn_info::ReturnedCapture) of a closure body
 /// that is exactly `return <captured binding>`, decided from the maps the
 /// body's own `LocalGet` lowering reads (`expr/literals_vars.rs`): an unboxed
@@ -444,37 +444,61 @@ fn returned_capture(
     })
 }
 
+/// The module tables a closure body reads.
+pub(crate) struct ClosureTables<'a> {
+    pub(crate) func_names: &'a HashMap<u32, String>,
+    pub(crate) strings: &'a mut StringPool,
+    pub(crate) classes: &'a HashMap<String, &'a perry_hir::Class>,
+    pub(crate) methods: &'a HashMap<(String, String), String>,
+    pub(crate) module_globals: &'a HashMap<u32, String>,
+    pub(crate) import_function_prefixes: &'a HashMap<String, String>,
+    pub(crate) enums: &'a crate::EnumTable,
+    pub(crate) static_field_globals: &'a HashMap<(String, String), String>,
+    pub(crate) class_ids: &'a HashMap<String, u32>,
+    pub(crate) func_signatures: &'a HashMap<u32, (usize, bool, bool)>,
+    pub(crate) func_synthetic_arguments: &'a std::collections::HashSet<u32>,
+    pub(crate) module_prefix: &'a str,
+    pub(crate) module_boxed_vars: &'a std::collections::HashSet<u32>,
+    /// #6369: receiver-type oracle (module-wide `Stmt::Let` types, unfiltered).
+    /// Seeds `FnCtx.local_types` so a binding captured from an enclosing scope
+    /// keeps its declared type at its read sites. NOT the typed-ABI capture
+    /// map — the typed closure clones take `module_local_types` instead.
+    pub(crate) module_receiver_types: &'a HashMap<u32, perry_hir::types::Type>,
+    /// Reassignments from every executable body in the module. Captured locals
+    /// inherit module-wide receiver types, so their invalidation scope must be
+    /// module-wide too.
+    pub(crate) module_rebinds: &'a crate::collectors::spec_abi_sites::ModuleRebinds,
+    /// Module-wide `immutable binding -> (closure func_id, param count)` facts;
+    /// already filtered by the reassignment oracle at the collection site.
+    pub(crate) immutable_closure_bindings: &'a HashMap<u32, (u32, usize, bool)>,
+    pub(crate) closure_rest_params: &'a HashMap<u32, usize>,
+    pub(crate) cross_module: &'a CrossModuleCtx<'a>,
+}
+
 pub(super) fn compile_closure(
     llmod: &mut LlModule,
     func_id: perry_hir::types::FuncId,
     closure_expr: &perry_hir::Expr,
-    func_names: &HashMap<u32, String>,
-    strings: &mut StringPool,
-    classes: &HashMap<String, &perry_hir::Class>,
-    methods: &HashMap<(String, String), String>,
-    module_globals: &HashMap<u32, String>,
-    import_function_prefixes: &HashMap<String, String>,
-    enums: &crate::EnumTable,
-    static_field_globals: &HashMap<(String, String), String>,
-    class_ids: &HashMap<String, u32>,
-    func_signatures: &HashMap<u32, (usize, bool, bool)>,
-    func_synthetic_arguments: &std::collections::HashSet<u32>,
-    module_prefix: &str,
-    module_boxed_vars: &std::collections::HashSet<u32>,
-    // #6369: receiver-type oracle (module-wide `Stmt::Let` types, unfiltered).
-    // Seeds `FnCtx.local_types` so a binding captured from an enclosing scope
-    // keeps its declared type at its read sites. NOT the typed-ABI capture
-    // map — the typed closure clones take `module_local_types` instead.
-    module_receiver_types: &HashMap<u32, perry_hir::types::Type>,
-    // Reassignments from every executable body in the module. Captured locals
-    // inherit module-wide receiver types, so their invalidation scope must be
-    // module-wide too.
-    module_rebinds: &crate::collectors::spec_abi_sites::ModuleRebinds,
-    // Module-wide `immutable binding -> (closure func_id, param count)` facts;
-    // already filtered by the reassignment oracle at the collection site.
-    immutable_closure_bindings: &HashMap<u32, (u32, usize, bool)>,
-    closure_rest_params: &HashMap<u32, usize>,
-    cross_module: &CrossModuleCtx,
+    ClosureTables {
+        func_names,
+        strings,
+        classes,
+        methods,
+        module_globals,
+        import_function_prefixes,
+        enums,
+        static_field_globals,
+        class_ids,
+        func_signatures,
+        func_synthetic_arguments,
+        module_prefix,
+        module_boxed_vars,
+        module_receiver_types,
+        module_rebinds,
+        immutable_closure_bindings,
+        closure_rest_params,
+        cross_module,
+    }: ClosureTables<'_>,
     trusted_box_captures: bool,
     versioned_loop_callback: bool,
     // A continuation of an async or generator wrapper's body
@@ -727,7 +751,7 @@ pub(super) fn compile_closure(
     crate::verify_facts::raw_body_entry(lf, func_id);
     // The caller of a versioned loop's callback keeps raw handles and relies on
     // the signal its inline arms give before any runtime call.
-    let _cold = (!versioned_loop_callback).then(|| crate::verify_facts::cold_body(func_id));
+    let _cold = (!versioned_loop_callback).then(|| crate::verify_facts::cold_body(lf, func_id));
 
     let versioned_loop_deopt_context = versioned_loop_callback.then(|| {
         let scratch_param = params
@@ -742,7 +766,7 @@ pub(super) fn compile_closure(
     let mut closure_boxed_vars: HashSet<u32> = closure_relevant_ids
         .iter()
         .filter(|id| module_boxed_vars.contains(id))
-        .copied()
+        .flat_map(|id| cross_module.scope_map.with_capture_key(*id))
         .collect();
     super::arguments::add_arguments_mapped_boxes(params, Some(body), &mut closure_boxed_vars);
     // The region proofs that hold for the whole body: the parameter is never
@@ -1074,28 +1098,30 @@ pub(super) fn compile_closure(
     let mut native_facts = crate::collectors::collect_native_region_fact_graph(
         body,
         &[],
-        &flat_const_ids,
-        &clamp_fn_ids,
-        &cross_module.clamp3_functions,
-        &closure_boxed_vars,
-        module_globals,
-        // #6369: declared types of module-scope bindings this closure captures.
-        &local_types,
-        classes,
-        &cross_module.compile_time_constants,
-        &cross_module.module_dispatch,
-        // #9363: a closure body reads the same module-scope views.
-        &cross_module.module_global_proven_types,
-        &facts_int32_lets,
+        RegionFactInputs {
+            flat_const_ids: &flat_const_ids,
+            clamp_fn_ids: &clamp_fn_ids,
+            arg_dependent_clamp_fn_ids: &cross_module.clamp3_functions,
+            boxed_vars: &closure_boxed_vars,
+            module_globals,
+            // #6369: declared types of module-scope bindings this closure captures.
+            binding_types: &local_types,
+            classes,
+            compile_time_constants: &cross_module.compile_time_constants,
+            module_dispatch: &cross_module.module_dispatch,
+            // #9363: a closure body reads the same module-scope views.
+            module_global_proven_types: &cross_module.module_global_proven_types,
+            proven_int32: &facts_int32_lets,
+        },
     );
     crate::collectors::bigint64_locals::refine(&mut native_facts, body, &[], &cross_module.wpfacts);
-    if !versioned_loop_callback {
-        if let Some(callback_shapes) = cross_module.array_callback_shapes.get(&func_id) {
-            native_facts
-                .shape_stability
-                .shape_proven_ptr_locals
-                .extend(callback_shapes.clone());
-        }
+    if !versioned_loop_callback
+        && let Some(callback_shapes) = cross_module.array_callback_shapes.get(&func_id)
+    {
+        native_facts
+            .shape_stability
+            .shape_proven_ptr_locals
+            .extend(callback_shapes.clone());
     }
     // Closed World 5d: the most fixed type of every body local, by
     // construction under this body's entry proofs (none for a generic
@@ -1204,6 +1230,7 @@ pub(super) fn compile_closure(
             slot
         })
     };
+    let step_cells = crate::expr::step_cells::enter(lf, body);
 
     // The private exact-arrow clone is entered only after the runtime has
     // verified the public closure identity and its compiler-installed raw-box
@@ -1224,8 +1251,7 @@ pub(super) fn compile_closure(
             &cross_module.scope_map,
             &cross_module.target_triple,
         )
-    } else if crate::expr::box_capture_entry_cells_enabled()
-        && !is_async
+    } else if !is_async
         // Match the repsel context gate: generator wrappers and CPS async-step
         // closures route locals through shared cells, and their entry blocks
         // have re-entry semantics this cache has not been audited against.
@@ -1283,7 +1309,6 @@ pub(super) fn compile_closure(
     // are loaded and stored per use through the base. A group that cache
     // already roots reuses that root.
     let scope_capture_bases = if !trusted_box_captures
-        && crate::expr::box_capture_entry_cells_enabled()
         && !is_async
         && !cross_module.local_generator_funcs.contains(&func_id)
         && !cross_module.async_step_closures.contains(&func_id)
@@ -1495,6 +1520,7 @@ pub(super) fn compile_closure(
         closure_captures,
         current_closure_ptr: Some("%this_closure".to_string()),
         current_closure_slot,
+        step_cells,
         enums,
         // Async closures (arrow functions declared `async () => ...`)
         // must wrap their return values in `js_promise_resolved` so the
@@ -1589,6 +1615,7 @@ pub(super) fn compile_closure(
         pending_helpers: Vec::new(),
         array_record_length_local: None,
         array_stack_records: Default::default(),
+        collection_loop: None,
         integer_locals: native_facts.integer_locals(),
         int_valued_i64_locals: native_facts.int_valued_i64_locals(),
         not_bigint_locals: native_facts.not_bigint_locals(),
@@ -1760,6 +1787,8 @@ pub(super) fn compile_closure(
         typed_string_methods: &cross_module.typed_string_methods,
         typed_i1_method_param_reps: &cross_module.typed_i1_method_param_reps,
         typed_f64_closures: &cross_module.typed_f64_closures,
+        env_free_closures: &cross_module.env_free_closures,
+        closure_object_unread: cross_module.env_free_closures.contains(&func_id),
         closure_signatures: &cross_module.closure_signatures,
         typed_i32_closures: &cross_module.typed_i32_closures,
         typed_i1_closures: &cross_module.typed_i1_closures,
@@ -2040,23 +2069,21 @@ pub(super) fn compile_closure(
             sig_body.is_some(),
         );
     }
-    if !trusted_box_captures {
-        if let Some(kind) = typed_public_trampoline {
-            let capture_reps = cross_module
-                .typed_closure_capture_reps
-                .get(&func_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            emit_public_typed_closure_trampoline(
-                llmod,
-                func_id,
-                closure_expr,
-                module_prefix,
-                &llvm_name,
-                kind,
-                capture_reps,
-            )?;
-        }
+    if !trusted_box_captures && let Some(kind) = typed_public_trampoline {
+        let capture_reps = cross_module
+            .typed_closure_capture_reps
+            .get(&func_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        emit_public_typed_closure_trampoline(
+            llmod,
+            func_id,
+            closure_expr,
+            module_prefix,
+            &llvm_name,
+            kind,
+            capture_reps,
+        )?;
     }
     Ok(())
 }

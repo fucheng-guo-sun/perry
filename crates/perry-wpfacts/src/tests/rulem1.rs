@@ -21,10 +21,7 @@ fn hirs(src: &str) -> Vec<(String, Module)> {
 fn facts(src: &str) -> crate::ProgramFacts {
     let h = hirs(src);
     let list: Vec<(String, &Module)> = h.iter().map(|(p, m)| (p.clone(), m)).collect();
-    let cfg = FactsConfig {
-        unit_io: true,
-        ..Default::default()
-    };
+    let cfg = FactsConfig::default();
     crate::compute(&list, &cfg)
 }
 
@@ -43,7 +40,7 @@ fn field(pf: &crate::ProgramFacts, class: &str, key: &str) -> Option<(bool, Opti
         .fields
         .iter()
         .find(|f| f.key == key)
-        .map(|f| (f.definite, f.slot.map(|s| s as u32)))
+        .map(|f| (f.definite, f.slot))
 }
 
 fn show(tag: &str, pf: &crate::ProgramFacts, classes: &[&str]) {

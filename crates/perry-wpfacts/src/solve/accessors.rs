@@ -16,12 +16,9 @@ impl Model {
 
     /// Rule R-MAP-KEYS: a holder whose accessors and definitions under the
     /// numeric class (`NUM_KEY`) stay that class: a program prototype, or
-    /// an ordinary program object (a literal, a class instance) that is no
-    /// other unit's value. On any other holder (⊤, a marker, a realm or
-    /// shared object, an Array, an arguments object, a typed array) the
-    /// class is a computed key, as before the rule.
+    /// an ordinary program object. Other holders treat it as a computed key.
     pub(crate) fn num_class_holder(&self, t: Tok) -> bool {
-        if t == TOP || self.is_marker(t) || self.shared_of(t).is_some() {
+        if t == TOP || self.shared_of(t).is_some() {
             return false;
         }
         match self.toks[t as usize] {
@@ -104,7 +101,9 @@ impl Model {
             }
         }
         self.numeric_index_walks(a);
-        self.deferred_walks(a);
+        if !self.acc_replay_sabotage {
+            self.deferred_walks(a);
+        }
     }
 
     /// Numeric reads registered before the first numeric accessor start
@@ -179,10 +178,10 @@ impl Model {
                 }
             }
         }
-        if let Key::Named(a) = key {
-            if let ChainAct::Store(src, region) = act {
-                self.realm_setter_hit(origin, holder, a, src, region);
-            }
+        if let Key::Named(a) = key
+            && let ChainAct::Store(src, region) = act
+        {
+            self.realm_setter_hit(origin, holder, a, src, region);
         }
         if let (Key::Any(_), ChainAct::Store(src, region)) = (key, act) {
             for a in self.with_b(|m| builtins::realm_proto_setter_keys(m, holder)) {
@@ -306,7 +305,7 @@ impl Model {
         };
         let lay = match esc {
             true => LAY_ESC,
-            false => self.acc_lay(origin),
+            false => self.recv_lay(origin),
         };
         match act {
             ChainAct::Lookup { .. } => unreachable!("descriptor queries never invoke a group"),
@@ -321,7 +320,7 @@ impl Model {
             ChainAct::Call(call) => {
                 // `o.k()` where k is a getter: the getter runs, then its
                 // result is called with `o` as `this`.
-                let s = self.acc_sub(holder, key, self.acc_lay(origin));
+                let s = self.acc_sub(holder, key, self.recv_lay(origin));
                 self.add_tok(s.gt, origin);
                 let ar = self.acc_result(holder, key, s);
                 self.bind_via(ar, call, origin);
@@ -425,15 +424,6 @@ impl Model {
         }
     }
 
-    /// The sub-group key of a hit from `origin`: the key its getter's run
-    /// has (`bind_layout`); one per group in the finite fallback domain.
-    pub(super) fn acc_lay(&self, origin: Tok) -> u32 {
-        match self.finite_fallback {
-            true => crate::summary::LAY_NONE,
-            false => self.recv_lay(origin),
-        }
-    }
-
     /// What a [[Get]] of `key` on `holder` itself returns (ECMA-262
     /// 10.1.8.1 step 7 with the holder as Receiver): the result of the
     /// holder's own sub-group, the holder its receiver. The field an
@@ -441,7 +431,7 @@ impl Model {
     /// (`Cons::AccessorInstall`, ⊤): a read that finds the field runs no
     /// group hit of its own.
     pub(crate) fn group_own_result(&mut self, holder: Tok, key: Key) -> NodeId {
-        let s = self.acc_sub(holder, key, self.acc_lay(holder));
+        let s = self.acc_sub(holder, key, self.recv_lay(holder));
         self.add_tok(s.gt, holder);
         self.acc_result(holder, key, s)
     }
@@ -483,6 +473,7 @@ impl Model {
             site: 0,
             region,
             fwd_of: None,
+            own_to: None,
         });
         self.why_mint(call, None, u32::MAX);
         call
@@ -610,23 +601,6 @@ impl Model {
             }
             return self.call_tok(call, f, None);
         }
-        if self.finite_fallback {
-            // One call per (value, setter), not per sub-group x value
-            // (DESIGN WIDEN24 section 2, residual obligations: accessor
-            // groups): each sub-group's receivers and stored values flow
-            // into it, its result and throws into each sub-group's. A join
-            // of the per-sub-group calls (sound).
-            let (frecv, farg, fret, fregion) = self.fallback_group_call(holder, f, setter);
-            let region = self.calls[call as usize].region;
-            self.edge(recv, frecv);
-            if setter {
-                self.edge(s.sp, farg);
-            } else {
-                self.edge(fret, s.ar);
-            }
-            self.edge(fregion, region);
-            return;
-        }
         self.rel(|| format!("accessorcall {call} {holder} {f} {}", setter as u8));
         self.cons(recv, Cons::NativeThis { call, f });
     }
@@ -672,35 +646,6 @@ impl Model {
         self.group_value(holder, key, ft, setter);
     }
 
-    /// The finite fallback domain's one call of accessor value `f` as a
-    /// getter or as a setter: receiver, stored value, result and throw
-    /// region.
-    fn fallback_group_call(
-        &mut self,
-        holder: Tok,
-        f: Tok,
-        setter: bool,
-    ) -> (NodeId, NodeId, NodeId, NodeId) {
-        if let Some(&v) = self.fallback_group_calls.get(&(f, setter)) {
-            return v;
-        }
-        let recv = self.node_l("acc-call-this");
-        let arg = self.node_l("acc-call-arg");
-        let ret = self.node_l(if setter {
-            "acc-call-setret"
-        } else {
-            "acc-call-ret"
-        });
-        let region = self.node_l("acc-call-raise");
-        let args = if setter { vec![arg] } else { vec![] };
-        let call = self.acc_call(recv, args, ret, region);
-        self.rel(|| format!("accessorcall {call} {holder} {f} {}", setter as u8));
-        self.cons(recv, Cons::NativeThis { call, f });
-        let v = (recv, arg, ret, region);
-        self.fallback_group_calls.insert((f, setter), v);
-        v
-    }
-
     /// A group has a setter: its waiting store sources flow from now on.
     pub(super) fn group_live(&mut self, holder: Tok, key: Key) {
         let g = self.acc_groups.get_mut(&(holder, key)).unwrap();
@@ -714,98 +659,6 @@ impl Model {
             self.store_live(src);
             self.edge(src, sp);
         }
-    }
-
-    /// The one getter under own accessor key `a` of `h` that is a contract
-    /// function of this unit (`Gen::note_own_getters`): no setter, every
-    /// getter token one function of this unit, in `contract_fns`. Other
-    /// units run it through its contract, which checks its result; the
-    /// literal's leave walk does not load it (`leave_walk`).
-    pub(crate) fn contract_getter(&self, h: Tok, a: Atom) -> Option<FnIdx> {
-        if !self.getter_owners.contains(&h) {
-            return None;
-        }
-        let (gs, ss) = self.accessors.get(&(h, a))?;
-        if !ss.is_empty() {
-            return None;
-        }
-        let mut one = None;
-        for &g in gs {
-            let f = self.tok_fn(g);
-            if f == NO_FN
-                || self.funcs[f as usize].func_id == u32::MAX
-                || !self.contract_fns.contains(&f)
-                || one.is_some_and(|o| o != f)
-            {
-                return None;
-            }
-            one = Some(f);
-        }
-        // Its readers run the stub once a census broke its contract.
-        one.filter(|&f| {
-            !self
-                .broken_fns
-                .contains(&format!("fn:{}", self.funcs[f as usize].name))
-        })
-    }
-
-    /// What other units read from published literal `t` through its
-    /// accessors loads into `dst` (`Gen::fields_leave`): every accessor on
-    /// its prototypes, as a computed-key walk finds them, and its own
-    /// accessors except its contract getters (`contract_getter`), whose
-    /// results leave through their contracts. An accessor installed on `t`
-    /// later joins (`accessor_installed`).
-    pub(crate) fn leave_walk(&mut self, t: Tok, dst: NodeId) {
-        self.symbol_access(t, t, Key::any(), ChainAct::Load(dst, self.thrown));
-        let seen = self.leave_loads.insert(t, dst).is_some();
-        if !self.needs_accessor_walk(Key::any()) {
-            return;
-        }
-        let act = ChainAct::Load(dst, self.thrown);
-        let cp = self.cp(t);
-        if self.any_walk_done.insert((cp, t, act)) {
-            self.any_walks.push((cp, t, t, act));
-            self.cons(
-                cp,
-                Cons::AnyAccessors {
-                    origin: t,
-                    key: Key::any(),
-                    act,
-                },
-            );
-        }
-        if seen {
-            return;
-        }
-        let keys = self.accessor_keys.get(&t).cloned().unwrap_or_default();
-        for a in keys {
-            self.leave_key(t, a);
-        }
-    }
-
-    /// Own accessor key `a` of a leaving literal `t` (`leave_walk`): unless
-    /// it holds a contract getter, what it returns loads into the leave
-    /// node. The computed-key group contributes its possible getter results too.
-    fn leave_key(&mut self, t: Tok, a: Atom) {
-        let Some(&dst) = self.leave_loads.get(&t) else {
-            return;
-        };
-        if !self.accessors.contains_key(&(t, a)) {
-            return;
-        }
-        // Other units run a contract getter on the literal: so does its
-        // contract function here (as `note_field_fns` for a method).
-        if let Some(f) = self.contract_getter(t, a) {
-            if !self.funcs[f as usize].lexical_this {
-                for g in self.accessors[&(t, a)].0.clone() {
-                    let this = self.this_any(g);
-                    self.add_tok(this, t);
-                }
-            }
-            return;
-        }
-        self.acc_group(t, Key::Named(a));
-        self.group_hit(t, t, Key::Named(a), ChainAct::Load(dst, self.thrown));
     }
 
     /// A native birth may arrive after an earlier use of the same template.
@@ -829,6 +682,7 @@ impl Model {
             let n = self.field_r(holder, key);
             self.enum_key_mark(n, holder, key);
         }
+        self.born_accessors.insert((holder, key, setter));
         let halves = self.accessors.entry((holder, key)).or_default();
         let side = if setter { &mut halves.1 } else { &mut halves.0 };
         if !side.contains(&f) {
@@ -877,10 +731,10 @@ impl Model {
                 dst,
                 setter: wanted,
             } = act
+                && wanted == setter
+                && (wildcard || self.acc_key_admits(query, key))
             {
-                if wanted == setter && (wildcard || self.acc_key_admits(query, key)) {
-                    self.add_tok(dst, f);
-                }
+                self.add_tok(dst, f);
             }
         }
     }
@@ -890,6 +744,7 @@ impl Model {
     /// reached the holder hold it (`lookups_get`), as for one the solve
     /// installs (`accessor_installed`).
     pub(crate) fn declared_accessor(&mut self, holder: Tok, key: Atom, f: Tok, setter: bool) {
+        self.born_accessors.insert((holder, key, setter));
         let visits = self.visits_of_key(holder, key);
         self.lookups_get(&visits, key, f, setter);
     }
@@ -905,6 +760,7 @@ impl Model {
         setter: bool,
         replay: bool,
     ) {
+        let replay = replay && !self.acc_replay_sabotage;
         let k = Key::Named(key);
         let wildcard = self.atoms[key as usize] == crate::STAR_KEY;
         let visits = self.visits_of_key(holder, key);
@@ -928,7 +784,6 @@ impl Model {
                 }
             }
         }
-        self.leave_key(holder, key);
         self.add_accessor_atom(key);
         if replay && !self.acc_groups.contains_key(&(holder, Key::any())) {
             let walks = self
@@ -1023,11 +878,6 @@ impl Model {
         });
         for (origin, t, k, act) in pending {
             self.accessor_walk(origin, t, k, act);
-        }
-        let mut leaves: Vec<_> = self.leave_loads.iter().map(|(&t, &n)| (t, n)).collect();
-        leaves.sort_unstable();
-        for (t, n) in leaves {
-            self.leave_walk(t, n);
         }
     }
 }

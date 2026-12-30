@@ -163,10 +163,10 @@ fn compares_a_family_layout_id(text: &str) -> bool {
         };
         if layout_id_gep(rhs) {
             ptr_regs.push(reg.to_string());
-        } else if let Some(p) = rhs.strip_prefix("load i32, ptr ") {
-            if ptr_regs.iter().any(|r| r == p) {
-                id_regs.push(reg.to_string());
-            }
+        } else if let Some(p) = rhs.strip_prefix("load i32, ptr ")
+            && ptr_regs.iter().any(|r| r == p)
+        {
+            id_regs.push(reg.to_string());
         }
     }
     text.lines().map(str::trim).any(|l| {
@@ -490,18 +490,16 @@ for (const g of holders) console.log(probe(g, makeRepo()) !== undefined);
 /// guard calls and its compiled accessor calls, in order.
 fn accessor_sites(name: &str, define: bool) -> (Vec<String>, Vec<String>) {
     let ast = perry_parser::parse_typescript(LATE_STORED_ACCESSORS, name).unwrap();
-    let (m, _) = perry_hir::lower::lower_module_full_with_platform_globals(
+    let (m, _) = perry_hir::lower::lower_module_full(
         &ast,
         name,
         name,
         1,
-        None,
-        None,
-        None,
-        true,
-        false,
-        &[],
-        !define,
+        perry_hir::LowerOptions {
+            is_entry_module: true,
+            assign_class_fields: !define,
+            ..perry_hir::LowerOptions::default()
+        },
     )
     .unwrap();
     let mut opts = ir_opts();

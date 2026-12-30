@@ -38,15 +38,14 @@ pub(crate) fn class_evaluation_prototype_class_id(ptr: usize) -> Option<u32> {
         {
             return None;
         }
-        // A class object shares its template id with its prototype; it is
-        // the constructor, never the prototype.
+        // A class object carries its template's id, never a holder id; it
+        // is the constructor, never the prototype.
         if super::super::class_registry::is_class_object_ptr(ptr as *const u8) {
             return None;
         }
-        let class_id = (*(ptr as *const ObjectHeader)).class_id;
-        if class_id == 0 {
-            return None;
-        }
+        // Its header names the template by its holder id.
+        let class_id =
+            super::super::class_registry::holder_class((*(ptr as *const ObjectHeader)).class_id)?;
         let proto_value = crate::value::js_nanbox_pointer(ptr as i64);
         let ctor = super::super::private_evaluation_brand_value(proto_value)?;
         if !super::super::class_registry::is_class_object_value(ctor) {
@@ -206,38 +205,37 @@ pub(crate) unsafe fn finish_class_evaluation_prototype(
 
     // Every evaluation after the template's first in this agent is born in
     // the shape that one reached (`class_object_template`).
-    if let Some(parent_proto) = &parent_proto {
-        if let Some(proto) = class.with_mut_ptr::<ObjectHeader, _>(|class| {
+    if let Some(parent_proto) = &parent_proto
+        && let Some(proto) = class.with_mut_ptr::<ObjectHeader, _>(|class| {
             super::class_object_template::prototype_from_template(
                 &scope,
                 class,
                 class_id,
                 parent_proto.get_nanbox_u64(),
             )
-        }) {
-            CLASS_EVALUATION_PROTOTYPES_MATERIALIZED
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let proto_value = proto
-                .with_mut_ptr::<ObjectHeader, _>(|p| crate::value::js_nanbox_pointer(p as i64));
-            proto.with_mut_ptr::<ObjectHeader, _>(|p| {
-                crate::object::class_registry::install_prototype_symbol_members(
-                    p,
-                    class_id,
-                    class.with_const_ptr::<ObjectHeader, _>(|c| {
-                        crate::value::js_nanbox_pointer(c as i64)
-                    }),
-                )
-            });
-            class.with_mut_ptr::<ObjectHeader, _>(|class| {
-                super::class_object_template::class_object_add_internal_for(
-                    class,
-                    super::class_object_template::InternalKey::EvaluationPrototype,
-                    proto_value,
-                )
-            });
-            return proto
-                .with_mut_ptr::<ObjectHeader, _>(|p| crate::value::js_nanbox_pointer(p as i64));
-        }
+        })
+    {
+        CLASS_EVALUATION_PROTOTYPES_MATERIALIZED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let proto_value =
+            proto.with_mut_ptr::<ObjectHeader, _>(|p| crate::value::js_nanbox_pointer(p as i64));
+        proto.with_mut_ptr::<ObjectHeader, _>(|p| {
+            crate::object::class_registry::install_prototype_symbol_members(
+                p,
+                class_id,
+                class.with_const_ptr::<ObjectHeader, _>(|c| {
+                    crate::value::js_nanbox_pointer(c as i64)
+                }),
+            )
+        });
+        class.with_mut_ptr::<ObjectHeader, _>(|class| {
+            super::class_object_template::class_object_add_internal_for(
+                class,
+                super::class_object_template::InternalKey::EvaluationPrototype,
+                proto_value,
+            )
+        });
+        return proto
+            .with_mut_ptr::<ObjectHeader, _>(|p| crate::value::js_nanbox_pointer(p as i64));
     }
 
     // Inline room for `constructor` and every declared member (see
@@ -249,7 +247,7 @@ pub(crate) unsafe fn finish_class_evaluation_prototype(
     // path for the rest of its run.
     let members = super::super::class_registry::class_prototype_member_names(class_id).len() as u32;
     let proto = scope.root_raw_mut_ptr(crate::object::object_alloc_prototype_old(
-        class_id,
+        super::super::class_registry::holder_id(class_id),
         members + 1,
     ));
     CLASS_EVALUATION_PROTOTYPES_MATERIALIZED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -370,7 +368,8 @@ pub(crate) unsafe fn finish_class_evaluation_prototype(
 /// class's function object owns them (`class_value_mint`): `length` and `name`
 /// (ClassDefinitionEvaluation's SetFunctionLength / SetFunctionName, `{ !w, !e,
 /// c }`), then every ClassBody static method as a data property `{ w, !e, c }`
-/// whose value is that declaration bound to this object. They are real
+/// whose value is that declaration bound to this object, and every static
+/// accessor as an accessor property `{ !e, c }` of the same kind. They are real
 /// properties of THIS object, so `getOwnPropertyNames` lists them, `delete`
 /// removes them, and a deleted one stays gone: the object's own keys are the
 /// authority, not the template's registry (which every evaluation of the class
@@ -442,12 +441,28 @@ pub(crate) unsafe fn define_class_object_own_properties(
         // One per evaluation, so evaluations never share a method value; its
         // home is this class object, the evaluation its body runs in however
         // it is called (`js_static_method_entry_enter_home`). An accessor has
-        // no entry.
+        // no entry: its two halves are at home here in the same way.
         let Some(code) =
             super::super::class_registry::parent_static::class_own_static_method_code_bytes(
                 class_id, &name,
             )
         else {
+            if let Some(raw) =
+                super::super::class_registry::class_registered_static_accessor_ptrs_bytes(
+                    class_id, &name,
+                )
+            {
+                class.with_mut_ptr::<ObjectHeader, _>(|class| {
+                    super::super::class_registry::install_evaluation_static_accessor(
+                        class,
+                        &name,
+                        raw,
+                        super::super::class_registry::class_own_setter_length_bytes(
+                            class_id, &name, true,
+                        ),
+                    )
+                });
+            }
             continue;
         };
         let f = super::class_object_template::static_method_value(code);
@@ -525,7 +540,8 @@ pub(crate) unsafe fn class_object_registry_serves_static(
     else {
         return false;
     };
-    if !super::super::class_registry::template_has_class_objects(owner) {
+    let evaluated = super::super::class_registry::template_has_class_objects(owner);
+    if !evaluated && (*object).class_id == owner {
         return true;
     }
     let mut holder = object;
@@ -540,13 +556,15 @@ pub(crate) unsafe fn class_object_registry_serves_static(
         let Some(parent) = super::super::class_registry::class_object_pinned_parent(holder) else {
             break;
         };
-        let parent = JSValue::from_bits(parent.to_bits());
-        if !parent.is_pointer()
-            || !super::super::class_registry::is_class_object_ptr(parent.as_pointer::<u8>())
-        {
-            break;
+        if !super::super::class_registry::is_class_object_value(parent) {
+            // The ids of a template name the parent of one evaluation; this
+            // one's own parent may be another class.
+            return crate::object::class_value::class_value_id(parent).is_none_or(|class_id| {
+                super::super::class_registry::lookup_static_method_owner(class_id, name)
+                    .is_some_and(|(found, _)| found == owner)
+            });
         }
-        holder = parent.as_pointer::<ObjectHeader>();
+        holder = JSValue::from_bits(parent.to_bits()).as_pointer::<ObjectHeader>();
     }
     // No evaluation of the declaring template is in this object's chain.
     true
@@ -709,9 +727,13 @@ pub(super) unsafe fn instance_constructor_value(
     // prototype registries use (#7762). METHOD DISPATCH is deliberately not
     // aliased -- it runs off the per-class-id vtable, so each specialization
     // keeps its own monomorphized bodies.
-    let class_id = crate::object::class_generic_origin((*obj).class_id)
-        .filter(|generic| is_class_id_registered(*generic))
-        .unwrap_or((*obj).class_id);
+    let class_id = crate::object::class_generic_origin(
+        crate::object::class_registry::member_class_id((*obj).class_id),
+    )
+    .filter(|generic| is_class_id_registered(*generic))
+    .unwrap_or(crate::object::class_registry::member_class_id(
+        (*obj).class_id,
+    ));
     // #6530: a capture-carrying class has no ClassRef value — the
     // class VALUE is the per-evaluation class OBJECT registered at
     // `js_object_mark_class` time. Return that same object so
@@ -796,12 +818,12 @@ pub(super) unsafe fn instance_constructor_value(
         // accessor-receiver override and registry probes cost ~3000
         // instructions per read. Skipped when an accessor owns the key, which
         // must run through the walk to fire with the right receiver.
-        if get_accessor_descriptor(synthetic_proto as usize, "constructor").is_none() {
-            if let Some(value) = own_data_field_by_name(synthetic_proto, key) {
-                if !value.is_undefined() && !value.is_null() {
-                    return Some(value);
-                }
-            }
+        if get_accessor_descriptor(synthetic_proto as usize, "constructor").is_none()
+            && let Some(value) = own_data_field_by_name(synthetic_proto, key)
+            && !value.is_undefined()
+            && !value.is_null()
+        {
+            return Some(value);
         }
         let receiver = f64::from_bits(crate::value::js_nanbox_pointer(obj as i64).to_bits());
         return Some(
@@ -893,6 +915,13 @@ mod evaluation_owner_tests {
             let prototype = scope.root_nanbox_f64(prototype);
             let ptr = || crate::value::js_nanbox_get_pointer(prototype.get_nanbox_f64()) as usize;
             assert_eq!(class_evaluation_prototype_class_id(ptr()), Some(CID));
+            // The prototype object is not an instance of the class: its
+            // word 0 is the holder id.
+            assert_eq!(
+                (*(ptr() as *const ObjectHeader)).class_id,
+                super::super::class_registry::holder_id(CID)
+            );
+            assert_ne!((*(ptr() as *const ObjectHeader)).class_id, CID);
             let key = scope.root_string_ptr(crate::string::js_string_from_bytes(
                 b"constructor".as_ptr(),
                 11,

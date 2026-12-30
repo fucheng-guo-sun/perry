@@ -50,9 +50,7 @@ pub fn create(min: f64, max: f64, initial: f64, on_change: f64) -> i64 {
             WINDOW_EX_STYLE::default(),
             TRACKBAR_CLASSW,
             windows::core::PCWSTR(window_text.as_ptr()),
-            WINDOW_STYLE(
-                TBS_HORZ as u32 | TBS_AUTOTICKS as u32 | WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
-            ),
+            WINDOW_STYLE(TBS_HORZ | TBS_AUTOTICKS | WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0),
             0,
             0,
             200,
@@ -106,11 +104,11 @@ pub fn create(min: f64, max: f64, initial: f64, on_change: f64) -> i64 {
 pub fn get_value(handle: i64) -> Option<f64> {
     let hwnd = super::get_hwnd(handle)?;
     let pos = unsafe { SendMessageW(hwnd, TBM_GETPOS, Some(WPARAM(0)), Some(LPARAM(0))).0 as i32 };
-    return SLIDER_INFO.with(|info| {
+    SLIDER_INFO.with(|info| {
         info.borrow()
             .get(&handle)
             .map(|si| pos_to_value(pos, si.min, si.max))
-    });
+    })
 }
 
 /// Handle WM_HSCROLL from trackbar — read position and call callback.

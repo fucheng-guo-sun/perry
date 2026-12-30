@@ -20,9 +20,8 @@
 //! the rule applied to the source's values there (`Cons::JsonCopy`, per
 //! arriving value: monotone). The source's values under keys no store
 //! named (`field_any`, shaped computed stores) go to the copy's any-key
-//! node. A value whose own properties the model does not hold (⊤, a
-//! marker, a Proxy, an opaque builtin object, an escaped object's unknown
-//! writes) has unknown content: the site's any-JSON value (the tree
+//! node. A Proxy, an opaque builtin object, TOP or an escaped object with unknown
+//! writes has unknown content: the any-JSON value (the tree
 //! `gen/glue.rs` `json_value` makes for a text of unknown origin).
 //! No positions: this is not the JSON position model (`json_pos`).
 use super::*;
@@ -43,6 +42,14 @@ fn json_rt_prims(p: u16, at: u8) -> u16 {
         out |= prim::NULL;
     }
     out
+}
+
+/// The tokens of a JSON round trip.
+#[derive(Clone, Copy)]
+struct JsonCopy {
+    c: Tok,
+    site: Tok,
+    sarr: Tok,
 }
 
 impl Model {
@@ -80,7 +87,6 @@ impl Model {
         }
         for &t in toks {
             let unknown = t == TOP
-                || self.is_marker(t)
                 || matches!(self.toks[t as usize], TokKind::Proxy(_))
                 || !self.own_props_modelled(t);
             if unknown {
@@ -272,7 +278,7 @@ impl Model {
         for a in self.field_keys.get(&t).cloned().unwrap_or_default() {
             let f = self.field_r(t, a);
             if self.enum_own(t, f, a) {
-                self.json_rt_key(t, a, f, c, site, sarr, getters);
+                self.json_rt_key(t, a, f, JsonCopy { c, site, sarr }, getters);
             }
         }
         if self.is_arr(t) {
@@ -346,15 +352,12 @@ impl Model {
 
     /// Own enumerable key `a` of `t` (field `f`): copy `c` has it, holding
     /// the serialized values.
-    #[allow(clippy::too_many_arguments)]
     fn json_rt_key(
         &mut self,
         t: Tok,
         a: Atom,
         f: NodeId,
-        c: Tok,
-        site: Tok,
-        sarr: Tok,
+        JsonCopy { c, site, sarr }: JsonCopy,
         getters: bool,
     ) {
         let name = &self.atoms[a as usize];
@@ -388,7 +391,7 @@ impl Model {
         for (c, site, sarr) in v {
             // A clone copies an Array's named own keys too.
             if !arr || self.clone_sites.contains_key(&site) {
-                self.json_rt_key(t, a, f, c, site, sarr, getters);
+                self.json_rt_key(t, a, f, JsonCopy { c, site, sarr }, getters);
             }
         }
     }

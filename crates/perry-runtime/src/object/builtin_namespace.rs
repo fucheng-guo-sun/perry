@@ -145,7 +145,7 @@ unsafe fn layout_keys(obj: *const ObjectHeader) -> (super::ObjectKeys, u32) {
 
 /// `obj[name]` as an own data value, without running user code: `None` when
 /// `obj` holds no such key or holds an accessor.
-unsafe fn own_data(obj: *const ObjectHeader, name: &[u8]) -> Option<u64> {
+pub(super) unsafe fn own_data(obj: *const ObjectHeader, name: &[u8]) -> Option<u64> {
     let (keys, live) = layout_keys(obj);
     if keys.is_null() {
         return None;
@@ -157,6 +157,18 @@ unsafe fn own_data(obj: *const ObjectHeader, name: &[u8]) -> Option<u64> {
     let bits =
         super::field_get_set::object_key_field_at_with_keys(obj, keys.arr(), pos, live).bits();
     (bits != crate::value::TAG_HOLE).then_some(bits)
+}
+
+/// Is `bits` the value of an own data property of `obj`?
+pub(super) unsafe fn holds_value(obj: *const ObjectHeader, bits: u64) -> bool {
+    let (keys, live) = layout_keys(obj);
+    !keys.is_null()
+        && (0..keys.count()).any(|pos| {
+            !super::key_attrs::key_is_accessor_at(keys.arr(), pos)
+                && super::field_get_set::object_key_field_at_with_keys(obj, keys.arr(), pos, live)
+                    .bits()
+                    == bits
+        })
 }
 
 /// `globalThis[name]` as a data value (see [`own_data`]).
@@ -346,11 +358,11 @@ fn unborn_namespace_constructor(name: &str) -> usize {
 /// # Safety
 /// `keys` is the live global's key view, under the caller's no-move scope;
 /// `sso` outlives the returned text.
-unsafe fn property_key_text_of_slot<'a>(
+unsafe fn property_key_text_of_slot(
     keys: super::ObjectKeys,
     slot: usize,
-    sso: &'a mut [u8; crate::value::SHORT_STRING_MAX_LEN],
-) -> Option<&'a [u8]> {
+    sso: &mut [u8; crate::value::SHORT_STRING_MAX_LEN],
+) -> Option<&[u8]> {
     if keys.is_null() {
         return None;
     }
@@ -498,10 +510,10 @@ pub extern "C" fn js_builtin_namespace_contract_check(
         });
         // A sealed function member must still be that function; a data
         // member (or one the realm never had) is not checked here.
-        if let Some(sealed) = sealed.filter(|id| id.is_some()) {
-            if now != sealed {
-                violated(i, member, "the member is not the function the realm sealed");
-            }
+        if let Some(sealed) = sealed.filter(|id| id.is_some())
+            && now != sealed
+        {
+            violated(i, member, "the member is not the function the realm sealed");
         }
     }
 }

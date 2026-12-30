@@ -1,4 +1,5 @@
 use super::*;
+use crate::derive::site::judge::JudgedRead;
 
 pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<SiteFacts> {
     // ONCHANGE3 rule A: the born-with keys, before any site reads them.
@@ -25,9 +26,7 @@ pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<S
     let mut first: FxHashMap<(u32, u32, u32, bool, bool, Access), usize> = FxHashMap::default();
     let mut groups: Vec<(usize, Vec<u32>, Vec<FnIdx>)> = Vec::new();
     // The functions only the runtime has (a promise's resolvers, a promise
-    // capability's executor). Every other function token is a body:
-    // compiled here, or another unit's, held by its contract (a stand-in, a
-    // foreign class's method).
+    // capability's executor). Every other function token has a body.
     let runtime: FxHashSet<FnIdx> = m
         .resolvers
         .values()
@@ -71,8 +70,18 @@ pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<S
         let prim = set.prims;
         let top_recv = set.top_recv;
         let key = &m.atoms[s.key as usize];
-        let (mut receivers, mut top, mut verdict, mut fixed_shape, mut targets) =
-            judge(m, &by_id, &runtime, s, &key, toks, prim, top_recv);
+        let (mut receivers, mut top, mut verdict, mut fixed_shape, mut targets) = judge(
+            m,
+            &by_id,
+            &runtime,
+            JudgedRead {
+                s,
+                key,
+                toks,
+                prim,
+                top_recv,
+            },
+        );
         // Dead needs every value of the sources: a node that left one out
         // (`dropped`) is not empty in the program.
         if verdict == Verdict::Dead && dropped {
@@ -80,11 +89,11 @@ pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<S
         }
         // Throws, a claim naming the TypeError arm of a nullish receiver
         // (`nullish_arms`) and a member claim on a receiver set of
-        // primitives only (every token a closed marker) need every value of
+        // primitives only need every value of
         // the sources too: a source that left a value out (`dropped`) holds
         // a set that is not the whole truth.
         let nullish = prim & (crate::model::prim::NULL | crate::model::prim::UNDEF) != 0;
-        let only_prims = prim != 0 && toks.iter().all(|&t| m.closed_marker(t));
+        let only_prims = prim != 0 && toks.is_empty();
         if (verdict == Verdict::Throws
             || ((nullish || only_prims)
                 && matches!(
@@ -131,27 +140,37 @@ pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<S
             if let Some(tm) = guarded
                 .filter(|g| g.windows(2).all(|w| w[0] == w[1]))
                 .and_then(|g| g.first().copied())
+                && let Some(its) = class_tok.get(&tm)
             {
-                if let Some(its) = class_tok.get(&tm) {
-                    let (r2, _, v2, f2, t2) = judge(m, &by_id, &runtime, s, &key, its, 0, top_recv);
-                    if matches!(v2, Verdict::T0Mono | Verdict::T0Set) {
-                        if m.stop_top.is_some() {
-                            // TOPSTOP2: what the unguarded set held (the
-                            // site's `top=1` says only "E0 by the guard").
-                            let held: Vec<String> =
-                                toks.iter().take(6).map(|&t| m.tok_words(t)).collect();
-                            eprintln!(
-                                "TOPSTOP e0-guard: {} .{} unguarded top={} {:?}; unguarded receivers [{}] prims {prim:#x}",
-                                m.pos_text((s.module as u32, s.byte_offset as u32)),
-                                key,
-                                top,
-                                verdict,
-                                held.join("; ")
-                            );
-                        }
-                        (receivers, top, verdict, fixed_shape, targets) =
-                            (r2, true, Verdict::E0, f2, t2);
+                let (r2, _, v2, f2, t2) = judge(
+                    m,
+                    &by_id,
+                    &runtime,
+                    JudgedRead {
+                        s,
+                        key,
+                        toks: its,
+                        prim: 0,
+                        top_recv,
+                    },
+                );
+                if matches!(v2, Verdict::T0Mono | Verdict::T0Set) {
+                    if m.stop_top.is_some() {
+                        // TOPSTOP2: what the unguarded set held (the
+                        // site's `top=1` says only "E0 by the guard").
+                        let held: Vec<String> =
+                            toks.iter().take(6).map(|&t| m.tok_words(t)).collect();
+                        eprintln!(
+                            "TOPSTOP e0-guard: {} .{} unguarded top={} {:?}; unguarded receivers [{}] prims {prim:#x}",
+                            m.pos_text((s.module, s.byte_offset)),
+                            key,
+                            top,
+                            verdict,
+                            held.join("; ")
+                        );
                     }
+                    (receivers, top, verdict, fixed_shape, targets) =
+                        (r2, true, Verdict::E0, f2, t2);
                 }
             }
         }
@@ -180,8 +199,12 @@ pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<S
         (receiver_set(m, &all), dropped)
     };
     for (i, recvs, funcs) in &groups {
+        if m.derive_over() {
+            break;
+        }
         let s = all[*i];
         let (set, dropped) = receivers_of(recvs);
+        m.charge_derive(recvs.len() + set.toks.len());
         let key = m.atoms[s.key as usize].clone();
         let (receivers, top, verdict, fixed_shape, targets, receiver_values, receiver_prims) =
             verdict_of(s, recvs, &set, dropped);
@@ -326,6 +349,12 @@ pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<S
         } else {
             Vec::new()
         };
+        // Every value of the receiver's sources is one of the objects judged, or
+        // the `undefined` / `null` the site tests for.
+        let proto_body =
+            (target_bodies.len() == 1 && nullish_only(receiver_prims) && !top && !dropped)
+                .then(|| super::proto_call::proto_body(m, &by_id, &key, s.key, &set.toks))
+                .flatten();
         // R-ABSENT-ARM: a call decided per kind has targets only beside the
         // classes that lack the key, and nothing but class instances, `null`
         // and `undefined` at the receiver.
@@ -358,10 +387,7 @@ pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<S
             builtin_dispatch: false,
             bodies,
             diagnostic_copies: diagnostic_copies.unwrap_or_default(),
-            diagnostic_unit: g
-                .diagnostic
-                .as_ref()
-                .map(|_| g.view.map_or("<whole>", |v| v.key.as_str()).to_owned()),
+            diagnostic_unit: g.diagnostic.as_ref().map(|_| "<whole>".to_owned()),
             module: s.module,
             byte_offset: s.byte_offset,
             key,
@@ -379,6 +405,7 @@ pub(in crate::derive) fn site_facts(g: &mut Gen, tfs: &[TemplateFacts]) -> Vec<S
             targets: t,
             target_fns,
             target_bodies,
+            proto_body,
             closed_methods,
             class_targets,
             class_absent,
@@ -407,11 +434,9 @@ fn nullish_only(prims: u16) -> bool {
 /// on its stable chain) and every value the lookups give, the callee set,
 /// is a compiled body. Several bodies are fine: each runs in its own form.
 /// A call through a value has the callee node's values as its set.
-#[allow(clippy::too_many_arguments)]
 /// The receivers of an `OwnLength` read: every token an Array exotic
-/// ([`exact_array`]) or a closed marker (its callers' values are beside
-/// it), every primitive a String, and at least one receiver.
-/// A receiver set of primitives only (every token a closed marker) that
+/// (exact_array), every primitive a String, and at least one receiver. A receiver
+/// set consisting only of primitives that
 /// holds `undefined` and/or `null` beside the primitives `rest`: the
 /// operation's own dispatch on the value's kind throws the TypeError for a
 /// nullish value (ECMA-262 13.3.2.1, 7.1.18 ToObject) and runs `rest`'s
@@ -420,14 +445,10 @@ fn nullish_only(prims: u16) -> bool {
 /// nullish value flows or an object token sits beside it. The sibling arm
 /// beside DataView / typed-array objects (R-NULLISH-FAMILY) is checked in
 /// `native_member` and `indexed_length`, once the family is known.
-pub(in crate::derive) fn nullish_arms(
-    m: &Model,
-    toks: &[Tok],
-    prim: u16,
-) -> Option<(u16, Vec<String>)> {
+pub(in crate::derive) fn nullish_arms(toks: &[Tok], prim: u16) -> Option<(u16, Vec<String>)> {
     use crate::model::prim::{NULL, UNDEF};
     let nn = prim & (NULL | UNDEF);
-    if nn == 0 || !toks.iter().all(|&t| m.closed_marker(t)) {
+    if nn == 0 || !toks.is_empty() {
         return None;
     }
     Some((prim & !nn, typeerror_arms(nn)))

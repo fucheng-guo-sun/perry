@@ -16,13 +16,13 @@ pub struct I18nArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum I18nCommand {
-    /// Extract localizable strings from source files and update locale JSON scaffolds
+    /// Add the texts of your source to the files in locales/
     Extract(ExtractArgs),
 }
 
 #[derive(Args, Debug)]
 pub struct ExtractArgs {
-    /// Entry TypeScript file (defaults to src/main.ts)
+    /// The TypeScript file the program starts with
     #[arg(default_value = "src/main.ts")]
     pub input: PathBuf,
 }
@@ -236,10 +236,11 @@ fn extract_string_args(content: &str, prefix: &str, keys: &mut BTreeSet<String>)
     let mut start = 0;
     while let Some(idx) = content[start..].find(prefix) {
         let abs = start + idx + prefix.len();
-        if let Some(key) = find_closing_quote(&content[abs..], '"') {
-            if !key.is_empty() && !key.contains('\n') {
-                keys.insert(key);
-            }
+        if let Some(key) = find_closing_quote(&content[abs..], '"')
+            && !key.is_empty()
+            && !key.contains('\n')
+        {
+            keys.insert(key);
         }
         start = abs;
     }
@@ -250,10 +251,11 @@ fn extract_string_args_sq(content: &str, prefix: &str, keys: &mut BTreeSet<Strin
     let mut start = 0;
     while let Some(idx) = content[start..].find(prefix) {
         let abs = start + idx + prefix.len();
-        if let Some(key) = find_closing_quote(&content[abs..], '\'') {
-            if !key.is_empty() && !key.contains('\n') {
-                keys.insert(key);
-            }
+        if let Some(key) = find_closing_quote(&content[abs..], '\'')
+            && !key.is_empty()
+            && !key.contains('\n')
+        {
+            keys.insert(key);
         }
         start = abs;
     }

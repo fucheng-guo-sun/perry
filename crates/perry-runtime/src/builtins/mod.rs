@@ -112,7 +112,7 @@ pub(crate) use crate::string::{StringHeader, js_string_from_bytes, js_string_fro
 // (#7211): the interned `typeof` strings are GC roots and the scanner has to
 // be nameable from the registration list.
 pub(crate) mod arithmetic;
-mod console;
+pub(crate) mod console;
 // #9188: the function-name / function-source sidecar registries, split out
 // of `formatting` when the copying and borrowing entry points were separated.
 mod fn_metadata;
@@ -131,7 +131,7 @@ pub(crate) use formatting::{
 };
 pub use function_definition::{PerryFunctionDefinitionV1, perry_function_definition_copy_v2};
 mod globals;
-mod numbers;
+pub(crate) mod numbers;
 mod table;
 
 // Explicit named re-exports (NOT globs — globs don't propagate transitively
@@ -187,16 +187,16 @@ pub use fn_metadata::{function_source_for_func_ptr, function_source_for_info_or_
 pub use fn_metadata_owner::js_register_function_metadata;
 
 pub use formatting::{
-    INSPECT_FETCH_OBJECT, INSPECT_WEB_STREAM, NativeInspect, install_key_printer, js_array_print,
-    js_boxed_bigint_new, js_boxed_boolean_new, js_boxed_number_new, js_boxed_string_new,
-    js_boxed_symbol_new, js_util_format, js_util_format_with_options, js_util_inspect,
-    js_util_strip_vt_control_characters,
+    INSPECT_FETCH_OBJECT, INSPECT_WEB_STREAM, NativeInspect, NativeInspectFields,
+    install_key_printer, js_array_print, js_boxed_bigint_new, js_boxed_boolean_new,
+    js_boxed_number_new, js_boxed_string_new, js_boxed_symbol_new, js_util_format,
+    js_util_format_with_options, js_util_inspect, js_util_strip_vt_control_characters,
 };
 
 #[cfg(test)]
 pub(crate) use formatting::test_boxed_primitive_allocation_count;
 pub(crate) use formatting::{
-    Getters, INT_EXACT_FASTPATH_LIMIT, InspectSettings, InspectSettingsGuard,
+    Getters, INT_EXACT_FASTPATH_LIMIT, InspectSettings, InspectSettingsGuard, Sorted,
     boxed_primitive_json_value, boxed_primitive_payload, boxed_primitive_to_string_tag,
     boxed_string_wrapper_utf16_len, format_finite_number_js, format_jsvalue, format_view,
     is_array_hole, is_key, is_negative_zero, jsvalue_string_content, key_as_text,

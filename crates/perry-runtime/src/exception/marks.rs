@@ -248,7 +248,6 @@ impl<T> CatchStack<T> {
     }
 
     #[inline]
-    #[allow(dead_code)] // mark-stack accessors kept as one complete API
     pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
         self.entries.last_mut().map(|(_, value)| value)
     }
@@ -371,6 +370,7 @@ macro_rules! catch_stacks {
             }
             #[cfg(not(test))]
             crate::gc::runtime_handle_stack_restore_to(handle_height);
+            crate::object::field_get_set::accessor_receiver_override_clear();
             $(
                 $(#[$attr])*
                 {
@@ -493,7 +493,7 @@ pub(crate) struct CatchStacks {
     pub(crate) private_member_access_hints:
         RefCell<CatchStack<crate::object::field_get_set::ic_miss::PrivateMemberAccessHint>>,
     pub(crate) to_primitive: RefCell<CatchStack<()>>,
-    pub(crate) stringify: RefCell<CatchStack<usize>>,
+    pub(crate) stringify: RefCell<CatchStack<crate::json::CallerState>>,
     pub(crate) join_receivers: RefCell<CatchStack<u64>>,
 }
 

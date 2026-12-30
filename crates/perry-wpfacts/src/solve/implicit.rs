@@ -6,13 +6,13 @@ use super::*;
 impl Model {
     /// InstanceofOperator on `t` with left-hand side `lhs`: the protocol
     /// touch, its method called with `lhs`. Where the method is not
-    /// modeled (⊤, a marker's run, a bound function's target), `lhs` is
+    /// modeled (⊤, a bound function's target), `lhs` is
     /// passed to unknown code: it escapes.
     pub fn has_instance(&mut self, t: Tok, reason: u32, lhs: NodeId) {
-        self.instanceof_walk(lhs);
-        let unknown =
-            t == TOP || self.is_marker(t) || matches!(self.toks[t as usize], TokKind::Bound(_));
+        self.proto_chain_walk(lhs);
+        let unknown = t == TOP || matches!(self.toks[t as usize], TokKind::Bound(_));
         if unknown {
+            self.has_instance_hooks.push(lhs);
             self.sink_node(lhs, reason);
             match self.toks[t as usize] {
                 // `instanceof` a bound function runs its target's.
@@ -48,13 +48,9 @@ impl Model {
         {
             return;
         }
-        let home = self.fam_home(t);
-        let (recv, dst) = self.per_token_nodes(|m| {
-            (
-                m.node_l("instanceof-right"),
-                m.node_l("instanceof-prototype"),
-            )
-        });
+        let home = 0;
+        let recv = self.node_l("instanceof-right");
+        let dst = self.node_l("instanceof-prototype");
         self.nodes[recv as usize].frame = home;
         self.nodes[dst as usize].frame = home;
         self.nodes[dst as usize].sink = true;
@@ -70,23 +66,31 @@ impl Model {
         self.add_tok(recv, t);
     }
 
-    /// OrdinaryHasInstance (7.3.22 steps 5-6) walks the left side's chain
-    /// with O.[[GetPrototypeOf]]() until it meets C.prototype or null. An
-    /// ordinary link runs no code there; a Proxy (the value itself, or one
-    /// on its chain) runs its `getPrototypeOf` trap and the forward
-    /// (10.5.1, `Cons::ProtoOf` on it), and the walk goes on from what that
-    /// returns: the walk node holds every link (`ProtoOf` of the left side
-    /// and of the walk node itself). Made for every left side that meets
-    /// InstanceofOperator, once per node: a superset where `@@hasInstance`
-    /// is another function than Function.prototype's, which walks nothing.
-    pub(crate) fn instanceof_walk(&mut self, lhs: NodeId) {
-        if !self.idx_done.insert((lhs, TOP, lhs, IDX_INSTANCEOF_WALK)) {
+    /// The walk of a value's chain with V.[[GetPrototypeOf]]() until it
+    /// meets the object looked for or null: OrdinaryHasInstance (7.3.22
+    /// steps 5-6, V the left side) and Object.prototype.isPrototypeOf
+    /// (20.1.3.3 step 3, V the argument). An ordinary link runs no code
+    /// there; a Proxy (the value itself, or one on its chain) runs its
+    /// `getPrototypeOf` trap and the forward (10.5.1, `Cons::ProtoOf` on
+    /// it), and the walk goes on from what that returns: the walk node holds
+    /// every link (`ProtoOf` of the value and of the walk node itself). Once
+    /// per node. For `instanceof` a superset where `@@hasInstance` is another
+    /// function than Function.prototype's, which walks nothing.
+    pub(crate) fn proto_chain_walk(&mut self, v: NodeId) {
+        if !self.idx_done.insert((v, TOP, v, IDX_PROTO_CHAIN_WALK)) {
             return;
         }
-        let w = self.node_l("instanceof-chain");
-        self.nodes[w as usize].frame = self.nodes[lhs as usize].frame;
-        self.cons(lhs, Cons::ProtoOf { dst: w });
+        self.proto_chain(v);
+    }
+
+    /// The node of every link of the chain of `v`'s values, `v` itself
+    /// excluded, each read with [[GetPrototypeOf]] (`proto_chain_walk`).
+    pub(crate) fn proto_chain(&mut self, v: NodeId) -> NodeId {
+        let w = self.node_l("proto-chain");
+        self.nodes[w as usize].frame = self.nodes[v as usize].frame;
+        self.cons(v, Cons::ProtoOf { dst: w });
         self.cons(w, Cons::ProtoOf { dst: w });
+        w
     }
 
     /// The argument node of the `@@hasInstance` call on `t`, one per token.
@@ -95,9 +99,18 @@ impl Model {
             return a;
         }
         let a = self.node_l("hasinstance-arg");
-        self.nodes[a as usize].frame = self.fam_home(t);
+        self.nodes[a as usize].frame = 0;
         self.has_instance_arg.insert(t, a);
         a
+    }
+
+    /// `call` runs `callee`: an `instanceof` whose method is not the intrinsic
+    /// one hands its left side to that method.
+    pub(super) fn note_has_instance_hook(&mut self, call: CallId, callee: Tok) {
+        if self.has_instance_calls.contains(&call) && !self.is_function_has_instance(callee) {
+            let arg = self.calls[call as usize].args[0];
+            self.has_instance_hooks.push(arg);
+        }
     }
 
     /// JSON's touch of `t` reads its own values only (`implicit`): a callable
@@ -164,9 +177,9 @@ impl Model {
     /// builtin function value (`builtins::surely_callable`),
     /// `Function.prototype` (itself a builtin function, 20.2.3), or a
     /// Proxy whose target is callable ([[Call]] is set at ProxyCreate,
-    /// 10.5.14 step 7, and never removed). ⊤ and markers are not.
+    /// 10.5.14 step 7, and never removed). ⊤ is not.
     pub(crate) fn typeof_function_tok(&self, t: Tok) -> bool {
-        if t == TOP || self.is_marker(t) {
+        if t == TOP {
             return false;
         }
         match &self.toks[t as usize] {
@@ -367,8 +380,8 @@ impl Model {
         }
         // Rule R2: the formatter reads a value only down to the inspect
         // depth limit (`InspectAt`): past the hard cap nothing; an ordinary
-        // object past the limit prints `[Object]` with no read and no hook
-        // lookup; a function's own values are at depth 1; an Error's, a
+        // object past the limit prints `[Object]` with no hook lookup and
+        // no read but that of its `@@toStringTag`; a function's own values are at depth 1; an Error's, a
         // Promise's and a weak collection's are read with no limit check.
         let shown = match proto.inspect_at() {
             None => None,
@@ -382,7 +395,9 @@ impl Model {
                     match self.inspect_shape(t) {
                         InspectShape::Function => at.fn_member(),
                         InspectShape::Unchecked => at.member(),
-                        InspectShape::Ordinary if at.depth > at.limit => return,
+                        InspectShape::Ordinary if at.depth > at.limit => {
+                            return self.implicit_touch(t, reason, Protocol::InspectTag, region);
+                        }
                         InspectShape::Ordinary => at.member(),
                     }
                 };
@@ -501,43 +516,12 @@ impl Model {
         if implsrc_on() {
             let kind = format!("{:?}", self.toks[t as usize]);
             eprintln!(
-                "perry: wpfacts implsrc: tok={t} marker={} done={} proto={proto:?} reason={:?} name={:?} kind={}",
-                self.is_marker(t),
+                "perry: wpfacts implsrc: tok={t} marker=false done={} proto={proto:?} reason={:?} name={:?} kind={}",
                 self.implicit_done.contains_key(&(t, proto)),
                 self.reasons[reason as usize],
                 self.tok_name(t),
                 &kind[..kind.len().min(80)]
             );
-        }
-        self.mark_use(t, proto.touch_bit());
-        // A marker: the protocol runs on the values beside it; on the
-        // marker it calls what the marker reaches under the protocol's
-        // keys, an escape of that (`method_on`, DECISIONS 111). It has no
-        // accessors, so its reads run nothing; what JSON serializes in turn
-        // is what it reaches, touched (DECISIONS 45).
-        if self.is_marker(t) {
-            match &keys {
-                None => {
-                    let r = self.reach_of(t);
-                    self.mark_escape_why(r, &|_| "protocol: on a marker".into());
-                }
-                Some(ks) => {
-                    let inst: Vec<Atom> = proto
-                        .instance_of_reads()
-                        .iter()
-                        .map(|k| self.atom(k))
-                        .collect();
-                    for &a in ks.iter().chain(&inst) {
-                        let m = self.marker_load(t, Some(a));
-                        self.mark_escape_why(m, &|_| "protocol: on a marker".into());
-                    }
-                }
-            }
-            if proto.reads_all() {
-                let r = self.reach_of(t);
-                self.mark_use(r, crate::model::MARK_TOUCH);
-            }
-            return;
         }
         if t == TOP {
             return;
@@ -545,9 +529,7 @@ impl Model {
         let Some(throw) = self.implicit_throw(t, proto, region) else {
             return;
         };
-        // The protocol calls on a marker family's token are of its run
-        // (`call_run`): what they find on it is the family's.
-        let home = self.fam_home(t);
+        let home = 0;
         // Rule JSON-TOJSON (25.5.2.2 step 2): where `toJSON` is callable its
         // result replaces the value: nothing of `t` itself is read. The own
         // reads (`Protocol::JsonValue` on `t`) are made once the lookup may
@@ -767,8 +749,12 @@ impl Model {
             site: 0,
             region: throw,
             fwd_of: None,
+            own_to: None,
         });
         self.protocol_calls.insert(call);
+        if proto == Protocol::HasInstance {
+            self.has_instance_calls.insert(call);
+        }
         self.why_mint(call, Some(t), reason);
         self.rel(|| format!("implicitcall {call} {t} {ret} {arg}"));
         if implsrc_on() {

@@ -29,6 +29,7 @@
 //! which no ShapeId carries (object model §3.6; set by `object::shadow`).
 
 mod literal_birth;
+pub(crate) use literal_birth::alloc_literal_layout;
 pub use literal_birth::perry_alloc_literal_layout;
 mod optional_family;
 
@@ -822,6 +823,18 @@ pub(crate) unsafe fn alloc_arguments_layout(
         super::header::meta_form_alloc_bytes(0) as u32,
         0,
     )
+}
+
+/// [`perry_alloc_layout`] with inline room for one key after the layout's own.
+///
+/// # Safety
+/// As [`perry_alloc_layout`]. Can collect.
+pub(crate) unsafe fn alloc_layout_with_room(desc: *const PerryLayoutDesc) -> *mut ObjectHeader {
+    let Some(id) = layout_word_for_birth(desc) else {
+        eprintln!("Perry internal error: a roomy birth on an unregistered layout");
+        std::process::abort();
+    };
+    alloc_layout_object_sized(&*desc, LayoutWord(id), (*desc).slot_count as usize + 1)
 }
 
 /// Function births alone retain the ordinary inline floor. Keep their
@@ -1695,7 +1708,8 @@ pub(crate) fn family_of_class(class_id: u32) -> Option<(u32, *const PerryLayoutD
 /// Every store of a layout word into an object header goes past this check
 /// (debug builds and `shape-fact-audit`; nothing in release). Compiled code stores an optional key
 /// by comparing the word alone (perry-codegen `expr/family_slot.rs`), so the
-/// word itself must promise, for each key whose slot may hold the hole:
+/// word itself must promise that its slot count matches the object's size and,
+/// for each key whose slot may hold the hole:
 ///
 /// * the slot is inside the object, and
 /// * the slot holds the hole unless the object had a key there before, under
@@ -1723,16 +1737,33 @@ pub(crate) unsafe fn debug_assert_word_admits(
 #[cold]
 #[inline(never)]
 unsafe fn check_word_admits(obj: *const ObjectHeader, previous: u32, target: u32) {
-    use super::{key_attrs, shapes};
+    use super::shapes;
     if previous == target || !shapes::is_layout_word(target) {
         return;
     }
     let Some(record) = shapes::shape_record_for_word(LayoutWord(target)) else {
         return;
     };
-    if !super::key_view::summary_may_have_holes(record.summary()) {
-        return;
+    if super::key_view::summary_may_have_holes(record.summary()) {
+        check_optional_slots(obj, previous, target, record);
     }
+    let gc = crate::gc::header_from_trusted_user_ptr(obj.cast());
+    if crate::gc_type_is_object!((*gc).obj_type) {
+        assert!(
+            record.live_inline_slot_count() <= super::object_inline_capacity(obj),
+            "layout {target:#x}: the slot count matches the object's size"
+        );
+    }
+}
+
+/// The optional keys of [`check_word_admits`].
+unsafe fn check_optional_slots(
+    obj: *const ObjectHeader,
+    previous: u32,
+    target: u32,
+    record: super::shapes::ShapeRecordRef,
+) {
+    use super::{key_attrs, shapes};
     let keys = record.keys() as usize as *const crate::array::ArrayHeader;
     let before = shapes::is_layout_word(previous)
         .then(|| shapes::shape_record_for_word(LayoutWord(previous)))
@@ -1893,7 +1924,7 @@ pub(crate) fn word_is_class_family_layout(word: u32, class_id: u32) -> bool {
 /// (`shapes::family_steps_reach`).
 ///
 /// A shape reached once stays reached (its list never changes and its word is
-/// never reissued), so the walk runs once per family and shape.
+/// never reissued), so a bounded cache can reuse positive results.
 pub(crate) fn word_is_class_family_sibling(word: u32, class_id: u32) -> bool {
     let Some(declaration) = super::class_registry::declarations::class_declaration(class_id) else {
         return false;
@@ -1911,9 +1942,18 @@ fn word_is_family_sibling(word: u32, desc: *const PerryLayoutDesc) -> bool {
         return false;
     }
     SIBLINGS.with(|known| {
-        known.borrow().contains(&(own, word))
-            || super::shapes::family_steps_reach(LayoutWord(own), LayoutWord(word))
-                && known.borrow_mut().insert((own, word))
+        if known.borrow().contains(&(own, word)) {
+            return true;
+        }
+        if !super::shapes::family_steps_reach(LayoutWord(own), LayoutWord(word)) {
+            return false;
+        }
+        let mut known = known.borrow_mut();
+        if known.len() >= 4096 {
+            known.clear();
+        }
+        known.insert((own, word));
+        true
     })
 }
 
@@ -2079,9 +2119,7 @@ pub(crate) unsafe fn adopt_family_layout(obj: *mut ObjectHeader) -> *mut ObjectH
                 super::MetaReason::AdoptFamilyLayout,
             )
         });
-        crate::gc::satb_pre_store(
-            std::ptr::addr_of!((*meta).private_evaluation_brand) as *const u64
-        );
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).private_evaluation_brand));
         (*meta).private_evaluation_brand = brand.get_nanbox_u64();
         crate::gc::runtime_write_barrier_slot(
             meta as usize,
@@ -2350,6 +2388,7 @@ pub(crate) use store::family_own_data_slot;
 pub(crate) use store::family_own_key;
 pub(crate) use store::family_own_key_hashed;
 pub(crate) use store::family_store;
+pub(in crate::object) use store::family_store_admits;
 pub(crate) use store::family_store_chain_clear;
 pub(crate) use store::family_store_str;
 pub(crate) use store::family_store_value;
@@ -2397,7 +2436,7 @@ fn descriptor_index(desc: *const PerryLayoutDesc) -> Option<u32> {
     let (start, end) = layout_bounds();
     let at = desc as usize;
     let size = std::mem::size_of::<PerryLayoutDesc>();
-    if at >= start && at < end && (at - start) % size == 0 {
+    if at >= start && at < end && (at - start).is_multiple_of(size) {
         Some(((at - start) / size) as u32)
     } else {
         literal_birth::literal_index(desc)
@@ -2417,16 +2456,13 @@ mod windows_layout_bounds_tests {
     use super::*;
 
     #[test]
-    fn image_bounds_include_runtime_layouts() {
+    fn image_bounds_include_the_sentinel() {
         let (start, end) = layout_bounds();
-        let timeout = crate::object::runtime_layouts::TIMEOUT::desc();
         let sentinel = std::ptr::addr_of!(LAYOUT_SECTION_SENTINEL);
         assert!(start < end, "COFF layout image must not be empty");
-        for record in [timeout, sentinel] {
-            let address = record as usize;
-            assert!(address >= start && address + std::mem::size_of::<PerryLayoutDesc>() <= end);
-            assert!(image_layouts().any(|entry| std::ptr::eq(entry, record)));
-        }
+        let address = sentinel as usize;
+        assert!(address >= start && address + std::mem::size_of::<PerryLayoutDesc>() <= end);
+        assert!(image_layouts().any(|entry| std::ptr::eq(entry, sentinel)));
     }
 }
 

@@ -51,6 +51,7 @@ pub use open_as_blob::*;
 pub mod validate;
 pub use time::js_fs_to_unix_timestamp;
 mod fd_sync_ops;
+mod sync_request;
 pub(crate) use fd_sync_ops::{
     fchown_sync_inner, fdatasync_result, fstat_stats_value, fsync_result, js_fs_fchown_result,
     js_fs_ftruncate_result, js_fs_truncate_result,
@@ -59,6 +60,7 @@ pub use fd_sync_ops::{
     js_fs_fchmod_sync, js_fs_fchown_sync, js_fs_fdatasync_sync, js_fs_fstat_sync,
     js_fs_fstat_sync_options, js_fs_fsync_sync, js_fs_ftruncate_sync, js_fs_truncate_sync,
 };
+use sync_request::{filehandle_sync_promise, request_sync};
 
 pub(crate) const CLASS_ID_FS_DIR: u32 = 0xFFFF_0086;
 pub(crate) const CLASS_ID_FS_DIRENT: u32 = 0xFFFF_0087;
@@ -157,6 +159,21 @@ fn std_fd_registry() -> FdTable {
         }
         if !INHERITED_FDS_CLAIMED.swap(true, Ordering::AcqRel) {
             adopt_inherited_fds(&mut map);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        let (stdin, stdout, stderr) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
+        let handles = [stdin.as_handle(), stdout.as_handle(), stderr.as_handle()];
+        for (fd, handle) in (0..).zip(handles) {
+            // A program without a console has no standard handles.
+            if handle.as_raw_handle().is_null() {
+                continue;
+            }
+            if let Ok(duplicate) = handle.try_clone_to_owned() {
+                map.insert(fd, fs::File::from(duplicate));
+            }
         }
     }
     // WASI has no `dup`: the registry entry wraps the descriptor itself, so
@@ -445,8 +462,8 @@ pub extern "C-unwind" fn js_fs_read_file_sync_options(
             let c_path = std::ffi::CString::new(path_str_for_log).unwrap_or_default();
             __android_log_print(
                 3,
-                b"PerryFS\0".as_ptr(),
-                b"readFileSync: path='%s'\0".as_ptr(),
+                c"PerryFS".as_ptr().cast(),
+                c"readFileSync: path='%s'".as_ptr().cast(),
                 c_path.as_ptr(),
             );
         }
@@ -471,8 +488,8 @@ pub extern "C-unwind" fn js_fs_read_file_sync_options(
                     }
                     __android_log_print(
                         3,
-                        b"PerryFS\0".as_ptr(),
-                        b"readFileSync: OK, %d bytes\0".as_ptr(),
+                        c"PerryFS".as_ptr().cast(),
+                        c"readFileSync: OK, %d bytes".as_ptr().cast(),
                         (*text).byte_len as i32,
                     );
                 }
@@ -492,8 +509,8 @@ pub extern "C-unwind" fn js_fs_read_file_sync_options(
                     let c_err = std::ffi::CString::new("read failed").unwrap_or_default();
                     __android_log_print(
                         6,
-                        b"PerryFS\0".as_ptr(),
-                        b"readFileSync: ERROR: %s\0".as_ptr(),
+                        c"PerryFS".as_ptr().cast(),
+                        c"readFileSync: ERROR: %s".as_ptr().cast(),
                         c_err.as_ptr(),
                     );
                 }
@@ -1420,7 +1437,7 @@ pub(crate) unsafe fn decode_path_value_named(path_value: f64, arg_name: &str) ->
             return None;
         }
         return Some(reject_null_bytes(
-            FsPath::from_text(crate::url_hooks::file_url_to_path_string_posix(path_value)),
+            FsPath::from_text(crate::url_hooks::file_url_to_path_string(path_value)),
             arg_name,
         ));
     }
@@ -1674,6 +1691,21 @@ fn encoded_string_ptr(bytes: &[u8], encoding: &str) -> *mut StringHeader {
         .unwrap_or_else(|crate::buffer::StringTooLong| crate::string::throw_string_too_long())
 }
 
+/// `fs::canonicalize` in the spelling Node shows and module keys have: without
+/// the verbatim prefix that it gives every path on Windows.
+pub(crate) fn real_path(path: impl AsRef<std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+    let real = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        let text = real.to_string_lossy();
+        Ok(perry_abi::source_path::without_verbatim_prefix(&text)
+            .into_owned()
+            .into())
+    }
+    #[cfg(not(windows))]
+    Ok(real)
+}
+
 fn realpath_bytes_result(
     path_value: f64,
     syscall: &'static str,
@@ -1683,19 +1715,11 @@ fn realpath_bytes_result(
             Some(s) => s,
             None => validate::throw_invalid_path_arg("path", path_value),
         };
-        match fs::canonicalize(&path_str) {
+        match real_path(&path_str) {
             #[cfg(not(windows))]
             Ok(p) => Ok(p.into_os_string().into_encoded_bytes()),
             #[cfg(windows)]
-            Ok(p) => {
-                let path = p.to_string_lossy();
-                let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-                    format!(r"\\{}", unc)
-                } else {
-                    path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
-                };
-                Ok(path.as_bytes().to_vec())
-            }
+            Ok(p) => Ok(p.to_string_lossy().as_bytes().to_vec()),
             Err(err) => Err(fs_error(&err, syscall, &path_str)),
         }
     }
@@ -1998,10 +2022,8 @@ pub(crate) unsafe fn js_fs_symlink_result(
         Some(s) => s,
         None => return Ok(()),
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let res = crate::agent_state::fs::symlink(&target, &path);
-    #[cfg(windows)]
-    let res = crate::agent_state::fs::symlink_file(&target, &path);
     #[cfg(target_os = "wasi")]
     let res = std::os::wasi::fs::symlink_path(&target, &path);
     match res {

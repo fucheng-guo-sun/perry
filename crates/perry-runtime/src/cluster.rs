@@ -656,15 +656,24 @@ pub extern "C" fn js_cluster_disconnect(callback: f64) -> f64 {
         });
     }
 
-    let workers = CLUSTER_STATE.with(|state| state.borrow().worker_bits_by_id.clone());
-    if workers.is_empty() {
-        drain_disconnect_callbacks_if_idle();
-        return TAG_UNDEFINED_F64;
-    }
-
-    for (_, bits) in workers {
-        let worker = f64::from_bits(bits);
-        call_worker_disconnect(worker);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let workers = CLUSTER_STATE.with(|state| {
+        state
+            .borrow()
+            .worker_bits_by_id
+            .iter()
+            .map(|&(_, bits)| scope.root_nanbox_u64(bits))
+            .collect::<Vec<_>>()
+    });
+    for worker in workers {
+        // Worker.prototype owns disconnect. Its receiver identifies the IPC channel.
+        unsafe {
+            crate::runtime_state_key!(b"disconnect").call_value(
+                worker.get_nanbox_f64(),
+                std::ptr::null(),
+                0,
+            );
+        }
     }
 
     drain_disconnect_callbacks_if_idle();
@@ -870,6 +879,12 @@ extern "C" fn cluster_worker_kill(
         let _ = crate::os_hook_slots::js_process_kill(crate::os::js_process_pid(), signal);
         return TAG_UNDEFINED_F64;
     }
+    // Node's primary sends `signo || "SIGTERM"`: 0 is no liveness check here.
+    let signal = if crate::value::js_is_truthy(signal) == 0 {
+        TAG_UNDEFINED_F64
+    } else {
+        signal
+    };
     let _ = crate::child_process::cp_method_kill(std::ptr::null(), this, signal);
     TAG_UNDEFINED_F64
 }
@@ -886,14 +901,20 @@ extern "C" fn cluster_worker_disconnect(
     _closure: *const ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    let worker = this.as_f64();
-    set_field(worker, b"exitedAfterDisconnect", TAG_TRUE_F64);
-    if is_self_worker_value(worker) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let worker = scope.root_nanbox_f64(this.as_f64());
+    set_field(
+        worker.get_nanbox_f64(),
+        b"exitedAfterDisconnect",
+        TAG_TRUE_F64,
+    );
+    if is_self_worker_value(worker.get_nanbox_f64()) {
         let _ = crate::process::process_ipc_disconnect_call();
     } else {
-        let _ = crate::child_process::cp_method_disconnect(std::ptr::null(), this);
+        let receiver = crate::closure::JsThis::from_f64(worker.get_nanbox_f64());
+        let _ = crate::child_process::cp_method_disconnect(std::ptr::null(), receiver);
     }
-    worker
+    worker.get_nanbox_f64()
 }
 
 extern "C" fn cluster_worker_is_connected(
@@ -1091,10 +1112,9 @@ fn copy_object_fields(src: f64, dst: f64) {
         return;
     }
     let keys = scope.root_raw_mut_ptr(keys);
-    let n = crate::array::js_array_length(keys.get_raw_mut_ptr::<crate::array::ArrayHeader>());
+    let n = keys.with_const_ptr(crate::array::js_array_length);
     for i in 0..n {
-        let key_val =
-            crate::array::js_array_get_f64(keys.get_raw_mut_ptr::<crate::array::ArrayHeader>(), i);
+        let key_val = keys.with_const_ptr(|p| crate::array::js_array_get_f64(p, i));
         let Some(name) = value_to_string(key_val) else {
             continue;
         };
@@ -1119,13 +1139,12 @@ fn build_fork_options(settings: f64, env_arg: f64) -> *mut ObjectHeader {
     // doubles as argv[1], matching Node's worker argv convention.
     if JSValue::from_bits(get_field(settings.get_nanbox_f64(), b"execPath").to_bits())
         .is_undefined()
+        && let Some(exec) = value_to_string(get_field(settings.get_nanbox_f64(), b"exec"))
     {
-        if let Some(exec) = value_to_string(get_field(settings.get_nanbox_f64(), b"exec")) {
-            let is_self = crate::process::process_exec_path_string() == exec;
-            if is_self {
-                let exec = box_string(&exec);
-                set_field(opts.get_nanbox_f64(), b"execPath", exec);
-            }
+        let is_self = crate::process::process_exec_path_string() == exec;
+        if is_self {
+            let exec = box_string(&exec);
+            set_field(opts.get_nanbox_f64(), b"execPath", exec);
         }
     }
 
@@ -1305,9 +1324,10 @@ pub(crate) fn consume_internal_message(worker: f64, message: f64) -> bool {
                     crate::cluster_sched::indexed::remove(handle, request, &key);
                 } else if let Some(address) = field(b"address").and_then(|s| s.parse().ok()) {
                     let backlog = number_field(message.get_nanbox_f64(), b"backlog") as u32;
+                    let ipv6_only = number_field(message.get_nanbox_f64(), b"ipv6Only") != 0;
                     let rr = !scheduling_policy_is_sched_none();
                     crate::cluster_sched::indexed::query(
-                        handle, request, &key, address, backlog, rr,
+                        handle, request, &key, address, backlog, ipv6_only, rr,
                     );
                 }
             }
@@ -1353,10 +1373,10 @@ fn primary_handle_query_server(worker: f64, message: f64) {
     let host = value_to_string(get_field(message, b"host")).unwrap_or_default();
     let req_port = number_field(message, b"port");
     let addr_type = number_field(message, b"addressType");
-    let rr = number_field(message, b"rr") != 0;
+    let mode = crate::cluster_sched::ListenMode::from_bits(number_field(message, b"rr"));
 
     let resolved =
-        crate::cluster_sched::primary_handle_query(handle, &host, req_port, addr_type, rr);
+        crate::cluster_sched::primary_handle_query(handle, &host, req_port, addr_type, mode);
     let port = resolved.map(|p| p as i32).unwrap_or(-1);
     let json = format!(
         "{{\"cmd\":\"NODE_CLUSTER\",\"act\":\"queryServerReply\",\"reqKey\":\"{}\",\"port\":{}}}",
@@ -1585,20 +1605,6 @@ extern "C" fn cluster_exit_emit_thunk(
     let signal = js_closure_get_capture_f64(closure, 2);
     cluster_emit_event("exit", &[worker, code, signal]);
     TAG_UNDEFINED_F64
-}
-
-fn call_worker_disconnect(worker: f64) {
-    let disconnect = get_field(worker, b"disconnect");
-    if is_closure_value(disconnect) {
-        unsafe {
-            let _ = crate::closure::js_native_call_value(
-                disconnect,
-                crate::closure::plain_call_receiver(),
-                std::ptr::null(),
-                0,
-            );
-        }
-    }
 }
 
 fn is_worker_dead(worker: f64) -> bool {

@@ -110,8 +110,15 @@ fn ambient_var_is_not_a_script_global_var() {
     // The driver installs the source; its `globalThis` mention is what arms
     // the Script global-var reflection.
     crate::ir::set_current_module_source(source.to_string());
-    let lowered = super::lower_module_with_class_id_types_seed_and_entry(
-        &module, "t", "t.ts", 1, None, None, None, true,
+    let lowered = super::lower_module_full(
+        &module,
+        "t",
+        "t.ts",
+        1,
+        crate::LowerOptions {
+            is_entry_module: true,
+            ..crate::LowerOptions::default()
+        },
     );
     crate::ir::clear_current_module_source();
     let (hir, _) = lowered.expect("source lowers");
@@ -336,4 +343,25 @@ fn compile_time_constants_keep_their_uninitialized_binding() {
         matches!(control, Some(Some(Expr::Undefined))),
         "control: other bindings keep their initializer: {control:?}"
     );
+}
+
+#[test]
+fn a_declared_function_records_what_each_argument_is() {
+    use crate::types::{REST_PARAMETER, Type};
+    let hir = lower(
+        "declare function all(this: void, n: number, ...texts: string[]): void;
+         declare function pick(a: string, b: string): void;
+         declare function pick(a: number, b: string): void;",
+    );
+    let params = |name: &str| {
+        let found = hir.extern_funcs.iter().find(|f| f.0 == name);
+        found.expect("declared").1.clone()
+    };
+    let rest = Type::Generic {
+        base: REST_PARAMETER.into(),
+        type_args: vec![Type::String],
+    };
+    assert_eq!(params("all"), [Type::Number, rest]);
+    let either = Type::Union(vec![Type::String, Type::Number]);
+    assert_eq!(params("pick"), [either, Type::String]);
 }

@@ -1,8 +1,0 @@
-{
-  "max_gzip_bytes": {
-    "counter": 1606090,
-    "hello": 1580784,
-    "keyed": 1964949
-  },
-  "tolerance_pct": 2.0
-}

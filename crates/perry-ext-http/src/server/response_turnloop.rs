@@ -99,7 +99,7 @@ impl ResponseShape {
 /// response's own borrow has ended.
 pub(crate) fn req_handle_of(handle: i64) -> i64 {
     if let Some(req) = crate::server::response_payload::field(handle, b"req") {
-        return crate::server::server::object_handle(req);
+        return crate::server::http_server::object_handle(req);
     }
     response_state(handle).map(|sr| sr.req_handle).unwrap_or(0)
 }
@@ -114,9 +114,24 @@ pub(crate) fn req_handle_of(handle: i64) -> i64 {
 /// session table's lock (`turnloop_h2::stream::dispatch_request`), where a
 /// heap birth may not allocate.
 pub(crate) fn alloc_server_response_for_turnloop(conn_id: i64, seq: u64, req_handle: i64) -> i64 {
+    alloc_h2_writer(conn_id, seq, req_handle, None)
+}
+
+pub(crate) fn alloc_h2_writer(
+    conn_id: i64,
+    seq: u64,
+    req_handle: i64,
+    client_stream: Option<i64>,
+) -> i64 {
     let mut response = ServerResponse::new().with_request_handle(req_handle);
-    response.http2_compat = true;
-    response.socket_value = crate::server::http2_server::socket_of_session(conn_id);
+    if let Some(stream) = client_stream {
+        response.headers_sent = true;
+        response.turnloop_streaming = true;
+        response.h2_stream = stream;
+    } else {
+        response.http2_compat = true;
+        response.socket_value = crate::server::http2_server::socket_of_session(conn_id);
+    }
     response.turnloop = Some((
         crate::server::turnloop_route::ResponseConnection::H2Session(conn_id),
         seq,
@@ -151,7 +166,7 @@ pub(crate) fn alloc_http1_server_response_for_turnloop(
     let response = birth_on_route(socket, response_route(socket, seq), req);
     let scope = perry_ffi::TransientRootScope::enter();
     let response = scope.root_nanbox(response);
-    let handle = crate::server::server::object_handle(response.get());
+    let handle = crate::server::http_server::object_handle(response.get());
     // A [[Set]]: a setter on the prototype runs program code.
     crate::server::response_payload::set_max_requests_per_socket(handle, max_requests_per_socket);
     response.get()
@@ -200,7 +215,7 @@ pub(crate) fn exchange_response(
     route: Option<ResponseRoute>,
 ) -> f64 {
     let scope = perry_ffi::TransientRootScope::enter();
-    let typed = crate::server::server::object::state(server_handle).is_some();
+    let typed = crate::server::http_server::object::state(server_handle).is_some();
     let response = scope.root_nanbox(if typed {
         born_response(server_handle, req, response, route)
     } else {
@@ -222,7 +237,7 @@ fn listen_res_on_finish(response: f64, listener: Option<f64>) {
 
 /// The one response of an exchange on a `node:http` server object.
 fn born_response(server_handle: i64, req: f64, socket: f64, route: Option<ResponseRoute>) -> f64 {
-    use crate::server::server::object;
+    use crate::server::http_server::object;
     let scope = perry_ffi::TransientRootScope::enter();
     let req = scope.root_nanbox(req);
     let socket = scope.root_nanbox(socket);
@@ -247,7 +262,7 @@ fn born_response(server_handle: i64, req: f64, socket: f64, route: Option<Respon
 /// Returns whether the request is past `maxRequestsPerSocket`. A throwing
 /// accessor throws.
 pub(crate) fn limit_exchange(server: f64, socket: f64, response: f64) -> bool {
-    use crate::server::server::limits;
+    use crate::server::http_server::limits;
     unsafe extern "C" {
         fn js_node_http_response_copy_request_limit(limit: f64, response: f64);
     }
@@ -257,13 +272,18 @@ pub(crate) fn limit_exchange(server: f64, socket: f64, response: f64) -> bool {
     let response = scope.root_nanbox(response);
     let (limits, max) = limits::request_limits(&scope, &server);
     unsafe { js_node_http_response_copy_request_limit(max.get(), response.get()) };
-    let listener = crate::server::server::object::response_finish_listener(server.get());
+    let listener = crate::server::http_server::object::response_finish_listener(server.get());
     listen_res_on_finish(response.get(), Some(listener));
-    JsValue::from_bits(socket.get().to_bits()).is_pointer()
-        && crate::server::turnloop_serve::begin_exchange(
-            &perry_ext_net::native_transport::RootedSocket::new(socket.get()),
-            &limits,
-        )
+    if !JsValue::from_bits(socket.get().to_bits()).is_pointer() {
+        return false;
+    }
+    let id = perry_ext_net::native_transport::RootedSocket::new(socket.get());
+    crate::server::turnloop_serve::inactivity::begin(
+        &id,
+        crate::server::http_server::object_handle(server.get()),
+        response.get(),
+    );
+    crate::server::turnloop_serve::begin_exchange(&id, &limits)
 }
 
 /// node's `new server[kServerResponse](req, { highWaterMark:
@@ -324,7 +344,7 @@ fn taken_over_response(server_handle: i64, req: f64, response: f64) -> f64 {
     let req = scope.root_nanbox(req);
     let response = scope.root_nanbox(response);
     let handle_of = |value: f64| (value.to_bits() & PTR_MASK) as i64;
-    let Some((class, reject)) = crate::server::server::with_base_server(server_handle, |s| {
+    let Some((class, reject)) = crate::server::http_server::with_base_server(server_handle, |s| {
         (s.response_class, s.reject_non_standard_body_writes)
     })
     .filter(|(class, _)| class.to_bits() != TAG_UNDEFINED) else {

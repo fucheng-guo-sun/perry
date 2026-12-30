@@ -35,11 +35,11 @@
 //!      - `LocalSet(L, Add(Integer(d), LocalGet(L)))`     with `|d| <= 64`
 //!      - `LocalSet(L, Sub(LocalGet(L), Integer(d)))`     with `|d| <= 64`
 //!      - `Update { id: L, .. }`                          (`++` / `--`, `d = 1`)
-//!    Any other write shape rejects `L`. In particular
-//!    `Sub(Integer(d), LocalGet(L))` (`L = d - L`) is **rejected**: it negates
-//!    `L`, so a step is no longer a bounded *translation* and the saturation
-//!    argument below collapses. `Mul` is rejected outright — repeated
-//!    multiplication leaves i64 range in a few dozen iterations.
+//!        Any other write shape rejects `L`. In particular
+//!        `Sub(Integer(d), LocalGet(L))` (`L = d - L`) is **rejected**: it negates
+//!        `L`, so a step is no longer a bounded *translation* and the saturation
+//!        argument below collapses. `Mul` is rejected outright — repeated
+//!        multiplication leaves i64 range in a few dozen iterations.
 //! 3. `L` is never written inside a closure body and never appears in a
 //!    closure's `mutable_captures` (mirrors how `integer_locals.rs` treats
 //!    `closure_written`), and is not a `catch` clause parameter.
@@ -172,10 +172,8 @@ impl Walk {
                     }
                 }
                 Stmt::Expr(e) | Stmt::Throw(e) => self.seed_expr(e),
-                Stmt::Return(opt, _) => {
-                    if let Some(e) = opt {
-                        self.seed_expr(e);
-                    }
+                Stmt::Return(Some(e), _) => {
+                    self.seed_expr(e);
                 }
                 Stmt::If {
                     condition,
@@ -261,16 +259,12 @@ impl Walk {
     fn judge_stmts(&mut self, stmts: &[Stmt]) {
         for s in stmts {
             match s {
-                Stmt::Let { init, .. } => {
-                    if let Some(e) = init {
-                        self.judge_expr(e);
-                    }
+                Stmt::Let { init: Some(e), .. } => {
+                    self.judge_expr(e);
                 }
                 Stmt::Expr(e) | Stmt::Throw(e) => self.judge_expr(e),
-                Stmt::Return(opt, _) => {
-                    if let Some(e) = opt {
-                        self.judge_expr(e);
-                    }
+                Stmt::Return(Some(e), _) => {
+                    self.judge_expr(e);
                 }
                 Stmt::If {
                     condition,
@@ -423,16 +417,12 @@ fn collect_written_ids(stmts: &[Stmt], out: &mut HashSet<u32>) {
         fn stmts(&mut self, stmts: &[Stmt]) {
             for s in stmts {
                 match s {
-                    Stmt::Let { init, .. } => {
-                        if let Some(e) = init {
-                            self.expr(e);
-                        }
+                    Stmt::Let { init: Some(e), .. } => {
+                        self.expr(e);
                     }
                     Stmt::Expr(e) | Stmt::Throw(e) => self.expr(e),
-                    Stmt::Return(opt, _) => {
-                        if let Some(e) = opt {
-                            self.expr(e);
-                        }
+                    Stmt::Return(Some(e), _) => {
+                        self.expr(e);
                     }
                     Stmt::If {
                         condition,
@@ -587,7 +577,7 @@ mod tests {
     #[test]
     fn rejects_oversized_delta() {
         let stmts = vec![let_int(1, 0), set(1, add(1, 65))];
-        assert!(collect_int_valued_i64_locals(&stmts).get(&1).is_none());
+        assert!(!collect_int_valued_i64_locals(&stmts).contains_key(&1));
     }
 
     #[test]
@@ -605,7 +595,7 @@ mod tests {
             ),
         ];
         assert!(
-            collect_int_valued_i64_locals(&stmts).get(&1).is_none(),
+            !collect_int_valued_i64_locals(&stmts).contains_key(&1),
             "L = L * 3 leaves i64 in a few dozen iterations"
         );
     }
@@ -625,13 +615,13 @@ mod tests {
                 },
             ),
         ];
-        assert!(collect_int_valued_i64_locals(&stmts).get(&1).is_none());
+        assert!(!collect_int_valued_i64_locals(&stmts).contains_key(&1));
     }
 
     #[test]
     fn rejects_write_of_another_local() {
         let stmts = vec![let_int(1, 2), let_int(2, 3), set(1, Expr::LocalGet(2))];
-        assert!(collect_int_valued_i64_locals(&stmts).get(&1).is_none());
+        assert!(!collect_int_valued_i64_locals(&stmts).contains_key(&1));
     }
 
     #[test]
@@ -648,13 +638,13 @@ mod tests {
             },
             set(1, add(1, 1)),
         ];
-        assert!(collect_int_valued_i64_locals(&stmts).get(&1).is_none());
+        assert!(!collect_int_valued_i64_locals(&stmts).contains_key(&1));
     }
 
     #[test]
     fn rejects_oversized_literal_init() {
         let stmts = vec![let_int(1, (1i64 << 31) + 1), set(1, add(1, 1))];
-        assert!(collect_int_valued_i64_locals(&stmts).get(&1).is_none());
+        assert!(!collect_int_valued_i64_locals(&stmts).contains_key(&1));
     }
 
     #[test]
@@ -681,7 +671,7 @@ mod tests {
             }),
         ];
         assert!(
-            collect_int_valued_i64_locals(&stmts).get(&1).is_none(),
+            !collect_int_valued_i64_locals(&stmts).contains_key(&1),
             "a closure can write the local out of line"
         );
     }
@@ -709,7 +699,7 @@ mod tests {
                 is_strict: false,
             }),
         ];
-        assert!(collect_int_valued_i64_locals(&stmts).get(&1).is_none());
+        assert!(!collect_int_valued_i64_locals(&stmts).contains_key(&1));
     }
 
     #[test]
@@ -750,7 +740,7 @@ mod tests {
             },
         ];
         assert!(
-            collect_int_valued_i64_locals(&stmts).get(&1).is_none(),
+            !collect_int_valued_i64_locals(&stmts).contains_key(&1),
             "a nested Mul write must reject, not be skipped"
         );
     }

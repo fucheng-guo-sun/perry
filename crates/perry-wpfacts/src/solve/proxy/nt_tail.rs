@@ -59,6 +59,7 @@ impl Model {
             pr,
             Cons::TypeIs {
                 mask: prim::ALL,
+                unknown: true,
                 dst: prim_pr,
             },
         );
@@ -118,9 +119,6 @@ impl Model {
             TokKind::Func(f, _) => self.fn_inst_template(f),
             _ => return None,
         };
-        if self.foreign.contains_key(&tm) {
-            return None;
-        }
         let birth = self.node_l("proxy-new-target-birth");
         let ctx = self.proxy_fwd_call(call, ThisArg::Undef, birth);
         let inst = self.site_tok(tm, ctx);
@@ -210,8 +208,6 @@ impl Model {
             Cons::InterpRuns { .. } => {}
             // Holds a run's rest arrays only (R-SPREAD-REST), never a Proxy.
             Cons::RestSpread { .. } => {}
-            // FB-WALK-SITE: a Proxy is a value too; the walk feeds its sites.
-            Cons::WalkLive => self.walk_live(n),
             Cons::Load { key, dst, .. } | Cons::ExportsLoad { key, dst, .. } if self.internal_read_atom(key, dst).is_some() => {
                 let t = self.tok(TokKind::Proxy(p));
                 self.load_from(t, t, key, dst);
@@ -342,6 +338,11 @@ impl Model {
                     );
                 }
             }
+            // Rule PXDEFP: the missing getter of the definition, the target's.
+            Cons::NoGetter { key, get } => {
+                let t = self.proxy_forward(p, "defineProperty", None);
+                self.cons(t, Cons::NoGetter { key, get });
+            }
             // Rule PXDEFP: an accessor the definition installs.
             Cons::AccessorInstall {
                 key,
@@ -372,31 +373,9 @@ impl Model {
                     );
                 }
             }
-            // Rule PXPROTO: [[SetPrototypeOf]] (10.5.2) with V = what `src`
-            // holds (`Object.setPrototypeOf`, `Reflect.setPrototypeOf`,
-            // the `__proto__` setter): trap `setPrototypeOf( t, V )`; the
-            // forward t.[[SetPrototypeOf]](V), the same rule on the target.
+            // Rule PXPROTO: `Object.setPrototypeOf`, `Reflect.setPrototypeOf`.
             // The operation's E6 mark forwards with it (below).
-            Cons::ProtoFrom { src } => {
-                if !self.proxy_made(p, ProxyOp::SetProto(src)) {
-                    let t = self.proxies[p as usize].target;
-                    let ret = self.node_l("proxy-setprototypeof-ret");
-                    self.proxy_trap(p, "setPrototypeOf", None, vec![t, src], ret);
-                    // Steps 9-ff: IsExtensible(target), then
-                    // target.[[GetPrototypeOf]]() compared with V.
-                    self.proxy_inv(p, None, true);
-                    let r = self.reason("Proxy invariant check: target.[[GetPrototypeOf]]");
-                    self.cons(
-                        t,
-                        Cons::Meta {
-                            op: MetaOp::ProtoOf,
-                            reason: r,
-                        },
-                    );
-                    let fwd = self.proxy_forward(p, "setPrototypeOf", None);
-                    self.cons(fwd, Cons::ProtoFrom { src });
-                }
-            }
+            Cons::ProtoFrom { src } => self.proxy_set_proto(p, src),
             Cons::Hard {
                 kind: Hard::E6SetPrototypeOf,
                 reason,
@@ -479,8 +458,8 @@ impl Model {
             // [[GetPrototypeOf]] (10.5.1): `Object.getPrototypeOf`,
             // `Reflect.getPrototypeOf`, the prototype a `super` home reads.
             Cons::ProtoOf { dst } => {
-                let pn = self.proxy_proto_trap(p);
-                self.edge(pn, dst);
+                let t = self.tok(TokKind::Proxy(p));
+                self.proto_value(t, dst);
             }
             // Rule PXINT: an integrity level (`proxy_integrity`).
             Cons::Hard {
@@ -630,6 +609,7 @@ impl Model {
             Cons::Call { .. }
             | Cons::CallThis { .. }
             | Cons::New { .. }
+            | Cons::NewViewSpecies { .. }
             | Cons::NewProgram { .. }
             | Cons::ReflectNew { .. }
             | Cons::ReflectNewTarget { .. }
@@ -752,6 +732,7 @@ impl Model {
             | Cons::NotObjectProto { .. }
             | Cons::NotInstance { .. }
             | Cons::MemberOf { .. }
+            | Cons::Meet { .. }
             | Cons::ObjTagProbe { .. }
             | Cons::TopIfAny { .. }
             | Cons::TopIfTop { .. }
@@ -818,11 +799,6 @@ impl Model {
             | Cons::StrSplit { .. }
             | Cons::ClassReplace { .. }
             | Cons::Captures { .. }
-            // A run's argument and result relays (DECISIONS 44 (b)): the
-            // Proxy is a value that flows to the call's result; only the
-            // markers there map families.
-            | Cons::ArgInto { .. }
-            | Cons::RetInto { .. }
             // Rule PXASSIGN: the Proxy as a value of a copied unnamed key
             // (`fa_s` of a copy source): the Set of it on the target is the
             // ordinary rule; no internal method of the Proxy runs.
@@ -919,6 +895,7 @@ impl Model {
                     | Protocol::BufferFrom
                     | Protocol::HasInstance
                     | Protocol::ShallowInspect
+                    | Protocol::InspectTag
                     | Protocol::InspectTarget(_)),
                 region,
             } => {
@@ -1304,7 +1281,7 @@ impl Model {
             // body store or definition. ToPropertyKey( p ) (7.1.19) is
             // ToPrimitive( p, string ): its @@toPrimitive / toString /
             // valueOf get traps and calls are the key node's own
-            // `Implicit ToPrimitive` rule (`Gen::to_property_key`,
+            // `Implicit ToPrimitive` rule (`Gen::convert_to_property_key`,
             // `proxy_to_primitive`); its result is a String or Symbol the
             // program's code chose: the store / install under any key, as
             // for an object key of a computed store (`StoreIndexed`).
@@ -1344,26 +1321,20 @@ impl Model {
             // method of the Proxy: its escape, the rule named in the reason
             // (`proxy_escape`: each trap with unknown operands, the target's
             // own escape), and the rule's result is unknown.
-            Cons::AddsKeys { .. }
+            Cons::AddsKeys
             | Cons::BoundCall { .. }
-            | Cons::CallerValue { .. }
             | Cons::DescriptorKey { .. }
             | Cons::ClassBindingGet { .. }
             | Cons::ClassBindingSet { .. }
             | Cons::CjsPublish { .. }
-            | Cons::ContractThis { .. }
             | Cons::ForInBody { .. }
-            | Cons::HandOver { .. }
-            | Cons::Miss { .. }
             | Cons::NativeParent { .. }
             | Cons::NativeThis { .. }
             | Cons::NewNamed { .. }
             | Cons::NotBuffer { .. }
             | Cons::NotRegExp { .. }
-            | Cons::OverrideThis { .. }
             | Cons::OwnComputedKey { .. }
             | Cons::OwnGate { .. }
-            | Cons::OwnOnly { .. }
             | Cons::OwnTest { .. }
             | Cons::OwnProtoKey { .. }
             | Cons::RegExpPattern { .. }
@@ -1371,7 +1342,6 @@ impl Model {
             | Cons::ImportSpec { .. }
             | Cons::ShareBuffer { .. }
             | Cons::ConvBufferWatch { .. }
-            | Cons::StoreOut { .. }
             | Cons::SuperCtor { .. }
             | Cons::SuperCtorParent { .. }
             | Cons::ThisFrom { .. }

@@ -33,7 +33,7 @@
 //!
 //! **A knob may move only the sites of the representation it names.** Stated
 //! mechanically, and checked by
-//! `scripts/compiler_output_harness/repsel_knob_isolation.py` over the census
+//! `scripts/test/compiler_output_harness/repsel_knob_isolation.py` over the census
 //! corpus:
 //!
 //! 1. with knob `X=0` and everything else default, no census key outside `X`'s
@@ -86,12 +86,7 @@ use super::slot_rep::{
 pub(crate) fn static_string_lowering_enabled() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_STATIC_STRING_LOWERING").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *CACHED.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_STATIC_STRING_LOWERING"))
 }
 
 /// The env knobs that gate a *context* decision, read once and passed by value.

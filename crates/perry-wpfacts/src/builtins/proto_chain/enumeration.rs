@@ -115,7 +115,6 @@ pub(crate) fn given_chain(m: &Model, from: Tok) -> bool {
         return false;
     }
     match &m.toks[from as usize] {
-        TokKind::Obj(_, _) if m.virt_protos.contains_key(&from) => true,
         TokKind::Obj(tm, _) => matches!(
             m.tmpls[*tm as usize].kind,
             TmplKind::Class { .. } | TmplKind::FnInst { .. } | TmplKind::ObjCreate { .. }
@@ -173,6 +172,28 @@ pub(crate) fn builtin_proto_value(m: &mut Model, ns: Option<BuiltinNs>, dst: Nod
                 Some(ns) => native_proto(m, &format!("{ns:?}")),
                 None => native_proto(m, "%UnknownPrototype%"),
             };
+            m.add_tok(dst, p);
+        }
+    }
+}
+
+/// Rule R-ERR-KIND-PROTO: dst ⊇ the [[Prototype]] value of an error object
+/// of the collapsed `Error` kind, beside `%Error.prototype%`. The model
+/// keeps one object kind for every error constructor, so the object may be
+/// a NativeError's or an AggregateError's instance, born with that
+/// constructor's prototype (ECMA-262 20.5.6.1.1 step 2, 20.5.7.1.1 step 2:
+/// OrdinaryCreateFromConstructor with "%NativeError.prototype%" /
+/// "%AggregateError.prototype%"), whose own [[Prototype]] is
+/// `%Error.prototype%` (20.5.6.2, 20.5.7.2). Without them the second
+/// `Object.getPrototypeOf` of a `new TypeError()` was `%Object.prototype%`
+/// alone, and a read of `name` or `message` there found nothing.
+pub(crate) fn error_kind_proto_values(m: &mut Model, dst: NodeId) {
+    let kinds = NATIVE_ERRORS
+        .into_iter()
+        .map(BuiltinNs::NativeError)
+        .chain([BuiltinNs::AggregateError]);
+    for ns in kinds {
+        if let Some(p) = builtin_proto_tok(m, ns) {
             m.add_tok(dst, p);
         }
     }
@@ -263,18 +284,17 @@ pub(crate) fn enum_error() -> bool {
 ///   BigInt, 10.4.5.15 TypedArrayGetElement), nothing else (23.2.5.1);
 /// - the `enum_free_instance` kinds (Map, Set, WeakMap, WeakSet, Promise,
 ///   Date, RegExp, an Error under ENUM-ERROR).
-/// Not a host `Buffer` (Node's `Buffer.prototype` members are enumerable),
-/// not a marker (it stands for a caller's value). A prototype
-/// the program gave the instance is the next link (`proto_node`); a
-/// program-made member of the built-in prototype is `enum_top_written`.
+///   Not a host `Buffer` (Node's `Buffer.prototype` members are enumerable),
+///   A prototype
+///   the program gave the instance is the next link (`proto_node`); a
+///   program-made member of the built-in prototype is `enum_top_written`.
 pub(crate) fn enum_free_link_obj(m: &Model, t: Tok) -> bool {
-    !m.is_marker(t)
-        && (enum_free_instance(m, t)
-            || matches!(m.toks[t as usize], TokKind::Obj(tm, _)
-            if matches!(m.tmpls[tm as usize].kind, TmplKind::BObj {
-                what: "ArrayBuffer" | "SharedArrayBuffer" | "DataView" | "TypedArray",
-                ..
-            })))
+    enum_free_instance(m, t)
+        || matches!(m.toks[t as usize], TokKind::Obj(tm, _)
+                    if matches!(m.tmpls[tm as usize].kind, TmplKind::BObj {
+                        what: "ArrayBuffer" | "SharedArrayBuffer" | "DataView" | "TypedArray",
+                        ..
+        }))
 }
 
 /// SKINROOT14: a for-in subject (`for (k in b) b[k]`) that is an
@@ -283,14 +303,13 @@ pub(crate) fn enum_free_link_obj(m: &Model, t: Tok) -> bool {
 /// OrdinaryCreateFromConstructor with internal slots only) and the members
 /// of its prototype are non-enumerable (clause 18): `k` is a key the
 /// program wrote on `b` or its chain (14.7.5.9). A typed array is not one
-/// (its indices are enumerable own properties); not a marker.
+/// (its indices are enumerable own properties).
 pub(crate) fn enum_free_buffer(m: &Model, t: Tok) -> bool {
-    !m.is_marker(t)
-        && matches!(m.toks[t as usize], TokKind::Obj(tm, _)
-        if matches!(m.tmpls[tm as usize].kind, TmplKind::BObj {
-            what: "ArrayBuffer" | "SharedArrayBuffer" | "DataView",
-            ..
-        }))
+    matches!(m.toks[t as usize], TokKind::Obj(tm, _)
+    if matches!(m.tmpls[tm as usize].kind, TmplKind::BObj {
+        what: "ArrayBuffer" | "SharedArrayBuffer" | "DataView",
+        ..
+    }))
 }
 
 pub(in crate::builtins) fn is_site_builtin(m: &Model, t: Tok) -> bool {

@@ -49,10 +49,10 @@ pub(crate) use id_scan::compute_max_func_id;
 pub use id_scan::compute_max_local_id;
 pub(crate) use iter_result_rewrite::rewrite_stmt;
 pub(crate) use linearize::{
-    CatchRoute, DelegationRoute, FinallyRoute, State, StateExit, linearize_body,
+    CatchRoute, DelegationRoute, FinallyRoute, Linearizer, State, StateExit, linearize_body,
 };
 pub(crate) use lower::{
-    restore_in_class_closures, transform_generator_function,
+    OuterScope, restore_in_class_closures, transform_generator_function,
     transform_generator_function_with_extra_captures,
 };
 pub(crate) use per_iteration::{
@@ -187,11 +187,11 @@ fn lower_generators(module: &mut Module) {
                     m,
                     &mut next_local_id,
                     &mut next_func_id,
-                    &[],
-                    &[],
-                    true,
-                    false,
-                    Some(class.name.clone()),
+                    OuterScope {
+                        captures_this: true,
+                        enclosing_class: Some(class.name.clone()),
+                        ..OuterScope::default()
+                    },
                 );
             }
         }
@@ -222,11 +222,11 @@ fn lower_generators(module: &mut Module) {
                         m,
                         &mut next_local_id,
                         &mut next_func_id,
-                        &[],
-                        &[],
-                        true,
-                        false,
-                        Some(class.name.clone()),
+                        OuterScope {
+                            captures_this: true,
+                            enclosing_class: Some(class.name.clone()),
+                            ..OuterScope::default()
+                        },
                     );
                 }
             }
@@ -389,64 +389,65 @@ fn transform_generator_closures_in_stmts(
                     byte_offset,
                     ..
                 } = expr
+                    && *is_generator
                 {
-                    if *is_generator {
-                        // #3664: `async function*(){}` expression — record its func_id
-                        // (the symbol codegen registers) before `is_async` is cleared
-                        // below.
-                        if *is_async {
-                            record_async_generator_func(*func_id);
-                        }
-                        let synth_id = {
-                            let id = *next_func_id;
-                            *next_func_id += 1;
-                            id
-                        };
-                        // The transform reads the prologue length by the func it
-                        // transforms (the synthetic body fn); lowering recorded
-                        // it under the original closure func_id. Alias it across.
-                        alias_prologue_len(*func_id, synth_id);
-                        crate::native_function_provenance::derive(
-                            perry_hir::NativeFunctionTransform::Generator,
-                            *func_id,
-                            synth_id,
-                        );
-                        let mut synth = Function {
-                            byte_offset: *byte_offset,
-                            id: synth_id,
-                            name: "__gen_closure_body".to_string(),
-                            type_params: Vec::new(),
-                            params: params.clone(),
-                            return_type: Type::Any,
-                            body: std::mem::take(body),
-                            is_strict: *is_strict,
-                            is_async: *is_async,
-                            is_generator: true,
-                            is_exported: false,
-                            captures: Vec::new(),
-                            decorators: Vec::new(),
-                            was_plain_async: false,
-                            was_unrolled: false,
-                            construct_only: false,
-                        };
-                        transform_generator_function_with_extra_captures(
-                            &mut synth,
-                            next_local_id,
-                            next_func_id,
+                    // #3664: `async function*(){}` expression — record its func_id
+                    // (the symbol codegen registers) before `is_async` is cleared
+                    // below.
+                    if *is_async {
+                        record_async_generator_func(*func_id);
+                    }
+                    let synth_id = {
+                        let id = *next_func_id;
+                        *next_func_id += 1;
+                        id
+                    };
+                    // The transform reads the prologue length by the func it
+                    // transforms (the synthetic body fn); lowering recorded
+                    // it under the original closure func_id. Alias it across.
+                    alias_prologue_len(*func_id, synth_id);
+                    crate::native_function_provenance::derive(
+                        perry_hir::NativeFunctionTransform::Generator,
+                        *func_id,
+                        synth_id,
+                    );
+                    let mut synth = Function {
+                        byte_offset: *byte_offset,
+                        id: synth_id,
+                        name: "__gen_closure_body".to_string(),
+                        type_params: Vec::new(),
+                        params: params.clone(),
+                        return_type: Type::Any,
+                        body: std::mem::take(body),
+                        is_strict: *is_strict,
+                        is_async: *is_async,
+                        is_generator: true,
+                        is_exported: false,
+                        captures: Vec::new(),
+                        decorators: Vec::new(),
+                        was_plain_async: false,
+                        was_unrolled: false,
+                        construct_only: false,
+                    };
+                    transform_generator_function_with_extra_captures(
+                        &mut synth,
+                        next_local_id,
+                        next_func_id,
+                        OuterScope {
                             captures,
                             mutable_captures,
-                            *captures_this,
-                            false,
-                            enclosing_class.clone(),
-                        );
-                        *body = synth.body;
-                        // The closure now returns a {next,return,throw} object
-                        // when called; it is no longer a generator (and not
-                        // async — the transform handles async-generator
-                        // Promise-wrapping internally).
-                        *is_generator = false;
-                        *is_async = false;
-                    }
+                            captures_this: *captures_this,
+                            captures_new_target: false,
+                            enclosing_class: enclosing_class.clone(),
+                        },
+                    );
+                    *body = synth.body;
+                    // The closure now returns a {next,return,throw} object
+                    // when called; it is no longer a generator (and not
+                    // async — the transform handles async-generator
+                    // Promise-wrapping internally).
+                    *is_generator = false;
+                    *is_async = false;
                 }
             }
         }
@@ -471,11 +472,7 @@ fn transform_generator_closures_in_stmts(
 pub fn transform_plain_async_closure_body(
     body: Vec<Stmt>,
     params: &[perry_hir::Param],
-    outer_captures: &[LocalId],
-    outer_mutable_captures: &[LocalId],
-    outer_captures_this: bool,
-    outer_captures_new_target: bool,
-    outer_enclosing_class: Option<String>,
+    outer: OuterScope<'_>,
     is_strict: bool,
     next_local_id: &mut LocalId,
     next_func_id: &mut FuncId,
@@ -511,11 +508,7 @@ pub fn transform_plain_async_closure_body(
         &mut synth,
         next_local_id,
         next_func_id,
-        outer_captures,
-        outer_mutable_captures,
-        outer_captures_this,
-        outer_captures_new_target,
-        outer_enclosing_class,
+        outer,
     );
     synth.body
 }

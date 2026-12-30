@@ -479,16 +479,12 @@ fn flag_producer_calls_in_stmt(
     out: &mut HashSet<FuncId>,
 ) {
     match stmt {
-        Stmt::Let { init, .. } => {
-            if let Some(e) = init {
-                flag_producer_calls_in_expr(e, candidates, out);
-            }
+        Stmt::Let { init: Some(e), .. } => {
+            flag_producer_calls_in_expr(e, candidates, out);
         }
         Stmt::Expr(e) | Stmt::Throw(e) => flag_producer_calls_in_expr(e, candidates, out),
-        Stmt::Return(opt, _) => {
-            if let Some(e) = opt {
-                flag_producer_calls_in_expr(e, candidates, out);
-            }
+        Stmt::Return(Some(e), _) => {
+            flag_producer_calls_in_expr(e, candidates, out);
         }
         Stmt::If {
             condition,
@@ -563,10 +559,10 @@ fn flag_producer_calls_in_expr(
         Expr::Call { callee, .. }
         | Expr::RegionCall { callee, .. }
         | Expr::CallSpread { callee, .. } => {
-            if let Expr::FuncRef(id) = callee.as_ref() {
-                if candidates.contains_key(id) {
-                    out.insert(*id);
-                }
+            if let Expr::FuncRef(id) = callee.as_ref()
+                && candidates.contains_key(id)
+            {
+                out.insert(*id);
             }
         }
         _ => {}

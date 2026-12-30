@@ -149,7 +149,7 @@ fn pointer(value: f64) -> usize {
 /// (a bound or interpreted function, a promise's `resolve`), so the member
 /// that holds it was the program's to begin with. `FN_BUILTIN` does not
 /// answer this: it is a calling convention only some runtime bodies declare.
-fn is_builtin_function(value: f64) -> bool {
+pub(crate) fn is_builtin_function(value: f64) -> bool {
     use crate::closure::{ClosureHeader, closure_info, is_closure_ptr, real_capture_count};
     let addr = pointer(value);
     if addr == 0 || !is_closure_ptr(addr) {
@@ -439,8 +439,7 @@ fn refuse(target: f64, key: f64, value: Option<f64>) {
     let message = format!(
         "Cannot replace built-in member {member} of {holder} through a computed or copied key: \
          this program was compiled to call it directly. Write the name in the source \
-         (X.{member} = f), or recompile with --allow-computed-builtin-writes \
-         (PERRY_ALLOW_COMPUTED_BUILTIN_WRITES=1)"
+         (X.{member} = f), or recompile with --allow-computed-builtin-writes"
     );
     crate::collection_iter::throw_type_error(&message)
 }

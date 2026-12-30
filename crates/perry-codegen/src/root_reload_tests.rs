@@ -91,7 +91,8 @@ fn dispatch_probes_do_not_open_a_reload_window() {
     // `js_object_get_own_field_or_undef` was the second probe here. The
     // linked archive's table decides it, not the hand list (#11522); see
     // `own_field_probe_reaching_js_opens_a_reload_window` below.
-    for helper in ["js_object_get_class_id"] {
+    {
+        let helper = "js_object_get_class_id";
         assert!(
             NON_COLLECTING.contains(&helper),
             "{helper} is missing from root_reload's leaf authority"
@@ -802,14 +803,14 @@ fn both_stale_operands_of_one_instruction_are_reloaded() {
         .position(|l| l.contains("@js_object_alloc"))
         .expect("the collecting call survived");
     for l in &lines[..call_idx] {
-        if let Some(dst) = l.split_whitespace().next() {
-            if l.contains("= load double, ptr %r") {
-                assert!(
-                    !consumer.contains(&format!("double {dst},"))
-                        && !consumer.contains(&format!("double {dst})")),
-                    "stale operand {dst} survived in {consumer:?}\n{ir}"
-                );
-            }
+        if let Some(dst) = l.split_whitespace().next()
+            && l.contains("= load double, ptr %r")
+        {
+            assert!(
+                !consumer.contains(&format!("double {dst},"))
+                    && !consumer.contains(&format!("double {dst})")),
+                "stale operand {dst} survived in {consumer:?}\n{ir}"
+            );
         }
     }
 }
@@ -881,9 +882,14 @@ fn a_module_global_is_not_a_reload_source() {
         "a mutable module global must not be re-read"
     );
     assert_eq!(body(&f), before);
-    assert!(!is_string_handle_global("perry_global_m__14"));
-    assert!(!is_string_handle_global("m_.str.x.handle"));
-    assert!(is_string_handle_global("m_.str.5.handle"));
+    assert!(!crate::strings::is_string_handle_global(
+        "perry_global_m__14"
+    ));
+    assert!(!crate::strings::is_string_handle_global("m_.str..handle"));
+    assert!(crate::strings::is_string_handle_global(
+        "m_.str.0aZ81x3.handle"
+    ));
+    assert!(crate::strings::is_string_handle_global("m_.str.5.handle"));
 }
 
 /// `__perry_init_strings_*` is the one function that writes a handle
@@ -1361,11 +1367,11 @@ fn collect_rust_sources(dir: &std::path::Path, out: &mut String) {
         let path = entry.path();
         if path.is_dir() {
             collect_rust_sources(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                out.push_str(&text);
-                out.push('\n');
-            }
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            out.push_str(&text);
+            out.push('\n');
         }
     }
 }
@@ -1523,7 +1529,7 @@ fn past_the_cap(store_in_body: bool) -> (LlFunction, usize) {
             None => b.ret(DOUBLE, "0.0"),
         }
     }
-    assert!((BLOCKS + 1) * (BLOCKS + 1) > MAX_BLOCK_LOAD_PRODUCT);
+    const { assert!((BLOCKS + 1) * (BLOCKS + 1) > MAX_BLOCK_LOAD_PRODUCT) };
     (f, BLOCKS)
 }
 

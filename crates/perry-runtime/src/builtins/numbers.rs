@@ -20,7 +20,7 @@ pub extern "C" fn js_parse_int(str_ptr: *const StringHeader, radix: f64) -> f64 
         let len = (*str_ptr).byte_len as usize;
         let data = (str_ptr as *const u8).add(std::mem::size_of::<StringHeader>());
         let bytes = std::slice::from_raw_parts(data, len);
-        parse_int_bytes(bytes, radix)
+        parse_int_bytes(bytes, || js_number_coerce(radix))
     }
 }
 
@@ -35,14 +35,15 @@ pub extern "C" fn js_parse_int_value(value: f64, radix: f64) -> f64 {
     if jsval.is_short_string() {
         let mut buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
         let n = jsval.short_string_to_buf(&mut buf);
-        return parse_int_bytes(&buf[..n], radix);
+        return parse_int_bytes(&buf[..n], || js_number_coerce(radix));
     }
     js_parse_int(js_string_coerce(value), radix)
 }
 
 /// The parse of `parseInt` over a string's WTF-8 bytes (ECMA-262 19.2.5
 /// steps 2-16; step 1, ToString, is the caller's).
-fn parse_int_bytes(bytes: &[u8], radix: f64) -> f64 {
+/// `radix` runs only for a text that is not blank.
+fn parse_int_bytes(bytes: &[u8], radix: impl FnOnce() -> f64) -> f64 {
     {
         // Perry stores lone UTF-16 surrogates as WTF-8. `parseInt` only
         // inspects the leading digit run, so an invalid UTF-8 sequence after
@@ -60,7 +61,7 @@ fn parse_int_bytes(bytes: &[u8], radix: f64) -> f64 {
                 return f64::NAN;
             }
 
-            let radix = parse_int_to_int32(js_number_coerce(radix));
+            let radix = parse_int_to_int32(radix());
 
             // Handle sign
             let (is_negative, trimmed) = if trimmed.starts_with('-') {
@@ -340,6 +341,7 @@ mod parse_float_tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant, reason = "a sample number, not pi")]
     fn well_formed_inputs() {
         assert_eq!(pf("3.14"), 3.14_f64);
         assert_eq!(pf("1e10"), 1e10_f64);
@@ -405,6 +407,7 @@ mod parse_float_tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant, reason = "a sample number, not pi")]
     fn leading_whitespace() {
         assert_eq!(pf("  3.14"), 3.14_f64);
         assert_eq!(pf("\t3.14"), 3.14_f64);
@@ -412,6 +415,7 @@ mod parse_float_tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant, reason = "a sample number, not pi")]
     fn trailing_junk() {
         assert_eq!(pf("3.14abc"), 3.14_f64);
         assert_eq!(pf("1e10xyz"), 1e10_f64);
@@ -483,6 +487,82 @@ fn to_number<const BIGINT_CONVERTS: bool>(value: f64) -> f64 {
     number_coerce_non_plain::<BIGINT_CONVERTS>(value)
 }
 
+/// StringToNumber (ECMA-262 7.1.4.1.1).
+fn number_of_text(s: &str) -> f64 {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    // Non-decimal integer literals (ECMA-262 StrNumericLiteral
+    // → NonDecimalIntegerLiteral): `0x`/`0o`/`0b`,
+    // case-insensitive, with NO leading sign. A signed form
+    // like "-0xff" is not a NonDecimalIntegerLiteral and is
+    // not a StrDecimalLiteral either, so it must parse to NaN
+    // (Node agrees) — we therefore do NOT special-case "-0x".
+    let radix = match trimmed.as_bytes() {
+        [b'0', b'x' | b'X', ..] => Some(16),
+        [b'0', b'o' | b'O', ..] => Some(8),
+        [b'0', b'b' | b'B', ..] => Some(2),
+        _ => None,
+    };
+    if let Some(radix) = radix {
+        // Empty digits ("0x") or out-of-radix digits ("0b12")
+        // are errors → NaN, matching Node. ECMAScript's
+        // NonDecimalIntegerLiteral has no width limit, so a value
+        // above u64::MAX must round to the nearest f64 (like
+        // ToNumber), NOT become NaN. A naive `value*radix + digit`
+        // in f64 rounds at every step and mis-rounds past 2^53
+        // (e.g. 0x3fffffffffffff8); use a correctly-rounded
+        // (round-to-nearest-even) bit accumulation instead.
+        let digits = &trimmed[2..];
+        if digits.is_empty() {
+            return f64::NAN;
+        }
+        return parse_nondecimal_to_f64(digits.as_bytes(), radix);
+    }
+    // Rust's f64::from_str accepts `inf`/`infinity`/`INFINITY`
+    // case-insensitively, but ECMAScript StrNumericLiteral only
+    // accepts exactly `Infinity` (optionally signed). Reject any
+    // alphabetic body that isn't exactly `Infinity`.
+    let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    if body.eq_ignore_ascii_case("inf")
+        || (body.eq_ignore_ascii_case("infinity") && body != "Infinity")
+        || body.eq_ignore_ascii_case("nan")
+    {
+        return f64::NAN;
+    }
+    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// ToNumber of a value that is no object, Symbol or BigInt.
+pub(crate) fn number_of_primitive(value: f64) -> f64 {
+    let v = JSValue::from_bits(value.to_bits());
+    if v.is_number() {
+        value
+    } else if v.is_undefined() {
+        f64::NAN
+    } else if v.is_null() {
+        0.0
+    } else if v.is_bool() {
+        f64::from(u8::from(v.as_bool()))
+    } else {
+        let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+        match crate::string::str_bytes_from_jsvalue(value, &mut scratch) {
+            Some((data, len)) if !data.is_null() => {
+                // SAFETY: the view of a live string, read before any allocation.
+                let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+                std::str::from_utf8(bytes).map_or(f64::NAN, number_of_text)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// `parseInt(text)`.
+pub(crate) fn parse_int_of_text(text: &str) -> f64 {
+    parse_int_bytes(text.as_bytes(), || 0.0)
+}
+
 // Keep the primitive identity path free of the coercion body's callee-saved
 // registers and stack frame. The boxed path keeps the same ToPrimitive order
 // and rooting; its recursive coercions keep the caller's BigInt policy, so a
@@ -512,49 +592,7 @@ fn number_coerce_non_plain<const BIGINT_CONVERTS: bool>(value: f64) -> f64 {
             unsafe {
                 let bytes = std::slice::from_raw_parts(data, len as usize);
                 if let Ok(s) = std::str::from_utf8(bytes) {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        return 0.0;
-                    }
-                    // Non-decimal integer literals (ECMA-262 StrNumericLiteral
-                    // → NonDecimalIntegerLiteral): `0x`/`0o`/`0b`,
-                    // case-insensitive, with NO leading sign. A signed form
-                    // like "-0xff" is not a NonDecimalIntegerLiteral and is
-                    // not a StrDecimalLiteral either, so it must parse to NaN
-                    // (Node agrees) — we therefore do NOT special-case "-0x".
-                    let radix = match trimmed.as_bytes() {
-                        [b'0', b'x' | b'X', ..] => Some(16),
-                        [b'0', b'o' | b'O', ..] => Some(8),
-                        [b'0', b'b' | b'B', ..] => Some(2),
-                        _ => None,
-                    };
-                    if let Some(radix) = radix {
-                        // Empty digits ("0x") or out-of-radix digits ("0b12")
-                        // are errors → NaN, matching Node. ECMAScript's
-                        // NonDecimalIntegerLiteral has no width limit, so a value
-                        // above u64::MAX must round to the nearest f64 (like
-                        // ToNumber), NOT become NaN. A naive `value*radix + digit`
-                        // in f64 rounds at every step and mis-rounds past 2^53
-                        // (e.g. 0x3fffffffffffff8); use a correctly-rounded
-                        // (round-to-nearest-even) bit accumulation instead.
-                        let digits = &trimmed[2..];
-                        if digits.is_empty() {
-                            return f64::NAN;
-                        }
-                        return parse_nondecimal_to_f64(digits.as_bytes(), radix);
-                    }
-                    // Rust's f64::from_str accepts `inf`/`infinity`/`INFINITY`
-                    // case-insensitively, but ECMAScript StrNumericLiteral only
-                    // accepts exactly `Infinity` (optionally signed). Reject any
-                    // alphabetic body that isn't exactly `Infinity`.
-                    let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-                    if body.eq_ignore_ascii_case("inf")
-                        || (body.eq_ignore_ascii_case("infinity") && body != "Infinity")
-                        || body.eq_ignore_ascii_case("nan")
-                    {
-                        return f64::NAN;
-                    }
-                    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+                    number_of_text(s)
                 } else {
                     f64::NAN
                 }
@@ -567,7 +605,29 @@ fn number_coerce_non_plain<const BIGINT_CONVERTS: bool>(value: f64) -> f64 {
             crate::collection_iter::throw_type_error("Cannot convert a BigInt value to a number");
         }
         crate::bigint_hooks::js_bigint_to_f64(jsval.as_bigint_ptr())
-    } else if jsval.is_handle() {
+    } else if jsval.is_handle() || jsval.is_pointer() {
+        match crate::object_value_doors::object_door!(COERCE_NUMBER, object_to_number) {
+            Some(coerce) => coerce(value, BIGINT_CONVERTS),
+            None => f64::NAN,
+        }
+    } else {
+        // Already a number
+        value
+    }
+}
+
+/// ToNumber of a value that is not a primitive.
+pub(crate) fn object_to_number(value: f64, bigint_converts: bool) -> f64 {
+    if bigint_converts {
+        object_to_number_as::<true>(value)
+    } else {
+        object_to_number_as::<false>(value)
+    }
+}
+
+fn object_to_number_as<const BIGINT_CONVERTS: bool>(value: f64) -> f64 {
+    let jsval = JSValue::from_bits(value.to_bits());
+    if jsval.is_handle() {
         // HANDLE_TAG carries a native registry id, not a heap pointer. It is
         // still a JavaScript object and follows ToPrimitive/ToNumber, but
         // must never enter the pointer-only object-header paths below.
@@ -587,7 +647,7 @@ fn number_coerce_non_plain<const BIGINT_CONVERTS: bool>(value: f64) -> f64 {
                 crate::value::to_string_primitive::throw_cannot_convert_to_primitive()
             }
         }
-    } else if jsval.is_pointer() {
+    } else {
         // ECMA-262 ToNumber(Symbol) is a TypeError (§7.1.4). Symbols are
         // NaN-boxed with POINTER_TAG, so they would otherwise fall through to
         // the object/toPrimitive path below and stringify to "Symbol(...)" or
@@ -620,12 +680,12 @@ fn number_coerce_non_plain<const BIGINT_CONVERTS: bool>(value: f64) -> f64 {
         // first, with `this` = the typed array and abrupt completions
         // propagating (test262 ctors/object-arg/throws-setting-obj-*). With
         // no patch, fall through to the generic path (join + ToNumber).
-        if crate::typedarray_hook_slots::lookup_typed_array_kind(id as usize).is_some() {
-            if let Some(p) = unsafe {
+        if crate::typedarray_hook_slots::lookup_typed_array_kind(id as usize).is_some()
+            && let Some(p) = unsafe {
                 crate::typedarray_props::typed_array_own_to_primitive_number(id as usize, value)
-            } {
-                return to_number::<BIGINT_CONVERTS>(p);
             }
+        {
+            return to_number::<BIGINT_CONVERTS>(p);
         }
         // Object → consult [Symbol.toPrimitive]("number") first; if the
         // object has a custom toPrimitive method, recurse with the result.
@@ -665,9 +725,6 @@ fn number_coerce_non_plain<const BIGINT_CONVERTS: bool>(value: f64) -> f64 {
             return f64::NAN;
         }
         to_number::<BIGINT_CONVERTS>(crate::value::js_nanbox_string(str_ptr as i64))
-    } else {
-        // Already a number
-        value
     }
 }
 
@@ -719,7 +776,7 @@ pub extern "C" fn js_string_coerce(value: f64) -> *mut StringHeader {
             "0".to_string()
         } else {
             let str_ptr = crate::bigint_hooks::js_bigint_to_string(ptr);
-            return str_ptr as *mut StringHeader;
+            return str_ptr;
         }
     } else if jsval.is_reference() {
         // An object reference (heap object or native handle, #12540).

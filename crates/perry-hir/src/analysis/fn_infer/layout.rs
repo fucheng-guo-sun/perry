@@ -149,9 +149,9 @@ fn prefix(body: &[Stmt], parent: Option<&Layout>) -> Layout {
 fn class_layouts(m: &Module) -> HashMap<String, Layout> {
     let by_name: HashMap<&str, &Class> = m.classes.iter().map(|c| (c.name.as_str(), c)).collect();
     let mut out: HashMap<String, Layout> = HashMap::new();
-    fn layout_of<'a>(
+    fn layout_of(
         name: &str,
-        by_name: &HashMap<&str, &'a Class>,
+        by_name: &HashMap<&str, &Class>,
         out: &mut HashMap<String, Layout>,
         depth: usize,
     ) -> Option<Layout> {
@@ -171,8 +171,12 @@ fn class_layouts(m: &Module) -> HashMap<String, Layout> {
             return Some(l);
         }
         // Declared instance fields, computed or private members, and
-        // dynamic/native heritage have a layout this pass does not model.
-        if !c.fields.is_empty()
+        // dynamic/native heritage have a layout this pass does not model. A
+        // reservation is no declared field: the constructor's stores below
+        // make its key, in the order the prefix reads.
+        if c.fields
+            .iter()
+            .any(|f| f.origin != ClassFieldOrigin::ConstructorStore)
             || c.extends_expr.is_some()
             || c.native_extends.is_some()
             || !c.type_params.is_empty()
@@ -312,7 +316,7 @@ pub(super) fn infer_layouts(
                     let cands: Vec<&Layout> = family_layouts
                         .iter()
                         .copied()
-                        .filter(|l| l.keys.iter().any(|k| *k == key))
+                        .filter(|l| l.keys.contains(&key))
                         .collect();
                     if cands.is_empty() {
                         None

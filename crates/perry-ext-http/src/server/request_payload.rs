@@ -431,7 +431,7 @@ pub(crate) fn push_body(
                 super::turnloop_serve::callback_threw(id, super::turnloop_serve::BODY_THREW);
             }
             perry_ext_net::native_transport::uncaught(error.get());
-            unsafe { super::types::js_promise_run_microtasks() };
+            unsafe { super::types::js_promise_run_microtasks_await_loop() };
             return true;
         }
         // node's parser reaches JS once per callback (`kOnBody`, then
@@ -469,7 +469,7 @@ pub(crate) fn push_body(
     }
     let length = unsafe { perry_ffi::runtime_get(owner.get(), b"readableLength") };
     let limit = unsafe { perry_ffi::runtime_get(owner.get(), b"readableHighWaterMark") };
-    !(length >= limit)
+    length < limit || length.is_nan() || limit.is_nan()
 }
 /// The exchange is over (node's `resOnFinish` / `abortIncoming`): the signal
 /// aborts. The unread body was dumped by the response's finish
@@ -518,13 +518,17 @@ pub(crate) unsafe fn method(handle: i64, name: &str, args: &[f64]) -> Option<f64
                 }
                 Some(undef)
             }
-            // `setTimeout(msecs, cb)`: the socket's, then `this`.
+            // `setTimeout(msecs, cb)`: `cb` hears the request's `'timeout'`.
             "setTimeout" => {
+                let a = roots.root_nanbox(args.first().copied().unwrap_or(undef));
+                let b = roots.root_nanbox(args.get(1).copied().unwrap_or(undef));
+                if truthy(b.get()) {
+                    let event = roots.root_nanbox(string_value("timeout"));
+                    perry_ffi::runtime_call(owner.get(), b"on", &[event.get(), b.get()]);
+                }
                 let socket = roots.root_nanbox(perry_ffi::runtime_get(owner.get(), b"socket"));
                 if JsValue::from_bits(socket.get().to_bits()).is_pointer() {
-                    let a = roots.root_nanbox(args.first().copied().unwrap_or(undef));
-                    let b = roots.root_nanbox(args.get(1).copied().unwrap_or(undef));
-                    perry_ffi::runtime_call(socket.get(), b"setTimeout", &[a.get(), b.get()]);
+                    perry_ffi::runtime_call(socket.get(), b"setTimeout", &[a.get()]);
                 }
                 Some(owner.get())
             }
@@ -547,7 +551,7 @@ pub(crate) fn get_str(handle: i64, name: &'static [u8]) -> Option<*mut perry_ffi
     let v = get(handle, name)?;
     let js = JsValue::from_bits(v.to_bits());
     if js.is_string() {
-        return Some(js.as_string_ptr() as *mut perry_ffi::StringHeader);
+        return Some(js.as_string_ptr());
     }
     let text = super::types::jsvalue_to_owned_string(v).unwrap_or_default();
     Some(perry_ffi::alloc_string(&text).as_raw())

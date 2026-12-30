@@ -68,6 +68,7 @@
 mod bounded_counter;
 pub(crate) mod numeric_callbacks;
 
+use crate::stmt::loops::counter_bound::CountedLoop;
 use std::collections::{BTreeSet, HashSet};
 
 use anyhow::Result;
@@ -79,14 +80,6 @@ use crate::types::I1;
 
 /// Expression nodes beyond which the clone's code size is not worth it.
 const MAX_LOOP_NODES: usize = 4000;
-
-/// `PERRY_NUMBER_LOCAL_LOOP=0` keeps every loop on the ordinary lowering.
-fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_NUMBER_LOCAL_LOOP").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
 
 fn trace(what: &str) {
     use std::sync::OnceLock;
@@ -139,16 +132,15 @@ impl<'a> LoopFacts<'a> {
             Stmt::Let {
                 id, init, mutable, ..
             } => {
-                if !mutable {
-                    if let Some(
+                if !mutable
+                    && let Some(
                         init @ (Expr::IndexGet { .. }
                         | Expr::RegionOut { .. }
                         | Expr::Uint8ArrayGet { .. }
                         | Expr::BufferIndexGet { .. }),
                     ) = init
-                    {
-                        self.byte_results.push((*id, init));
-                    }
+                {
+                    self.byte_results.push((*id, init));
                 }
                 self.declared.insert(*id);
                 init.as_ref().is_none_or(|init| self.walk_expr(ctx, init))
@@ -389,14 +381,13 @@ fn admit_string_receivers(
         |e: &Expr| string_receiver_call(e).is_some_and(|(r, _)| receivers.contains(&r));
     // Read-only operand locals the function scope does not prove Numbers.
     for operand in &facts.number_operands {
-        if let Expr::LocalGet(id) = operand {
-            if !numbers.contains(id)
-                && plain(id)
-                && numeric_callbacks::plain_local(ctx, *id)
-                && !crate::type_analysis::is_numeric_expr(ctx, operand)
-            {
-                inputs.insert(*id);
-            }
+        if let Expr::LocalGet(id) = operand
+            && !numbers.contains(id)
+            && plain(id)
+            && numeric_callbacks::plain_local(ctx, *id)
+            && !crate::type_analysis::is_numeric_expr(ctx, operand)
+        {
+            inputs.insert(*id);
         }
     }
     let assumed: BTreeSet<u32> = numbers.union(inputs).copied().collect();
@@ -472,6 +463,15 @@ fn produces_number(ctx: &FnCtx<'_>, expr: &Expr, numbers: &BTreeSet<u32>) -> boo
     }
 }
 
+type AdmittedLocals = (
+    Vec<u32>,
+    Vec<u32>,
+    Vec<numeric_callbacks::Plan>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+);
+
 /// The admitted locals, or `None` when the loop is not this tier's.
 fn match_number_locals(
     ctx: &FnCtx<'_>,
@@ -479,14 +479,7 @@ fn match_number_locals(
     condition: Option<&Expr>,
     update: Option<&Expr>,
     body: &[Stmt],
-) -> Option<(
-    Vec<u32>,
-    Vec<u32>,
-    Vec<numeric_callbacks::Plan>,
-    Vec<u32>,
-    Vec<u32>,
-    Vec<u32>,
-)> {
+) -> Option<AdmittedLocals> {
     if !ctx.pending_labels.is_empty() || ctx.try_depth != 0 || ctx.is_async_fn {
         return None;
     }
@@ -614,9 +607,6 @@ pub(super) fn lower(
     update: Option<&Expr>,
     body: &[Stmt],
 ) -> Result<bool> {
-    if !enabled() {
-        return Ok(false);
-    }
     let Some((
         numbers,
         byte_receivers,
@@ -677,11 +667,13 @@ pub(super) fn lower(
     let int_guard = if let Some(plan) = &int_plan {
         let guard = super::loops::emit_guarded_i32_bound(
             ctx,
-            plan.counter,
-            plan.bound,
-            perry_hir::CompareOp::Lt,
-            update,
-            body,
+            CountedLoop {
+                counter_id: plan.counter,
+                bound_id: plan.bound,
+                op: perry_hir::CompareOp::Lt,
+                update,
+                body,
+            },
             "for.number_locals",
             Some(plan.extra_increments),
         )

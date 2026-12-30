@@ -248,14 +248,18 @@ extern "C" fn collecting_write(
     undefined()
 }
 
-/// The pipeline completion callback: counts calls and records its error.
+/// A completion callback: counts calls. Without an error node passes
+/// `undefined` from a pipeline and `null` from `end`.
 extern "C" fn counting_callback(
     _closure: *const ClosureHeader,
     _this: crate::closure::JsThis,
     err: f64,
 ) -> f64 {
     CALLS.with(|count| count.set(count.get() + 1));
-    assert_eq!(err.to_bits(), TAG_UNDEFINED, "pipeline must not fail");
+    assert!(
+        matches!(err.to_bits(), TAG_UNDEFINED | TAG_NULL),
+        "must not fail"
+    );
     undefined()
 }
 
@@ -516,7 +520,7 @@ fn buffered_readable<'s>(
         let _ = push_chunk(stream.get_nanbox_f64(), value);
     }
     let buffered = readable_hidden_chunks(stream.get_nanbox_f64()).expect("buffered chunks");
-    let copy = rooted_values(&scope, &[]);
+    let copy = rooted_values(scope, &[]);
     for value in array_values(buffered) {
         rooted_array_push_for_tests(&copy, f64::from_bits(value));
     }

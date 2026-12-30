@@ -5,6 +5,7 @@
 
 use perry_ui::callback::Callback;
 use perry_ui::js;
+use perry_ui::style::TextRun;
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 
@@ -101,9 +102,8 @@ pub struct NodeData {
     /// Issue #710 — AttributedText runs (text + per-run attrs). Empty for
     /// plain Text nodes; populated by `attributedTextAppend`. SwiftUI host
     /// renders by concatenating `Text(run).bold().italic().underline()
-    /// .foregroundColor(...)` per entry. Each tuple is
-    /// `(text, bold, italic, underline, font_size, r, g, b, a)`.
-    pub attributed_runs: Vec<(CString, bool, bool, bool, f64, f64, f64, f64, f64)>,
+    /// .foregroundColor(...)` per entry.
+    pub attributed_runs: Vec<(CString, TextRun)>,
     // MapView widget (issue #517). Center + lat/lon span (degrees) + map
     // type (0=standard, 1=satellite, 2=hybrid) + pin annotations. SwiftUI
     // host renders via `Map(coordinateRegion:annotationItems:)` (watchOS
@@ -171,11 +171,11 @@ impl NodeData {
 
 thread_local! {
     /// All nodes, indexed by handle-1
-    static NODES: RefCell<Vec<NodeData>> = RefCell::new(Vec::new());
+    static NODES: RefCell<Vec<NodeData>> = const { RefCell::new(Vec::new()) };
     /// Handle of the root widget
-    static ROOT_NODE: Cell<i64> = Cell::new(0);
+    static ROOT_NODE: Cell<i64> = const { Cell::new(0) };
     /// Incremented on any tree mutation to signal SwiftUI to re-render
-    static TREE_VERSION: Cell<u64> = Cell::new(0);
+    static TREE_VERSION: Cell<u64> = const { Cell::new(0) };
 }
 
 fn bump_version() {
@@ -289,10 +289,10 @@ pub extern "C" fn perry_watchos_node_text(id: i64) -> *const std::ffi::c_char {
     NODES.with(|n| {
         let nodes = n.borrow();
         let idx = (id - 1) as usize;
-        if let Some(node) = nodes.get(idx) {
-            if let Some(ref text) = node.text {
-                return text.as_ptr();
-            }
+        if let Some(node) = nodes.get(idx)
+            && let Some(ref text) = node.text
+        {
+            return text.as_ptr();
         }
         std::ptr::null()
     })
@@ -459,10 +459,10 @@ pub extern "C" fn perry_watchos_node_picker_item(id: i64, index: i32) -> *const 
     NODES.with(|n| {
         let nodes = n.borrow();
         let idx = (id - 1) as usize;
-        if let Some(node) = nodes.get(idx) {
-            if let Some(item) = node.picker_items.get(index as usize) {
-                return item.as_ptr();
-            }
+        if let Some(node) = nodes.get(idx)
+            && let Some(item) = node.picker_items.get(index as usize)
+        {
+            return item.as_ptr();
         }
         std::ptr::null()
     })
@@ -660,7 +660,7 @@ pub extern "C" fn perry_watchos_node_attr_run_text(id: i64, idx: i32) -> *const 
     with_node(id, |n| {
         n.attributed_runs
             .get(idx as usize)
-            .map(|r| r.0.as_ptr())
+            .map(|(text, _)| text.as_ptr())
             .unwrap_or(std::ptr::null())
     })
     .unwrap_or(std::ptr::null())
@@ -671,7 +671,7 @@ pub extern "C" fn perry_watchos_node_attr_run_bold(id: i64, idx: i32) -> bool {
     with_node(id, |n| {
         n.attributed_runs
             .get(idx as usize)
-            .map(|r| r.1)
+            .map(|(_, run)| run.bold)
             .unwrap_or(false)
     })
     .unwrap_or(false)
@@ -682,7 +682,7 @@ pub extern "C" fn perry_watchos_node_attr_run_italic(id: i64, idx: i32) -> bool 
     with_node(id, |n| {
         n.attributed_runs
             .get(idx as usize)
-            .map(|r| r.2)
+            .map(|(_, run)| run.italic)
             .unwrap_or(false)
     })
     .unwrap_or(false)
@@ -693,7 +693,7 @@ pub extern "C" fn perry_watchos_node_attr_run_underline(id: i64, idx: i32) -> bo
     with_node(id, |n| {
         n.attributed_runs
             .get(idx as usize)
-            .map(|r| r.3)
+            .map(|(_, run)| run.underline)
             .unwrap_or(false)
     })
     .unwrap_or(false)
@@ -704,7 +704,7 @@ pub extern "C" fn perry_watchos_node_attr_run_font_size(id: i64, idx: i32) -> f6
     with_node(id, |n| {
         n.attributed_runs
             .get(idx as usize)
-            .map(|r| r.4)
+            .map(|(_, run)| run.font_size)
             .unwrap_or(0.0)
     })
     .unwrap_or(0.0)
@@ -717,13 +717,7 @@ pub extern "C" fn perry_watchos_node_attr_run_color(id: i64, idx: i32, component
     with_node(id, |n| {
         n.attributed_runs
             .get(idx as usize)
-            .map(|r| match component {
-                0 => r.5,
-                1 => r.6,
-                2 => r.7,
-                3 => r.8,
-                _ => 0.0,
-            })
+            .and_then(|(_, run)| run.color.get(component as usize).copied())
             .unwrap_or(0.0)
     })
     .unwrap_or(0.0)
@@ -734,10 +728,10 @@ pub extern "C" fn perry_watchos_node_map_pin_title(id: i64, idx: i32) -> *const 
     NODES.with(|n| {
         let nodes = n.borrow();
         let node_idx = (id - 1) as usize;
-        if let Some(node) = nodes.get(node_idx) {
-            if let Some((_, _, title)) = node.map_pins.get(idx as usize) {
-                return title.as_ptr();
-            }
+        if let Some(node) = nodes.get(node_idx)
+            && let Some((_, _, title)) = node.map_pins.get(idx as usize)
+        {
+            return title.as_ptr();
         }
         std::ptr::null()
     })

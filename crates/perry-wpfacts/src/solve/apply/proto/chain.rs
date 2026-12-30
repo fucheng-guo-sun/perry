@@ -128,7 +128,7 @@ impl Model {
                         // as its dispatch does (`Model::native_frame`).
                         let native = builtins::proto_native(self, q, key);
                         self.with_native(call, |m, call| {
-                            m.native_frame(call, native, Some(q), |m| {
+                            m.native_frame(call, native, |m| {
                                 builtins::proto_method(m, q, origin, key, call)
                             })
                         });
@@ -137,10 +137,10 @@ impl Model {
             }
             Cons::StoreTopProto { origin, src } => {
                 if toks.contains(&TOP) {
-                    if let Some(d) = &mut self.diagnostic {
-                        if let Some(pn) = d.cause_node {
-                            d.store_top.entry(src).or_insert(pn);
-                        }
+                    if let Some(d) = &mut self.diagnostic
+                        && let Some(pn) = d.cause_node
+                    {
+                        d.store_top.entry(src).or_insert(pn);
                     }
                     let r = self.reason("store through an unknown prototype chain");
                     self.sink_node(src, r);

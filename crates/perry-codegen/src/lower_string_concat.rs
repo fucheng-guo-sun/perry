@@ -1,7 +1,7 @@
 //! String CONCATENATION and self-append lowering.
 //!
 //! Split out of `lower_string_method.rs` (#7615 slice 8). That file was 1,957
-//! lines against `scripts/check_file_size.sh`'s 2,000-line cap, and the Layer 1
+//! lines against `scripts/check/check_file_size.sh`'s 2,000-line cap, and the Layer 1
 //! rooting migration has to add closure scopes to five of the functions here —
 //! `with_operands_rooted` and `with_rooted_accumulator` both re-indent the body
 //! they own, which is line growth on a file with 43 lines of headroom.
@@ -19,7 +19,7 @@ use crate::expr::{
     FnCtx, current_closure_ptr_value, emit_root_nanbox_store_on_block, lower_expr,
     nanbox_string_inline, operand_keeps_string, unbox_str_handle,
 };
-use crate::type_analysis::is_string_expr;
+use crate::type_analysis::{reads_as_string, string_value_is_runtime_guaranteed};
 use crate::types::{DOUBLE, I1, I32, I64};
 
 use crate::rooting::{
@@ -363,10 +363,10 @@ pub(crate) fn str_operand_handle_tag_dispatched(
     use crate::nanbox::POINTER_MASK_I64;
     // A literal: the pool's heap string of its text, whose value may be its
     // inline string (the same text). One load, no call.
-    if let Expr::String(s) = object {
-        if crate::expr::short_string::canonical_literal(s).is_some() {
-            return crate::expr::short_string::literal_pool_handle(ctx, s);
-        }
+    if let Expr::String(s) = object
+        && crate::expr::short_string::canonical_literal(s).is_some()
+    {
+        return crate::expr::short_string::literal_pool_handle(ctx, s);
     }
     if crate::expr::static_string_lowering_enabled() && proven_heap_string_operand(ctx, object) {
         let bits = ctx.block().bitcast_double_to_i64(recv_box);
@@ -425,7 +425,7 @@ pub(crate) fn str_operand_handle_tag_dispatched(
 /// - **both strings, SSO involved**: `js_string_concat_box(box, box)` —
 ///   SSO-aware pairwise concat, assembles ≤5-byte ASCII results inline and
 ///   never mutates in place. No per-op heap materialization of SSO bits
-///   (RFC §4 "short-string values stay by-value").
+///   (`internals/representation.md` §14).
 /// - **anything else** (a lying `string` annotation):
 ///   `js_dynamic_string_or_number_add`, without any prior ToString coercion.
 fn lower_tag_dispatched_str_self_append(
@@ -439,7 +439,7 @@ fn lower_tag_dispatched_str_self_append(
         SHORT_STRING_TAG_TOP16_I64 as TAG_SSO_STR, STRING_TAG_TOP16_I64 as TAG_HEAP_STR,
     };
 
-    if !is_string_expr(ctx, rhs) {
+    if !reads_as_string(ctx, rhs) {
         // Snapshot lhs before evaluating rhs, as compound assignment requires.
         // Test the destination tag (and the rhs object-pointer tag) before any
         // ToString call. A pointer rhs needs Add's default-hint ToPrimitive, so
@@ -522,7 +522,8 @@ fn lower_tag_dispatched_str_self_append(
         });
     }
 
-    // Proven-string rhs. Compound assignment still snapshots lhs before rhs;
+    // A string rhs, proven or only declared: its tag is tested below.
+    // Compound assignment still snapshots lhs before rhs;
     // a collecting rhs therefore gets a temporary root for that old value.
     //
     // Arm layout — the load-bearing property is that a HEAP destination
@@ -532,7 +533,7 @@ fn lower_tag_dispatched_str_self_append(
     // the whole accumulator every time a ≤5-byte part arrives — O(n²).
     //
     //   dest heap, rhs heap  → append(h, h)                 (hot, no calls)
-    //   dest heap, rhs SSO   → unified(rhs), append(h, h)   (still in-place)
+    //   dest heap, rhs SSO   → append_short(h, bits)        (still in-place)
     //   dest heap, rhs lie   → dynamic `+`                  (cold)
     //   dest other           → js_string_concat_box          (SSO-aware and
     //                          total: lies delegate to dynamic `+`)
@@ -593,24 +594,21 @@ fn lower_tag_dispatched_str_self_append(
         ctx.block().cond_br(&r_sso, &rsso_label, &dynamic_label);
 
         ctx.current_block = rsso_idx;
-        let r_handle = unbox_str_handle(ctx.block(), &rhs_box);
-        let lhs_after_materialize = if protect_lhs {
-            group.reread_emitted(ctx, lhs_root)
-        } else {
-            target.load(ctx)?
-        };
-        let bits_d_after = ctx.block().bitcast_double_to_i64(&lhs_after_materialize);
-        let h_d_after = ctx.block().and(I64, &bits_d_after, POINTER_MASK_I64);
+        let h_d = ctx.block().and(I64, &bits_d, POINTER_MASK_I64);
         let h_sso = ctx.block().call(
             I64,
-            "js_string_append_known_heap",
-            &[(I64, &h_d_after), (I64, &r_handle)],
+            "js_string_append_short",
+            &[(I64, &h_d), (I64, &bits_r)],
         );
         let box_sso = nanbox_string_inline(ctx.block(), &h_sso);
         let rsso_pred = ctx.block().label.clone();
         ctx.block().br(&merge_label);
 
         ctx.current_block = dynamic_idx;
+        // The conversion of an object can run code that appends to `s`.
+        if !string_value_is_runtime_guaranteed(ctx, rhs) {
+            crate::expr::emit_string_addref_if_heap_string(ctx, &lhs_box);
+        }
         let box_dynamic = ctx.block().call(
             DOUBLE,
             "js_dynamic_string_or_number_add",
@@ -686,7 +684,6 @@ pub(crate) fn lower_string_coerce_concat(
 /// indentation — and so the ONE place that still needs a nested scope (the
 /// both-non-string fallback, whose left coercion has to survive the right
 /// coercion) reads as the exception it is.
-#[allow(clippy::too_many_arguments)]
 fn coerce_concat_body(
     ctx: &mut FnCtx<'_>,
     left: &Expr,
@@ -747,20 +744,21 @@ fn coerce_concat_body(
         // and UTF-16 length go to the runtime as constants, so the call skips
         // the prefix validation, ASCII scan and header reads (JST slice 3).
         // Same answers and the same memo consultation as the fused call below.
-        if let Expr::String(prefix) = left {
-            if !prefix.is_empty() && prefix.is_ascii() && prefix.len() < (1 << 31) {
-                if let Some(literal) = chain_literal_part(ctx, left) {
-                    return Ok(ctx.block().call(
-                        DOUBLE,
-                        "js_string_concat_lit_value_box",
-                        &[
-                            (I64, &literal_address_operand(&literal)),
-                            (I64, &literal_value_meta_operand(&literal)),
-                            (DOUBLE, r_box),
-                        ],
-                    ));
-                }
-            }
+        if let Expr::String(prefix) = left
+            && !prefix.is_empty()
+            && prefix.is_ascii()
+            && prefix.len() < (1 << 31)
+            && let Some(literal) = chain_literal_part(ctx, left)
+        {
+            return Ok(ctx.block().call(
+                DOUBLE,
+                "js_string_concat_lit_value_box",
+                &[
+                    (I64, &literal_address_operand(&literal)),
+                    (I64, &literal_value_meta_operand(&literal)),
+                    (DOUBLE, r_box),
+                ],
+            ));
         }
         // Issue #214: SSO-safe unbox; repsel Phase 3a: inline `bitcast+and`
         // for proven-heap operands (string literals — the `"user_" + i`
@@ -1248,11 +1246,11 @@ pub(crate) fn lower_string_concat_chain(ctx: &mut FnCtx<'_>, parts: &[&Expr]) ->
                             emit_symbol_check_tested(ctx, &value);
                         }
                     }
-                } else if i > 1 {
-                    if let (true, Some(root)) = (may_be_symbol[i], converted[i]) {
-                        let value = group.reread_emitted(ctx, root);
-                        emit_symbol_check_tested(ctx, &value);
-                    }
+                } else if i > 1
+                    && let (true, Some(root)) = (may_be_symbol[i], converted[i])
+                {
+                    let value = group.reread_emitted(ctx, root);
+                    emit_symbol_check_tested(ctx, &value);
                 }
             }
             let mut lowered = Vec::with_capacity(parts.len());

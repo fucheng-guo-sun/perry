@@ -1,6 +1,7 @@
 //! Public entry points and barrier classification for the `Ptr<Shape>` proof.
 
 use super::*;
+use crate::collectors::ptr_shape::ShapeInputs;
 
 pub(crate) use perry_hir::expr_is_shape_barrier;
 
@@ -17,32 +18,24 @@ pub(crate) fn collect_shape_proven_ptr_locals(
 ) -> HashMap<u32, PtrShapeLocal> {
     collect_shape_proven_ptr_locals_and_element_fields(
         stmts,
-        boxed_vars,
-        module_globals,
-        classes,
-        module_dispatch,
-        not_bigint_locals,
-        element_facts,
-        &HashSet::new(),
+        ShapeInputs {
+            boxed_vars,
+            module_globals,
+            classes,
+            module_dispatch,
+            not_bigint_locals,
+            element_facts,
+            numeric_param_seeds: &HashSet::new(),
+        },
     )
     .exact
 }
 
 /// Collect pointer-local facts plus group-wide numeric layouts of proven
 /// element arrays, including arrays read only as `A[i].field`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_shape_proven_ptr_locals_and_element_fields(
     stmts: &[Stmt],
-    boxed_vars: &HashSet<u32>,
-    module_globals: &HashMap<u32, String>,
-    classes: &HashMap<String, &Class>,
-    module_dispatch: &ModuleDispatchFacts,
-    not_bigint_locals: &HashSet<u32>,
-    element_facts: &ElementShapeFacts,
-    numeric_param_seeds: &HashSet<u32>,
-) -> ShapeProof {
-    collect_shape_proven_ptr_locals_impl(
-        stmts,
+    ShapeInputs {
         boxed_vars,
         module_globals,
         classes,
@@ -50,6 +43,19 @@ pub(crate) fn collect_shape_proven_ptr_locals_and_element_fields(
         not_bigint_locals,
         element_facts,
         numeric_param_seeds,
+    }: ShapeInputs<'_>,
+) -> ShapeProof {
+    collect_shape_proven_ptr_locals_impl(
+        stmts,
+        ShapeInputs {
+            boxed_vars,
+            module_globals,
+            classes,
+            module_dispatch,
+            not_bigint_locals,
+            element_facts,
+            numeric_param_seeds,
+        },
         CollectionPurpose::UnguardedRepresentation,
     )
 }
@@ -61,22 +67,9 @@ pub(crate) fn collect_shape_proven_ptr_locals_and_element_fields(
 /// path to the object, and the emitted route still revalidates the live class
 /// and ShapeId, so the belt-and-braces module kill is redundant here — but the
 /// runtime guard is NOT, and the consumer must keep it.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_guarded_argument_route_locals(
     stmts: &[Stmt],
-    boxed_vars: &HashSet<u32>,
-    module_globals: &HashMap<u32, String>,
-    classes: &HashMap<String, &Class>,
-    module_dispatch: &ModuleDispatchFacts,
-    not_bigint_locals: &HashSet<u32>,
-    element_facts: &ElementShapeFacts,
-    numeric_param_seeds: &HashSet<u32>,
-) -> HashMap<u32, PtrShapeLocal> {
-    // This second pass is a proof query, not a guard-free representation
-    // selection. Suppress report rows for the broader optimization.
-    let _quiet = report::SuppressScope::new();
-    let mut facts = collect_shape_proven_ptr_locals_impl(
-        stmts,
+    ShapeInputs {
         boxed_vars,
         module_globals,
         classes,
@@ -84,6 +77,22 @@ pub(crate) fn collect_guarded_argument_route_locals(
         not_bigint_locals,
         element_facts,
         numeric_param_seeds,
+    }: ShapeInputs<'_>,
+) -> HashMap<u32, PtrShapeLocal> {
+    // This second pass is a proof query, not a guard-free representation
+    // selection. Suppress report rows for the broader optimization.
+    let _quiet = report::SuppressScope::new();
+    let mut facts = collect_shape_proven_ptr_locals_impl(
+        stmts,
+        ShapeInputs {
+            boxed_vars,
+            module_globals,
+            classes,
+            module_dispatch,
+            not_bigint_locals,
+            element_facts,
+            numeric_param_seeds,
+        },
         CollectionPurpose::GuardedArgumentRoute,
     )
     .exact;

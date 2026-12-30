@@ -15,8 +15,8 @@
 //    `root_reload.rs` (#7280), a front-end pass that re-materialises a value
 //    derived from a shadow-slot or handle-global load below any collection
 //    point it cannot dominate. It runs before either root lowering sees the
-//    IR, so it protects the shadow (`PERRY_RS4GC=0`) and native
-//    (`PERRY_RS4GC=1`, default) backends identically.
+//    IR, so it protects the shadow and native
+//    (default) backends identically.
 //  * `object` a compound receiver — a class-field READ, `this.target.x = …`
 //    (`Runner.run` below) — `root_reload` cannot help because the receiver is
 //    the `phi` result of a class-field GET, not a direct root-slot load. #7640
@@ -32,7 +32,7 @@
 // asserts the stored values are never stale. The direct arms pin the existing
 // zero-cost repair; `Runner.run` pins the explicit compound-receiver repair.
 //
-// Verified directly against `scripts/gc_root_dominance_check.py` on this
+// Verified directly against `scripts/gc/gc_root_dominance_check.py` on this
 // exact shape (both `--stale-registers` and `--statepoints`, both lowerings):
 // zero hazards. See changelog.d/ for the full note.
 

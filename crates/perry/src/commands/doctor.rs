@@ -11,21 +11,16 @@ use crate::update_checker;
 
 #[derive(Args, Debug)]
 pub struct DoctorArgs {
-    /// Run checks silently and only report failures
+    /// Show only the checks that fail
     #[arg(long)]
     pub quiet: bool,
 
-    /// #849: print queued opt-in compatibility reports (the redacted
-    /// payloads that would be sent on next compile) and exit. Lets
-    /// users inspect what compat telemetry would look like before
-    /// opting in.
-    #[arg(long)]
+    /// Show the compatibility reports that wait to be sent
+    #[arg(long, help_heading = "Compatibility reports")]
     pub show_pending_reports: bool,
 
-    /// #849: clear the local 30-day dedup cache at
-    /// `~/.perry/.report-cache`. Next time a previously-suppressed
-    /// gap fires, it'll be reported again.
-    #[arg(long)]
+    /// Forget which problems were already reported
+    #[arg(long, help_heading = "Compatibility reports")]
     pub clear_report_cache: bool,
 }
 
@@ -68,7 +63,40 @@ fn check_perry_version() -> CheckResult {
     }
 }
 
+// `--format json` prints these texts, so they are stable; `for_text` words them
+// for a person.
 const CLANG_CHECK: &str = "clang (Windows --embed, PERRY_LLVM_INPROCESS=0)";
+const RUNTIME_CHECK: &str = "runtime library";
+const COMPAT_CHECK: &str = "compatibility reports (#849)";
+const NO_UPDATE_INFO: &str = "no cached info (run `perry update --check-only`)";
+
+/// The name and details of a check for the text output, `None` for a line that
+/// only helps who works on Perry. `-v` prints every check as it is.
+fn for_text(check: &CheckResult, verbose: bool) -> Option<(&str, &str)> {
+    let details = check.details.as_deref().unwrap_or_default();
+    if verbose {
+        return Some((&check.name, details));
+    }
+    match (check.name.as_str(), &check.status) {
+        (COMPAT_CHECK, _) => None,
+        (CLANG_CHECK, _) if perry_codegen::linker::host_clang_emits_objects() => {
+            Some(("clang", details))
+        }
+        (CLANG_CHECK, _) => Some(("clang (only needed for --embed on Windows)", details)),
+        (RUNTIME_CHECK, CheckStatus::Warning) => {
+            Some((RUNTIME_CHECK, "not found; install Perry again"))
+        }
+        (RUNTIME_CHECK, CheckStatus::Error) => Some((
+            RUNTIME_CHECK,
+            "belongs to another version of Perry; install Perry again",
+        )),
+        _ if details == NO_UPDATE_INFO => Some((
+            &check.name,
+            "not checked yet; run `perry update --check-only`",
+        )),
+        _ => Some((&check.name, details)),
+    }
+}
 
 /// An unusable host clang fails every compile on the external backend, and
 /// only Windows `--embed` on the bundled LLVM.
@@ -113,22 +141,22 @@ fn classify_clang(
         .and_then(|output| output.lines().next())
         .unwrap_or("unknown clang version");
     let major = version_output.and_then(perry_codegen::linker::parse_clang_major_version);
-    if let Some(major) = major {
-        if major < perry_codegen::linker::MINIMUM_CLANG_MAJOR {
-            return CheckResult {
-                name: CLANG_CHECK.to_string(),
-                status: unusable_clang(external_backend),
-                details: Some(format!(
-                    "{} at {} is too old ({} < {}); install clang-{}+ or set \
+    if let Some(major) = major
+        && major < perry_codegen::linker::MINIMUM_CLANG_MAJOR
+    {
+        return CheckResult {
+            name: CLANG_CHECK.to_string(),
+            status: unusable_clang(external_backend),
+            details: Some(format!(
+                "{} at {} is too old ({} < {}); install clang-{}+ or set \
                      PERRY_LLVM_CLANG to a supported binary",
-                    version,
-                    path.display(),
-                    major,
-                    perry_codegen::linker::MINIMUM_CLANG_MAJOR,
-                    perry_codegen::linker::MINIMUM_CLANG_MAJOR,
-                )),
-            };
-        }
+                version,
+                path.display(),
+                major,
+                perry_codegen::linker::MINIMUM_CLANG_MAJOR,
+                perry_codegen::linker::MINIMUM_CLANG_MAJOR,
+            )),
+        };
     }
     if major.is_none() {
         return CheckResult {
@@ -154,14 +182,10 @@ fn find_xwin_sysroot() -> Option<PathBuf> {
         .ok()
         .map(PathBuf::from);
     let default = dirs::data_local_dir().map(|p| p.join("perry").join("windows-sdk"));
-    for candidate in [explicit, default].into_iter().flatten() {
-        if candidate.join("crt").join("lib").join("x86_64").exists()
-            || candidate.join("crt").join("lib").join("x64").exists()
-        {
-            return Some(candidate);
-        }
-    }
-    None
+    [explicit, default].into_iter().flatten().find(|candidate| {
+        let lib = candidate.join("crt").join("lib");
+        lib.join("x86_64").exists() || lib.join("x64").exists()
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -198,23 +222,22 @@ fn check_system_linker() -> CheckResult {
         let mut linker = PathBuf::from("link.exe");
         let vswhere =
             PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
-        if vswhere.exists() {
-            if let Ok(output) = Command::new(&vswhere)
+        if vswhere.exists()
+            && let Ok(output) = Command::new(&vswhere)
                 .args(msvc_vswhere_installation_path_args())
                 .output()
-            {
-                let install_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !install_path.is_empty() {
-                    let msvc_dir = PathBuf::from(&install_path).join(r"VC\Tools\MSVC");
-                    if let Ok(entries) = std::fs::read_dir(&msvc_dir) {
-                        let mut versions: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-                        versions.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-                        for entry in versions {
-                            let link = entry.path().join(r"bin\Hostx64\x64\link.exe");
-                            if link.exists() {
-                                linker = link;
-                                break;
-                            }
+        {
+            let install_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !install_path.is_empty() {
+                let msvc_dir = PathBuf::from(&install_path).join(r"VC\Tools\MSVC");
+                if let Ok(entries) = std::fs::read_dir(&msvc_dir) {
+                    let mut versions: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+                    versions.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
+                    for entry in versions {
+                        let link = entry.path().join(r"bin\Hostx64\x64\link.exe");
+                        if link.exists() {
+                            linker = link;
+                            break;
                         }
                     }
                 }
@@ -292,7 +315,7 @@ fn check_runtime_library() -> CheckResult {
         let library_status = crate::commands::compile::runtime_library_status(&path);
         return match &library_status {
             crate::commands::compile::RuntimeLibraryStatus::Compatible(_) => CheckResult {
-                name: "runtime library".to_string(),
+                name: RUNTIME_CHECK.to_string(),
                 status: CheckStatus::Ok,
                 details: Some(crate::commands::compile::runtime_library_diagnostic(
                     &path,
@@ -300,7 +323,7 @@ fn check_runtime_library() -> CheckResult {
                 )),
             },
             _ => CheckResult {
-                name: "runtime library".to_string(),
+                name: RUNTIME_CHECK.to_string(),
                 status: CheckStatus::Error,
                 details: Some(crate::commands::compile::runtime_library_diagnostic(
                     &path,
@@ -310,7 +333,7 @@ fn check_runtime_library() -> CheckResult {
         };
     }
     CheckResult {
-        name: "runtime library".to_string(),
+        name: RUNTIME_CHECK.to_string(),
         status: CheckStatus::Warning,
         details: Some("not found - run: cargo build --release -p perry-runtime-static".to_string()),
     }
@@ -356,7 +379,7 @@ fn check_update_available() -> CheckResult {
         update_checker::UpdateStatus::CheckFailed => CheckResult {
             name: "update status".to_string(),
             status: CheckStatus::Ok,
-            details: Some("no cached info (run `perry update --check-only`)".to_string()),
+            details: Some(NO_UPDATE_INFO.to_string()),
         },
     }
 }
@@ -378,7 +401,7 @@ fn check_compat_reports() -> CheckResult {
         if cache_exists { "present" } else { "empty" },
     );
     CheckResult {
-        name: "compatibility reports (#849)".to_string(),
+        name: COMPAT_CHECK.to_string(),
         status: CheckStatus::Ok,
         details: Some(details),
     }
@@ -401,17 +424,17 @@ fn check_project_config() -> CheckResult {
     }
 }
 
-pub fn run(args: DoctorArgs, format: OutputFormat, use_color: bool) -> Result<()> {
+pub fn run(args: DoctorArgs, format: OutputFormat, use_color: bool, verbose: u8) -> Result<()> {
     // #849: fast-paths that don't need the full environment-checks rundown.
     if args.clear_report_cache {
         let cleared = crate::compat_reports::clear_cache();
         if cleared {
             println!(
-                "Cleared compatibility-report dedup cache at {}",
+                "Cleared the list of problems already reported ({})",
                 crate::compat_reports::cache_path().display()
             );
         } else {
-            println!("No compatibility-report cache to clear.");
+            println!("No problems have been reported yet.");
         }
         return Ok(());
     }
@@ -419,16 +442,12 @@ pub fn run(args: DoctorArgs, format: OutputFormat, use_color: bool) -> Result<()
         let pending = crate::compat_reports::drain_for_display();
         if pending.is_empty() {
             println!("No pending compatibility reports.");
-            println!("Reports are populated during a compile run, not by `perry doctor` itself.");
-            println!(
-                "To exercise the path, run a compile that fires an unsupported-feature diagnostic."
-            );
         } else {
             for r in &pending {
                 println!("{}", serde_json::to_string_pretty(r).unwrap_or_default());
                 println!();
             }
-            println!("Total pending: {} (after redaction)", pending.len());
+            println!("Reports waiting to be sent: {}", pending.len());
         }
         return Ok(());
     }
@@ -475,30 +494,23 @@ pub fn run(args: DoctorArgs, format: OutputFormat, use_color: bool) -> Result<()
                 if args.quiet && matches!(check.status, CheckStatus::Ok) {
                     continue;
                 }
+                let Some((name, details)) = for_text(check, verbose > 0) else {
+                    continue;
+                };
 
                 if use_color {
-                    print!("  {}{}: ", emoji, check.name);
-                    if let Some(ref details) = check.details {
-                        println!("{}", color_fn(details));
-                    } else {
-                        println!("{}", color_fn(status_str));
-                    }
+                    println!("  {}{}: {}", emoji, name, color_fn(details));
                 } else {
-                    print!("  [{}] {}: ", status_str, check.name);
-                    if let Some(ref details) = check.details {
-                        println!("{}", details);
-                    } else {
-                        println!();
-                    }
+                    println!("  [{}] {}: {}", status_str, name, details);
                 }
             }
 
             if !args.quiet {
                 println!();
                 if has_errors {
-                    println!("Some checks failed. Please fix the issues above.");
+                    println!("Some checks failed; fix them before you compile.");
                 } else if has_warnings {
-                    println!("All critical checks passed with some warnings.");
+                    println!("No errors, but read the warnings above.");
                 } else {
                     println!("All checks passed!");
                 }
@@ -537,7 +549,7 @@ pub fn run(args: DoctorArgs, format: OutputFormat, use_color: bool) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckStatus, classify_clang};
+    use super::*;
     use std::path::Path;
 
     #[test]
@@ -557,6 +569,25 @@ mod tests {
             .expect("old clang should explain the failure");
         assert!(details.contains("too old (14 < 15)"));
         assert!(details.contains("PERRY_LLVM_CLANG"));
+    }
+
+    #[test]
+    fn text_is_for_users_and_verbose_for_developers() {
+        let check = |name: &str, status, details: &str| CheckResult {
+            name: name.to_string(),
+            status,
+            details: Some(details.to_string()),
+        };
+        let runtime = check(RUNTIME_CHECK, CheckStatus::Warning, "run: cargo build");
+        assert!(!for_text(&runtime, false).unwrap().1.contains("cargo"));
+        assert!(for_text(&runtime, true).unwrap().1.contains("cargo"));
+
+        let reports = check(COMPAT_CHECK, CheckStatus::Ok, "mode=off");
+        assert!(for_text(&reports, false).is_none());
+        assert_eq!(for_text(&reports, true), Some((COMPAT_CHECK, "mode=off")));
+
+        let config = check("project config", CheckStatus::Ok, "found");
+        assert_eq!(for_text(&config, false), Some(("project config", "found")));
     }
 
     #[test]

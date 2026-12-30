@@ -146,7 +146,7 @@ pub(super) fn readable_controller_enqueue_error(stream_id: usize) -> Option<&'st
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_readable_stream_controller_enqueue(
+pub(crate) unsafe extern "C" fn js_readable_stream_controller_enqueue(
     stream_handle: f64,
     chunk: f64,
 ) -> f64 {
@@ -256,10 +256,10 @@ pub(super) unsafe fn controller_enqueue(stream_handle: f64, chunk: f64, transfer
         } else {
             (1.0, id, chunk_bits)
         };
-        if let Some(s) = rs_rec(RsRef(id)).as_deref_mut() {
-            if s.state == ReadableState::Readable {
-                s.push_chunk(chunk_bits, size);
-            }
+        if let Some(s) = rs_rec(RsRef(id)).as_deref_mut()
+            && s.state == ReadableState::Readable
+        {
+            s.push_chunk(chunk_bits, size);
         }
     }
     f64::from_bits(TAG_UNDEFINED)
@@ -316,7 +316,7 @@ pub(super) unsafe fn program_controller_close(stream_handle: f64) -> f64 {
 /// Close from a producer of the runtime (a body, a file), which never answers
 /// `byobRequest`: the parked BYOB reads settle too.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_readable_stream_controller_close(stream_handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_readable_stream_controller_close(stream_handle: f64) -> f64 {
     controller_close(stream_handle, true)
 }
 
@@ -338,10 +338,10 @@ unsafe fn controller_close(stream_handle: f64, answer_byob: bool) -> f64 {
     // delivered eagerly ahead of undrained chunks.
     if tee_branches_of(id).is_some() {
         {
-            if let Some(s) = rs_rec(RsRef(id)).as_deref_mut() {
-                if s.state == ReadableState::Readable {
-                    s.request_close();
-                }
+            if let Some(s) = rs_rec(RsRef(id)).as_deref_mut()
+                && s.state == ReadableState::Readable
+            {
+                s.request_close();
             }
         }
         tee::tee_schedule_pull(id);
@@ -352,10 +352,10 @@ unsafe fn controller_close(stream_handle: f64, answer_byob: bool) -> f64 {
         return f64::from_bits(TAG_UNDEFINED);
     }
     {
-        if let Some(s) = rs_rec(RsRef(id)).as_deref_mut() {
-            if s.state == ReadableState::Readable {
-                s.request_close();
-            }
+        if let Some(s) = rs_rec(RsRef(id)).as_deref_mut()
+            && s.state == ReadableState::Readable
+        {
+            s.request_close();
         }
     }
     // Reader.closed promise resolves when stream closes and queue empties.
@@ -384,7 +384,7 @@ unsafe fn controller_close(stream_handle: f64, answer_byob: bool) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_readable_stream_controller_error(
+pub(crate) unsafe extern "C" fn js_readable_stream_controller_error(
     stream_handle: f64,
     reason: f64,
 ) -> f64 {
@@ -397,7 +397,9 @@ pub unsafe extern "C" fn js_readable_stream_controller_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_readable_stream_controller_desired_size(stream_handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_readable_stream_controller_desired_size(
+    stream_handle: f64,
+) -> f64 {
     let id = controller_stream_id(stream_handle);
     match rs_rec(RsRef(id)).as_deref() {
         Some(s)

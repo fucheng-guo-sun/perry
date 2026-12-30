@@ -1,4 +1,5 @@
 use super::emit_string_pool;
+use crate::codegen::string_pool::StringPoolInputs;
 use crate::module::LlModule;
 use crate::strings::StringPool;
 use std::collections::{HashMap, HashSet};
@@ -18,45 +19,47 @@ fn emitted_for_output(target: &str, agent_strings_tls: bool, output: &str) -> St
         &mut module,
         &strings,
         "probe",
-        agent_strings_tls,
-        output != "dylib",
-        false,
-        &[],
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::<String, &perry_hir::Class>::new(),
-        &[],
-        &perry_hir::Module::new("probe.ts"),
-        &crate::layout_families::ProgramLayouts::default(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-        &[],
-        &HashSet::new(),
-        &HashSet::new(),
-        &HashSet::new(),
-        &HashSet::new(),
-        &[],
-        &[],
-        &HashSet::new(),
-        &[],
-        &[],
-        &HashSet::new(),
-        &super::ModuleRoots::new(
-            "probe",
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-        ),
+        StringPoolInputs {
+            agent_strings_tls,
+            permanent_image: output != "dylib",
+            seed_image: false,
+            class_keys_init_data: &[],
+            class_header_image_inits: &HashMap::new(),
+            class_birth_reps: &HashMap::new(),
+            class_ids: &HashMap::new(),
+            classes: &HashMap::<String, &perry_hir::Class>::new(),
+            module_classes: &[],
+            hir_module: &perry_hir::Module::new("probe.ts"),
+            layouts: &crate::layout_families::ProgramLayouts::default(),
+            class_display_names: &HashMap::new(),
+            class_source_text: &HashMap::new(),
+            ctor_arity_overrides: &HashMap::new(),
+            imported_class_ctors: &HashMap::new(),
+            closure_rest_params: &HashMap::new(),
+            closure_arities: &HashMap::new(),
+            closure_lengths: &HashMap::new(),
+            closure_arrow_functions: &HashSet::new(),
+            trusted_box_closures: &HashMap::new(),
+            versioned_loop_callbacks: &HashSet::new(),
+            user_fn_wrapper_rest: &[],
+            closure_synthetic_arguments: &HashSet::new(),
+            user_fn_wrapper_synthetic_arguments: &HashSet::new(),
+            closure_rest_and_arguments: &HashSet::new(),
+            user_fn_wrapper_rest_and_arguments: &HashSet::new(),
+            user_fn_wrapper_arity: &[],
+            user_fn_wrapper_length: &[],
+            user_fn_wrapper_strict: &HashSet::new(),
+            user_fn_display_names: &[],
+            user_fn_source: &[],
+            fresh_class_templates: &HashSet::new(),
+            module_roots: &super::ModuleRoots::new(
+                "probe",
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+            ),
+        },
     );
     module.to_ir()
 }
@@ -79,7 +82,7 @@ fn executable_image_handles_are_boxed_at_runtime_for_relocation_limited_targets(
             "{target}\n{ir}"
         );
         assert!(
-            ir.contains("@probe_.str.0.handle = internal global double 0.0"),
+            ir.contains(&format!("@{} = internal global double 0.0", handle())),
             "{target}\n{ir}"
         );
         assert!(
@@ -104,9 +107,10 @@ fn executable_image_handles_are_boxed_at_runtime_for_relocation_limited_targets(
     }
 
     let linux = emitted("aarch64-unknown-linux-gnu", false);
-    assert!(linux.contains(
-        "@probe_.str.0.handle = internal externally_initialized constant double bitcast"
-    ));
+    assert!(linux.contains(&format!(
+        "@{} = internal externally_initialized constant double bitcast",
+        handle()
+    )));
     assert!(linux.contains("add (i64 ptrtoint"));
     assert!(linux.contains("@perry_image_literal_0_6c69746572616c = weak_odr constant"));
     assert!(!linux.contains("js_nanbox_string"));
@@ -125,13 +129,14 @@ fn executable_image_handles_are_boxed_at_runtime_for_relocation_limited_targets(
 #[test]
 fn runtime_boxed_image_handles_and_ready_guard_follow_agent_tls_mode() {
     let single_agent = emitted("arm64-apple-macosx15.0.0", false);
-    assert!(single_agent.contains("@probe_.str.0.handle = internal global double 0.0"));
+    assert!(single_agent.contains(&format!("@{} = internal global double 0.0", handle())));
     assert!(single_agent.contains("@__perry_agent_strings_ready_probe = internal global i8 0"));
 
     let worker_agent = emitted("arm64-apple-macosx15.0.0", true);
-    assert!(
-        worker_agent.contains("@probe_.str.0.handle = internal thread_local global double 0.0")
-    );
+    assert!(worker_agent.contains(&format!(
+        "@{} = internal thread_local global double 0.0",
+        handle()
+    )));
     assert!(
         worker_agent
             .contains("@__perry_agent_strings_ready_probe = internal thread_local global i8 0")
@@ -185,4 +190,11 @@ fn native_managed_pool_handles_register_boxed_roots_before_the_next_allocation()
             "genuine image leaves must remain unrooted: {target}"
         );
     }
+}
+
+/// The handle global of the fixture's literal.
+fn handle() -> String {
+    let mut pool = crate::strings::StringPool::with_prefix("probe".to_string());
+    let idx = pool.intern("literal");
+    pool.entry(idx).handle_global.clone()
 }

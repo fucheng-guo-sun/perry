@@ -80,7 +80,7 @@ wasm-image-selftest = []
 # wasm32-wasip1 only (a no-op elsewhere): hand freed linear-memory pages back
 # to the host through the opt-in `perry_host.discard_pages` import. Enables the
 # allocator wrapper in `wasm_discard.rs` and its call sites. Only the wasip1
-# runtime build turns it on (`scripts/wasi_build_runtime.py`); the WASIp2
+# runtime build turns it on (`scripts/wasi/wasi_build_runtime.py`); the WASIp2
 # archive has none of that code.
 wasm-discard = []
 
@@ -113,7 +113,7 @@ keepalive-anchors = []
 # Route every Rust heap allocation through mimalloc (#62) — ~3-5× faster
 # per-alloc than macOS `malloc` on hot paths, at ~140 KB of binary. In
 # `default` (and force-added by the auto-optimize rebuild) so behavior is
-# unchanged everywhere; a size-optimized rebuild (`PERRY_SIZE_OPT=z|s`)
+# unchanged everywhere; a size-optimized rebuild
 # leaves it off and falls back to the system allocator. The #6882 VM-tag
 # retag rides the same gate (it only exists to label mimalloc's mappings).
 alloc-mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
@@ -122,14 +122,14 @@ alloc-mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # the from-space quarantine (`PERRY_GC_PROTECT_FROMSPACE`), the seeded
 # collection schedule (`PERRY_GC_SCHEDULE_SEED`), the from-space scan
 # (`PERRY_GC_FROMSPACE_SCAN`), allocation-site sampling
-# (`PERRY_ALLOC_SITE_SAMPLE`), and the mark / page-classifier verifiers
-# (`PERRY_GC_VERIFY_MARK`, `PERRY_GC_VERIFY_CLASSIFIER`, #10572). ~210 KB that
+# (`PERRY_ALLOC_SITE_SAMPLE`), and the mark verifier
+# (`PERRY_GC_VERIFY_MARK`, #10572). ~210 KB that
 # no shipped program needs. (`PERRY_GC_VERIFY_EVACUATION` is NOT here: CI
 # harnesses set it at run time on binaries compiled without it.) In
 # `default`, but the code only compiles when `build.rs` turns the
-# `perry_gc_instruments` cfg on: in debug-profile builds (`cargo test`) and in
+# `perry_gc_instruments` cfg on: in `--profile dev` builds and in
 # the instrumented prebuilt variant (`PERRY_RUNTIME_INSTRUMENTS=1`,
-# `scripts/build_instr_runtime.sh`), which perry links instead of the default
+# `scripts/build/instr_runtime.sh`), which perry links instead of the default
 # archives when one of those knobs (or `PERRY_GC_INSTRUMENTS=1`) is set at
 # compile time. A binary built without it ABORTS at startup when one of the
 # knobs is set at run time — an instrument that silently did nothing would
@@ -210,7 +210,7 @@ bun-cli-utils = [
 # compiled, in every archive. This feature does NOT gate `hot_diag`, which is
 # `hot-diag`'s. The same cfg holds the print/trace/verify-only run-time knobs
 # (PERRY_REJECTION_DIAG, PERRY_MT_PROFILE, PERRY_FAMILY_DIAG, PERRY_EH_TRACE,
-# ...; list in docs/src/cli/debugging.md): a release archive never reads them,
+# ...; list in docs/src/contributing/environment-variables.md): a release archive never reads them,
 # so their reports, strings and std's backtrace printer are not linked.
 diagnostics = []
 # Perex is the single compiler and matcher for user regular expressions.
@@ -330,8 +330,6 @@ perry-dispatch.workspace = true
 # The layout facts generated code bakes in (offsets, TLS slots), shared with
 # perry-codegen so the two cannot disagree.
 perry-abi.workspace = true
-# UI rules the web host shares with the native backends.
-perry-ui-model.workspace = true
 # Math.* as Node 26 computes it, and the C math names, so a native glibc
 # executable loads no libm.so.
 perry-math = { workspace = true, features = ["c-abi"] }
@@ -357,7 +355,7 @@ ryu-js = "1.0.3"
 # public_imp: `string::provenance::is_utf8` calls the AVX2/SSE4.2 validators
 # directly instead of through simdutf8's runtime-selected function pointer.
 simdutf8 = { version = "0.1.5", features = ["public_imp"] }
-perry-base64.workspace = true
+perry-codec.workspace = true
 dirs = { workspace = true, optional = true }
 # #6559 `dyn-eval`: reuse the compiler's own SWC-based parser for runtime-
 # generated `new Function` bodies (no second parser). perry-parser depends
@@ -387,7 +385,6 @@ timezone_provider = { version = "0.2.6", default-features = false, features = ["
 serde.workspace = true
 serde_json.workspace = true
 # The Node-API host (#8523): addon manifest hashes.
-perry-hex.workspace = true
 sha2 = "0.11"
 # TLS client identity callbacks run from the external net archive, before the
 # stdlib TLS module is necessarily linked. Keep the legacy peer-certificate
@@ -539,7 +536,7 @@ sha2 = "0.11"
 # Build-time only (does NOT ship in the runtime binary): generates the WHATWG
 # single-byte TextDecoder index tables so they are always spec-accurate. Only
 # the generated `[u16; 128]` arrays land in the binary. Already vetted in the
-# workspace lock (allsorts / lopdf depend on it).
+# workspace lock.
 encoding_rs = "0.8"
 
 # #9591: OS change notifications behind `fs.watch` / `fsPromises.watch`
@@ -567,10 +564,6 @@ perry-component-io.workspace = true
 # Every user is `cfg(unix)`, `cfg(windows)` or `cfg(not(wasm32))`, and socket2
 # does not build for wasm32-wasip1.
 socket2 = { workspace = true, features = ["all"] }
-
-[target.'cfg(target_family = "wasm")'.dependencies]
-# Constructor-based enumeration of relocated image records in linear memory.
-inventory = "=0.3.25"
 
 # The engine's custody and lease ABI uses 64-bit native pointers. The
 # renderer supplies the engine in production. Library tests link it here.

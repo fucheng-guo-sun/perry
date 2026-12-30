@@ -4,6 +4,7 @@
 //! no behavior change.
 
 use super::*;
+use crate::expr::record_value::AccessRecord;
 
 /// Remember an immutable `const n = receiver.length` association for guarded
 /// counted-loop admission. The property read itself keeps ordinary semantics;
@@ -15,15 +16,14 @@ pub(super) fn record_array_length_snapshot(ctx: &mut FnCtx<'_>, id: u32, init: &
     if let perry_hir::Expr::PropertyGet {
         object, property, ..
     } = init
+        && property == "length"
     {
-        if property == "length" {
-            // A for-in bound is not its keys' length (`for_in_keys_locals`).
-            if let perry_hir::Expr::LocalGet(array_id) = object.as_ref() {
-                if ctx.for_in_keys_locals.contains_key(array_id) {
-                    return;
-                }
-                ctx.array_length_snapshots.insert(id, *array_id);
+        // A for-in bound is not its keys' length (`for_in_keys_locals`).
+        if let perry_hir::Expr::LocalGet(array_id) = object.as_ref() {
+            if ctx.for_in_keys_locals.contains_key(array_id) {
+                return;
             }
+            ctx.array_length_snapshots.insert(id, *array_id);
         }
     }
 }
@@ -49,18 +49,20 @@ pub(super) fn record_scalar_aggregate_field(ctx: &mut FnCtx<'_>, id: u32, name: 
         Some(id),
         "scalar_object_field_store",
         &lowered,
-        None,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            format!("local={name}"),
-            "carrier_array=elided".to_string(),
-            "carrier_object=elided".to_string(),
-            "write_barrier=0".to_string(),
-        ],
+        AccessRecord {
+            bounds_state: None,
+            alias_state: None,
+            access_mode: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("local={name}"),
+                "carrier_array=elided".to_string(),
+                "carrier_object=elided".to_string(),
+                "write_barrier=0".to_string(),
+            ],
+        },
     );
 }
 
@@ -146,13 +148,15 @@ pub(super) fn record_pod_rejection(ctx: &mut FnCtx<'_>, id: u32, reason: String)
         Some(id),
         "pod_record_fallback_to_js_object",
         &lowered,
-        None,
-        None,
-        Some(BufferAccessMode::DynamicFallback),
-        Some(MaterializationReason::PodUnsupported),
-        false,
-        false,
-        vec![format!("reason={}", reason)],
+        AccessRecord {
+            bounds_state: None,
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::DynamicFallback),
+            materialization_reason: Some(MaterializationReason::PodUnsupported),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!("reason={}", reason)],
+        },
     );
 }
 

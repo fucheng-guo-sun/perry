@@ -23,7 +23,12 @@ unsafe extern "C" {
 fn ws_log(msg: &str) {
     let c_msg = std::ffi::CString::new(msg).unwrap_or_default();
     unsafe {
-        __android_log_print(3, b"PerryWS\0".as_ptr(), b"%s\0".as_ptr(), c_msg.as_ptr());
+        __android_log_print(
+            3,
+            c"PerryWS".as_ptr().cast(),
+            c"%s".as_ptr().cast(),
+            c_msg.as_ptr(),
+        );
     }
 }
 
@@ -173,7 +178,7 @@ fn start_connection(url: String, promise: Option<SendPromise>) -> usize {
     std::thread::Builder::new()
         .name(format!("ws-{}", ws_id))
         .spawn(move || {
-            ws_log(&format!("ws-{}: connecting to {}", ws_id, &url));
+            ws_log(&format!("ws-{}: connecting to {}", ws_id, url));
             match connect(&url) {
                 Ok((ws_stream, _response)) => {
                     ws_log(&format!("ws-{}: connected!", ws_id));
@@ -220,7 +225,7 @@ pub extern "C" fn js_ws_connect(url_ptr: *const StringHeader) -> *mut Promise {
     }
     let url = unsafe { str_from_header(url_ptr) };
 
-    ws_log(&format!("js_ws_connect: url={}", &url));
+    ws_log(&format!("js_ws_connect: url={}", url));
 
     // Create a Promise to resolve once connected
     let promise = perry_runtime::js_promise_new();
@@ -233,6 +238,10 @@ pub extern "C" fn js_ws_connect(url_ptr: *const StringHeader) -> *mut Promise {
 /// Create a WebSocket connection (handle-based API).
 /// Returns a handle (ws_id) immediately.
 /// The connection happens in a background thread. Use `js_ws_is_open` to check.
+///
+/// # Safety
+/// `url_nanboxed` is a live value of the runtime, and the caller is on the thread of the
+/// program.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_ws_connect_start(url_nanboxed: f64) -> f64 {
     ws_log("js_ws_connect_start called");
@@ -244,7 +253,7 @@ pub unsafe extern "C" fn js_ws_connect_start(url_nanboxed: f64) -> f64 {
     }
     let url = unsafe { str_from_header(url_ptr) };
 
-    ws_log(&format!("js_ws_connect_start: url={}", &url));
+    ws_log(&format!("js_ws_connect_start: url={}", url));
 
     start_connection(url, None) as f64
 }

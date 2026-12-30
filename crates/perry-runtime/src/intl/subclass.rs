@@ -107,7 +107,7 @@ fn intl_constructor_kind(parent_val: f64) -> Option<&'static str> {
     if !jsval.is_pointer() {
         return None;
     }
-    let closure = jsval.as_pointer() as *const ClosureHeader;
+    let closure = jsval.as_pointer::<ClosureHeader>();
     if closure.is_null() {
         return None;
     }
@@ -180,6 +180,19 @@ pub(crate) unsafe fn intl_subclass_super(
     true
 }
 
+/// Whether an `Intl.*` constructor made `value` as a `kind`. Runs no program
+/// code: a property of the program's under the name of the brand is none.
+pub(crate) fn is_intl_instance(value: f64, kind: &str) -> bool {
+    let Some(obj) = object_ptr_from_value(value) else {
+        return false;
+    };
+    let holder = super::slot_record(obj).unwrap_or(obj);
+    let is_slot = crate::object::get_accessor_descriptor(holder as usize, KEY_KIND).is_none()
+        && crate::object::get_property_attrs(holder as usize, KEY_KIND)
+            .is_some_and(|attrs| !attrs.enumerable());
+    is_slot && get_string_field(holder, KEY_KIND).as_deref() == Some(kind)
+}
+
 /// `value instanceof Intl.<Ctor>` (OrdinaryHasInstance) when the right operand
 /// is an Intl service constructor. Intl instances are plain heap objects whose
 /// `[[Prototype]]` is set to `Intl.<Ctor>.prototype` (via
@@ -221,10 +234,10 @@ pub(crate) fn intl_instanceof(value: f64, type_ref: f64) -> Option<bool> {
         }
     }
     // Brand arm: subclass instances re-homed by `intl_subclass_super`.
-    if let Some(obj) = object_ptr_from_value(value) {
-        if get_string_field(super::slot_holder(obj), KEY_KIND).as_deref() == Some(expected_kind) {
-            return Some(true);
-        }
+    if let Some(obj) = object_ptr_from_value(value)
+        && get_string_field(super::slot_holder(obj), KEY_KIND).as_deref() == Some(expected_kind)
+    {
+        return Some(true);
     }
     // Prototype-walk arm: direct instances (and any fully-linked subclass).
     Some(crate::object::instanceof::ordinary_has_instance_prototype_walk(value, type_ref))

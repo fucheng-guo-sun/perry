@@ -64,19 +64,13 @@ use perry_hir::{BinaryOp, Expr, Stmt, UpdateOp};
 /// `PERRY_FACTS_INBOUNDS_STORE=0` (`off`, `false`) turns the in-bounds
 /// stores off: every index store may leave a hole again.
 pub(crate) fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_INBOUNDS_STORE").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_INBOUNDS_STORE")
 }
 
 /// `PERRY_FACTS_INBOUNDS_READ=0` (`off`, `false`) turns the in-bounds
 /// reads off: every computed read may be past the end again.
 pub(crate) fn read_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_INBOUNDS_READ").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_INBOUNDS_READ")
 }
 
 /// The in-bounds reads' switch and negative control (`inread`).
@@ -231,10 +225,9 @@ impl Scan {
                 if let Some(Expr::PropertyGet {
                     object, property, ..
                 }) = init
+                    && let (Expr::LocalGet(a), "length") = (object.as_ref(), property.as_str())
                 {
-                    if let (Expr::LocalGet(a), "length") = (object.as_ref(), property.as_str()) {
-                        self.length_init.insert(*id, *a);
-                    }
+                    self.length_init.insert(*id, *a);
                 }
                 if let Some(e) = init {
                     self.expr(e);
@@ -590,9 +583,9 @@ impl<'a> Gen<'a> {
 
     /// Rule CU: whether `object.charCodeAt(key)`, about to be walked, reads
     /// a code unit of a String receiver: `object` is a stable local `a` of
-    /// the walked body, `key` is at most a rising counter `i` (its value
-    /// now: `i`, `i++` before its write, or a local derived below `i`),
-    /// and a live narrowing of `i`, not written since its test, implies
+    /// the walked body, `key` is a rising counter `i` (`i`, or `i++` before
+    /// its write; a key only at most `i`, as `in_bounds_key` finds it, may
+    /// be negative: `a.charCodeAt(i - 1)` is NaN at 0), and a live narrowing of `i`, not written since its test, implies
     /// `i < a.length` or `i < b` for `b` the stable `let b = a.length`. A
     /// String's length never changes, so `b` is the length of the String
     /// `a` holds at the call; `i` is a non-negative integer below it, an
@@ -617,7 +610,8 @@ impl<'a> Gen<'a> {
                 prefix: false,
                 ..
             } => Some((*id, web)),
-            _ => self.in_bounds_key(mi, key, web),
+            Expr::LocalGet(id) => Some((*id, web)),
+            _ => None,
         };
         let Some((i, web)) = i else {
             return false;
@@ -703,10 +697,10 @@ pub(crate) fn collect(g: &Gen<'_>, bindings: &mut [crate::ModuleBindings]) {
         return;
     }
     let mut push = |mi: u32, offset: u32| {
-        if offset != 0 {
-            if let Some(mb) = bindings.get_mut(mi as usize) {
-                mb.inbounds_stores.push(offset);
-            }
+        if offset != 0
+            && let Some(mb) = bindings.get_mut(mi as usize)
+        {
+            mb.inbounds_stores.push(offset);
         }
     };
     if g.m.inbounds_sabotage {
@@ -764,7 +758,7 @@ fn read_copy(g: &Gen<'_>, recv: NodeId, idx: NodeId) -> Option<bool> {
     }
     let mut present = true;
     for t in node.pts.to_sorted() {
-        if !m.kept_read(t) || m.is_marker(t) {
+        if !m.kept_read(t) {
             return None;
         }
         present &= m

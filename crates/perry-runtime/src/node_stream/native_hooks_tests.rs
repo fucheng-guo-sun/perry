@@ -71,13 +71,13 @@ unsafe extern "C" fn rot13_step(payload: *mut std::ffi::c_void, op: &StepIn, out
                 std::slice::from_raw_parts(op.input, op.len)
             };
             let take = (p.step_out / p.expand).max(1).min(input.len());
-            if let Some(bad) = p.fail_byte {
-                if input[..take].contains(&bad) {
-                    out.status = StepStatus::ERROR;
-                    out.code = 7;
-                    out.external_bytes = p.scratch.capacity();
-                    return;
-                }
+            if let Some(bad) = p.fail_byte
+                && input[..take].contains(&bad)
+            {
+                out.status = StepStatus::ERROR;
+                out.code = 7;
+                out.external_bytes = p.scratch.capacity();
+                return;
             }
             p.scratch.extend(rot13_bytes(&input[..take], p.expand));
             out.consumed = take;
@@ -814,7 +814,11 @@ extern "C" fn destroy_on_first_data(
     log("data");
     if Z4_DESTROYED_IN_DATA.fetch_add(1, Ordering::SeqCst) == 0 {
         let stream = js_closure_get_capture_f64(closure, 0);
-        js_node_stream_method_destroy(handle(stream), f64::from_bits(TAG_UNDEFINED));
+        js_node_stream_method_destroy(
+            handle(stream),
+            f64::from_bits(TAG_UNDEFINED),
+            f64::from_bits(crate::value::TAG_UNDEFINED),
+        );
         // Synchronously after destroy(): the codec is released, before any
         // collection, and no event has been delivered yet.
         let cell = crate::native_payload::stream_hooks_of(stream).map(|(_, cell)| cell);

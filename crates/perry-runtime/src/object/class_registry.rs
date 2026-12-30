@@ -40,6 +40,8 @@ pub(crate) mod borrowed_method;
 mod builtin_alias_construct;
 mod class_meta;
 mod construct;
+pub(crate) use builtin_alias_construct::construct_weak;
+pub(crate) use construct::construct_collection;
 #[cfg(feature = "regex-engine")]
 pub(crate) use construct::construct_two_rooted;
 pub(crate) use construct::{OrdinaryInstanceof, ordinary_compiled_function_has_instance};
@@ -51,9 +53,9 @@ pub(in crate::object) use construct::{
 mod decl_accessors;
 pub(crate) mod declarations;
 pub(crate) use decl_accessors::{
-    class_chain_setter_apply, install_decl_prototype_accessor_at, instance_chain_getter_value,
-    instance_chain_setter_apply, instance_chain_setter_apply_bytes, instance_proto_accessor_bytes,
-    invoke_instance_getter,
+    class_chain_setter_apply, evaluation_static_accessor, install_decl_prototype_accessor_at,
+    install_evaluation_static_accessor, instance_chain_getter_value, instance_chain_setter_apply,
+    instance_chain_setter_apply_bytes, instance_proto_accessor_bytes, invoke_instance_getter,
 };
 pub use declarations::{
     CLASS_MEMBER_GETTER, CLASS_MEMBER_METHOD, CLASS_MEMBER_REST, CLASS_MEMBER_SETTER,
@@ -134,8 +136,9 @@ pub(crate) use state::{
     class_static_prototype_root_clear, class_static_prototype_root_store,
     class_static_set_defined_attrs, class_static_set_defined_attrs_bytes,
     creation_realm_object_prototype_bits, decl_prototype_identity_id, global_object_prototype_bits,
-    is_bound_native_constructor_closure_value, is_non_constructable_builtin_function_value,
-    parent_closure_in_chain, proto_member_has_no_string_key_bytes, template_has_class_objects,
+    holder_class, holder_id, is_bound_native_constructor_closure_value,
+    is_non_constructable_builtin_function_value, member_class_id, parent_closure_in_chain,
+    proto_member_has_no_string_key_bytes, template_has_class_objects,
     throw_non_constructable_builtin_function,
 };
 
@@ -157,10 +160,9 @@ pub(crate) use prototype_objects::{SYNTHETIC_CLASS_ID_END, test_alloc_synthetic_
 #[cfg(test)]
 pub(crate) use class_meta::test_text_encoding_stream_new_with_constructor;
 pub(crate) use class_meta::text_decoder_bool_option;
-pub(crate) use class_meta::{
+pub use class_meta::{
     CLASS_ID_COMPRESSION_STREAM, CLASS_ID_DECOMPRESSION_STREAM, CLASS_ID_TEXT_DECODER_STREAM,
-    CLASS_ID_TEXT_ENCODER_STREAM, identify_global_builtin_constructor, report_dispatch_miss,
-    text_encoding_stream_new_with_constructor,
+    CLASS_ID_TEXT_ENCODER_STREAM,
 };
 pub use class_meta::{
     CLASS_LENGTHS, CLASS_NAMES, class_length_for_id, class_name_for_id, class_ref_inspect_label,
@@ -169,9 +171,14 @@ pub use class_meta::{
     js_register_class_name, js_register_class_source, js_register_class_source_static,
     js_text_decoder_stream_new, js_text_encoder_stream_new,
 };
+pub(crate) use class_meta::{
+    identify_global_builtin_constructor, report_dispatch_miss,
+    text_encoding_stream_new_with_constructor,
+};
 // ── prototype_methods.rs ────────────────────────────────────────────────────
 #[cfg(test)]
 pub(crate) use prototype_methods::class_prototype_set;
+pub(crate) use prototype_methods::js_class_object_define_static_private;
 pub use prototype_methods::{
     js_class_register_static_field, js_get_function_prototype_method,
     js_register_function_prototype_method, js_register_prototype_method,
@@ -239,17 +246,17 @@ pub(crate) use dispatch::{
 pub(crate) use parent_static::{
     call_private_static_method_for_owner, call_registered_static_method,
     class_dynamic_static_accessor_descriptor, class_dynamic_static_accessor_descriptor_bytes,
-    class_has_own_static_method, class_has_own_symbol_member, class_has_symbol_member_in_chain,
-    class_method_bind_length_bytes, class_method_slot_owner, class_method_slot_target,
-    class_method_slot_value, class_method_slot_value_bytes, class_object_birth_prototype,
-    class_object_own_field_bytes, class_object_owns_key_bytes, class_object_pinned_parent,
-    class_own_static_method_code, class_own_static_method_code_bytes,
-    class_own_static_method_entry, class_private_instance_getter_value,
-    class_private_instance_setter_apply, class_static_accessor_getter_value,
-    class_static_accessor_getter_value_bytes, class_static_accessor_setter_apply,
-    class_static_accessor_setter_apply_bytes, dynamic_value_class_id, get_parent_class_id,
-    install_prototype_symbol_members, lookup_static_method_in_chain,
-    lookup_static_method_in_chain_bytes, lookup_static_method_owner,
+    class_dynamic_static_accessor_getter_value_bytes, class_has_own_static_method,
+    class_has_own_symbol_member, class_has_symbol_member_in_chain, class_method_bind_length_bytes,
+    class_method_slot_owner, class_method_slot_target, class_method_slot_value,
+    class_method_slot_value_bytes, class_object_birth_prototype, class_object_own_field_bytes,
+    class_object_owns_key_bytes, class_object_pinned_parent, class_own_static_method_code,
+    class_own_static_method_code_bytes, class_own_static_method_entry,
+    class_private_instance_getter_value, class_private_instance_setter_apply,
+    class_static_accessor_getter_value, class_static_accessor_getter_value_bytes,
+    class_static_accessor_setter_apply, class_static_accessor_setter_apply_bytes,
+    dynamic_value_class_id, get_parent_class_id, install_prototype_symbol_members,
+    lookup_static_method_in_chain, lookup_static_method_in_chain_bytes, lookup_static_method_owner,
     lookup_static_method_owner_bytes, register_class, register_class_dynamic_static_accessor,
     static_accessor_in_chain,
 };
@@ -266,11 +273,11 @@ pub use parent_static::{
 pub(crate) fn class_registry_census() -> Vec<crate::gc::census::SideTableRow> {
     use crate::gc::census::{map_bytes, set_bytes};
     let mut rows: Vec<crate::gc::census::SideTableRow> = Vec::new();
-    if let Ok(g) = class_meta::CLASS_NAMES.read() {
-        if let Some(m) = g.as_ref() {
-            let inner: usize = m.values().map(|s| s.capacity()).sum();
-            rows.push(("class.names", m.len(), map_bytes(m) + inner));
-        }
+    if let Ok(g) = class_meta::CLASS_NAMES.read()
+        && let Some(m) = g.as_ref()
+    {
+        let inner: usize = m.values().map(|s| s.capacity()).sum();
+        rows.push(("class.names", m.len(), map_bytes(m) + inner));
     }
     if let Ok(index) = declarations::CLASS_DECLARATIONS.read() {
         let (mut classes, mut members) = (0usize, 0usize);
@@ -286,33 +293,33 @@ pub(crate) fn class_registry_census() -> Vec<crate::gc::census::SideTableRow> {
             classes * std::mem::size_of::<usize>(),
         ));
     }
-    if let Ok(g) = state::CLASS_STATIC_METHODS.read() {
-        if let Some(m) = g.as_ref() {
-            let mut entries = 0usize;
-            let mut inner = 0usize;
-            for t in m.values() {
-                entries += t.len();
-                inner += map_bytes(t) + t.keys().map(|k| k.capacity()).sum::<usize>();
-            }
-            rows.push(("class.static_methods", entries, map_bytes(m) + inner));
+    if let Ok(g) = state::CLASS_STATIC_METHODS.read()
+        && let Some(m) = g.as_ref()
+    {
+        let mut entries = 0usize;
+        let mut inner = 0usize;
+        for t in m.values() {
+            entries += t.len();
+            inner += map_bytes(t) + t.keys().map(|k| k.capacity()).sum::<usize>();
         }
+        rows.push(("class.static_methods", entries, map_bytes(m) + inner));
     }
-    if let Ok(g) = state::CLASS_METHOD_BIND_LENGTHS.read() {
-        if let Some(m) = g.as_ref() {
-            let inner: usize = m.keys().map(|(_, k)| k.capacity()).sum();
-            rows.push(("class.method_bind_lengths", m.len(), map_bytes(m) + inner));
-        }
+    if let Ok(g) = state::CLASS_METHOD_BIND_LENGTHS.read()
+        && let Some(m) = g.as_ref()
+    {
+        let inner: usize = m.keys().map(|(_, k)| k.capacity()).sum();
+        rows.push(("class.method_bind_lengths", m.len(), map_bytes(m) + inner));
     }
-    if let Ok(g) = state::REGISTERED_CLASS_IDS.read() {
-        if let Some(m) = g.as_ref() {
-            rows.push(("class.registered_ids", m.len(), set_bytes(m)));
-        }
+    if let Ok(g) = state::REGISTERED_CLASS_IDS.read()
+        && let Some(m) = g.as_ref()
+    {
+        rows.push(("class.registered_ids", m.len(), set_bytes(m)));
     }
     state::CLASS_PROTOTYPE_OBJECTS.with(|lock| {
-        if let Ok(g) = lock.read() {
-            if let Some(m) = g.as_ref() {
-                rows.push(("class.prototype_objects", m.len(), map_bytes(m)));
-            }
+        if let Ok(g) = lock.read()
+            && let Some(m) = g.as_ref()
+        {
+            rows.push(("class.prototype_objects", m.len(), map_bytes(m)));
         }
     });
 

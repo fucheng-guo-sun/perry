@@ -297,12 +297,8 @@ pub(crate) fn subclass_has_iterator_override(value: f64) -> bool {
         // Class-method override `*[Symbol.iterator]()` anywhere on the chain.
         // The built-in Map/Set iterator is a runtime default, NOT a class vtable
         // method, so a hit here means the user declared one.
-        let class_id = crate::object::js_object_get_class_id(obj);
-        if class_id != 0 && crate::object::class_method_slot_owner(class_id, "@@iterator").is_some()
-        {
-            return true;
-        }
-        false
+        let class_id = crate::object::object_member_class_id(obj);
+        class_id != 0 && crate::object::class_method_slot_owner(class_id, "@@iterator").is_some()
     }
 }
 
@@ -316,41 +312,21 @@ pub(crate) fn subclass_backing_for_default_iteration(value: f64) -> Option<Colle
     subclass_backing_of(value)
 }
 
-/// May a loop over `value`, annotated as a collection of `kind`, read the
-/// entries of that collection by index? The value must be one (a genuine
-/// `Map` / `Set`, or an instance of a subclass, whose entries are its hidden
-/// backing's) and, unless the loop calls one of its views (`view`), its
-/// `@@iterator` must be the intrinsic one.
-pub(crate) fn walked_by_index(value: f64, kind: CollectionKind, view: bool) -> bool {
-    let is_kind = |backing: Option<CollectionBacking>| match backing {
-        Some(CollectionBacking::Map(_)) => kind == CollectionKind::Map,
-        Some(CollectionBacking::Set(_)) => kind == CollectionKind::Set,
-        None => false,
-    };
-    if is_kind(plain_collection_default_iteration(value)) {
-        return true;
-    }
-    let jsv = JSValue::from_bits(value.to_bits());
-    if !jsv.is_pointer() {
-        return false;
-    }
+/// `value`, when it is a genuine `Map` or `Set` whose `@@iterator` is the
+/// intrinsic one (no own `@@iterator`, no recorded prototype).
+pub(crate) fn default_iteration_collection(value: f64) -> Option<CollectionBacking> {
+    let header = crate::value::addr_class::pointer_value_header(value.to_bits())?;
     let raw = (value.to_bits() & POINTER_MASK) as usize;
-    let genuine = match kind {
-        CollectionKind::Map => crate::map::is_registered_map(raw)
-            .then_some(CollectionBacking::Map(raw as *mut MapHeader)),
-        CollectionKind::Set => crate::set::is_registered_set(raw)
-            .then_some(CollectionBacking::Set(raw as *mut SetHeader)),
+    let collection = match header.obj_type {
+        crate::gc::GC_TYPE_MAP if crate::map::is_registered_map(raw) => {
+            CollectionBacking::Map(raw as *mut MapHeader)
+        }
+        crate::gc::GC_TYPE_SET if crate::set::is_registered_set(raw) => {
+            CollectionBacking::Set(raw as *mut SetHeader)
+        }
+        _ => return None,
     };
-    if let Some(collection) = genuine {
-        // Some collection of the program had its `@@iterator` written: this
-        // one keeps the intrinsic member unless it owns one.
-        return view || collection_reads_intrinsic_iterator(collection);
-    }
-    is_kind(if view {
-        subclass_backing_of(value)
-    } else {
-        subclass_backing_for_default_iteration(value)
-    })
+    collection_reads_intrinsic_iterator(collection).then_some(collection)
 }
 
 /// `super()` for a `class X extends Map | Set`. `kind`: 0 = Map, 1 = Set.

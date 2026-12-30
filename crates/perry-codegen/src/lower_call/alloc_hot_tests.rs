@@ -31,8 +31,8 @@ const STAMPED_OUTLINED_CALL: &str = "call i64 @js_object_alloc_class_inline_keys
 const SHAPE_MINT_CALL: &str = "call i32 @js_object_layout_for_class_keys_static(";
 /// #8122: the inline allocator's 16-byte header prefix — packed GcHeader word
 /// + `class_id | ShapeId << 32` — is composed ONCE at module init into a
-/// per-class `<2 x i64>` global, entry-hoisted like the keys global, and
-/// stored with one vector store per allocation.
+///   per-class `<2 x i64>` global, entry-hoisted like the keys global, and
+///   stored with one vector store per allocation.
 const HEADER_IMAGE_COMPOSE: &str = "insertelement <2 x i64> <i64 ";
 const HEADER_IMAGE_GLOBAL_LOAD: &str = "load <2 x i64>, ptr @perry_class_header_image_";
 const HEADER_IMAGE_STORE: &str = "store <2 x i64> %";
@@ -931,11 +931,7 @@ fn native_host_births_use_runtime_allocators_without_standalone_arena_tls() {
         "host-arrays",
         "host-arrays.ts",
         41,
-        None,
-        None,
-        None,
-        false,
-        false,
+        perry_hir::LowerOptions::default(),
     )
     .unwrap()
     .0;
@@ -973,11 +969,7 @@ fn native_lineage_definition_calls_use_actual_code_origins_and_static_function_k
         "definition_fixture",
         "definition.ts",
         41,
-        None,
-        None,
-        None,
-        false,
-        false,
+        perry_hir::LowerOptions::default(),
     )
     .unwrap()
     .0;
@@ -1079,19 +1071,16 @@ fn browser_v2_typed_entries_root_explicit_receiver_and_emit_exact_facts_without_
     ] {
         let source = "globalThis.observed=this; globalThis.arrow=()=>this; 7;";
         let ast = perry_parser::parse_typescript(source, "browser.js").unwrap();
-        let module = perry_hir::lower_module_full_with_browser_context(
+        let module = perry_hir::lower_module_full(
             &ast,
             "browser_v2",
             "browser.js",
             41,
-            None,
-            None,
-            None,
-            true,
-            false,
-            &[],
-            false,
-            Some(goal),
+            perry_hir::LowerOptions {
+                is_entry_module: true,
+                browser_code_type: Some(goal),
+                ..perry_hir::LowerOptions::default()
+            },
         )
         .unwrap()
         .0;
@@ -1142,19 +1131,15 @@ fn browser_v2_typed_entries_root_explicit_receiver_and_emit_exact_facts_without_
 #[test]
 fn browser_v2_prefixed_module_eval_uses_typed_body_and_initializer_inventory() {
     let ast = perry_parser::parse_typescript("globalThis.value=this;", "member.js").unwrap();
-    let module = perry_hir::lower_module_full_with_browser_context(
+    let module = perry_hir::lower_module_full(
         &ast,
         "browser_member",
         "member.js",
         41,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &[],
-        false,
-        Some(perry_hir::BrowserCodeType::Module),
+        perry_hir::LowerOptions {
+            browser_code_type: Some(perry_hir::BrowserCodeType::Module),
+            ..perry_hir::LowerOptions::default()
+        },
     )
     .unwrap()
     .0;
@@ -1186,19 +1171,16 @@ fn browser_constructor_properties_and_worker_compile_through_actual_callee_value
         "declare function replacement():any; globalThis.WebSocket=replacement; new globalThis.WebSocket();",
     ] {
         let ast = perry_parser::parse_typescript(source, "browser.cts").unwrap();
-        let module = perry_hir::lower_module_full_with_browser_context(
+        let module = perry_hir::lower_module_full(
             &ast,
             "browser_constructor",
             "browser.cts",
             41,
-            None,
-            None,
-            None,
-            true,
-            false,
-            &[],
-            false,
-            Some(perry_hir::BrowserCodeType::Module),
+            perry_hir::LowerOptions {
+                is_entry_module: true,
+                browser_code_type: Some(perry_hir::BrowserCodeType::Module),
+                ..perry_hir::LowerOptions::default()
+            },
         )
         .unwrap()
         .0;

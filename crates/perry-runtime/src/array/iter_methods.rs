@@ -6,7 +6,7 @@ use crate::closure::ClosureHeader;
 
 #[inline(always)]
 unsafe fn array_elements_ptr(arr: *const ArrayHeader) -> *const f64 {
-    crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64
+    crate::array::array_elements_ptr(arr) as *const f64
 }
 
 #[inline(always)]
@@ -39,11 +39,19 @@ fn collection_foreach_reroute(arr: *const ArrayHeader, callback: *const ClosureH
     let cb_value = f64::from_bits(crate::value::JSValue::pointer(callback as *const u8).bits());
     let undef = undefined_value();
     if tag == crate::gc::GC_TYPE_SET && crate::set::is_registered_set(addr) {
-        crate::set::js_set_foreach(addr as *mut crate::set::SetHeader, cb_value, undef);
+        crate::collection_hook_slots::js_set_foreach(
+            addr as *mut crate::set::SetHeader,
+            cb_value,
+            undef,
+        );
         return true;
     }
     if tag == crate::gc::GC_TYPE_MAP && crate::map::is_registered_map(addr) {
-        crate::map::js_map_foreach(addr as *mut crate::map::MapHeader, cb_value, undef);
+        crate::collection_hook_slots::js_map_foreach(
+            addr as *mut crate::map::MapHeader,
+            cb_value,
+            undef,
+        );
         return true;
     }
     false
@@ -315,7 +323,7 @@ pub extern "C" fn js_array_map_discard(arr: *const ArrayHeader, callback: *const
         //
         // NaN-boxed rather than `root_raw_const_ptr`, so the read-back at each
         // callsite is a `get_nanbox_f64` and this module stays out of
-        // `scripts/raw_handle_debt.py`'s ledger (same shape as
+        // `scripts/check/raw_handle_debt.py`'s ledger (same shape as
         // `js_iterator_to_array`'s `next` handle).
         let cb_handle = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(callback as i64));
         let current_callback = || {
@@ -719,7 +727,7 @@ pub extern "C" fn js_array_at(arr: *const ArrayHeader, index: f64) -> f64 {
         // length still, and a slot without attributes is the element.
         if before.is_none() && idx < (*arr).capacity && !array_has_element_descriptors_resolved(arr)
         {
-            let value = *(array_elements_ptr(arr) as *const f64).add(idx as usize);
+            let value = *array_elements_ptr(arr).add(idx as usize);
             if value.to_bits() != crate::value::TAG_HOLE {
                 return value;
             }
@@ -1024,9 +1032,7 @@ pub extern "C" fn js_array_flatMap(
                     // read through a stale ArrayHeader pointer.
                     let sub_arr = crate::array::flattenable_array_ptr(sub_rooted.get_nanbox_f64());
                     debug_assert!(!sub_arr.is_null());
-                    let sub_elements =
-                        crate::array::array_elements_ptr(sub_arr as *const ArrayHeader)
-                            as *const f64;
+                    let sub_elements = crate::array::array_elements_ptr(sub_arr) as *const f64;
                     let Some(sub_element) = present_array_element(sub_elements, j) else {
                         continue;
                     };
@@ -1331,7 +1337,7 @@ fn render_callback_typeof(cb_boxed: f64) -> String {
 /// Render a non-callable value for `%TypedArray%.prototype.map`, which uses a
 /// distinct rendering with no `typeof` prefix (e.g. `5`, `x`, `null`, `true`,
 /// `undefined`). Object receivers fall back to V8's `#<Object>`.
-fn render_callback_plain(cb_boxed: f64) -> String {
+pub(crate) fn render_callback_plain(cb_boxed: f64) -> String {
     use crate::value::JSValue;
     let jv = JSValue::from_bits(cb_boxed.to_bits());
     if jv.is_undefined()

@@ -2,24 +2,36 @@
 //! and stdlib features.
 
 use super::super::*;
+use super::{LinkObjects, OptionalLibs, TailContext};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
+    cx: &TailContext<'_>,
     component_host_lib: &Option<PathBuf>,
-    ctx: &CompilationContext,
     family_live: Option<u64>,
-    format: OutputFormat,
-    obj_cleanup_paths: &mut Vec<PathBuf>,
-    obj_fingerprints: &mut Vec<Option<String>>,
-    obj_paths: &mut Vec<PathBuf>,
-    object_output_dir: &PathBuf,
-    optimized_libs: &OptimizedLibs,
-    stdlib_lib_resolved: &Option<PathBuf>,
-    target: &Option<String>,
-    verbose: u8,
-    wasm_host_lib_resolved: &Option<PathBuf>,
-    native_worker_image: bool,
+    objects: &mut LinkObjects,
+    libs: &OptionalLibs<'_>,
 ) -> Result<()> {
+    let TailContext {
+        args,
+        ctx,
+        format,
+        object_output_dir,
+        target,
+        verbose,
+        ..
+    } = *cx;
+    let LinkObjects {
+        cleanup_paths: obj_cleanup_paths,
+        fingerprints: obj_fingerprints,
+        paths: obj_paths,
+    } = objects;
+    let OptionalLibs {
+        optimized_libs,
+        stdlib_lib_resolved,
+        wasm_host_lib_resolved,
+    } = *libs;
+    let native_worker_image = args.native_host.native_worker_image;
+
     {
         let (mut runtime_symbols, runtime_never) =
             crate::commands::stdlib_installs::runtime_installer_callees_by_fact(
@@ -37,6 +49,11 @@ pub(super) fn emit(
             if crate::commands::stdlib_features::reaches_bs3_owner(ctx.native_module_imports.iter())
             {
                 crate::commands::stdlib_installs::install_bs3_owner(&mut callees);
+            }
+            let imports_readline =
+                |name: &String| name.strip_prefix("node:").unwrap_or(name) == "readline";
+            if ctx.native_module_imports.iter().any(imports_readline) {
+                crate::commands::stdlib_installs::install_readline(&mut callees);
             }
             callees
         });

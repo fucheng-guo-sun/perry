@@ -1,14 +1,25 @@
 use super::*;
 
+/// The read under judgement.
+pub(in crate::derive) struct JudgedRead<'a> {
+    pub(in crate::derive) s: &'a crate::r#gen::ReadSite,
+    pub(in crate::derive) key: &'a str,
+    pub(in crate::derive) toks: &'a [Tok],
+    pub(in crate::derive) prim: u16,
+    pub(in crate::derive) top_recv: NodeId,
+}
+
 pub(in crate::derive) fn judge(
     m: &Model,
     by_id: &FxHashMap<TmplId, &TemplateFacts>,
     runtime: &FxHashSet<FnIdx>,
-    s: &crate::r#gen::ReadSite,
-    key: &str,
-    toks: &[Tok],
-    prim: u16,
-    top_recv: NodeId,
+    JudgedRead {
+        s,
+        key,
+        toks,
+        prim,
+        top_recv,
+    }: JudgedRead<'_>,
 ) -> (Vec<String>, bool, Verdict, bool, FxHashMap<FnIdx, String>) {
     if let Access::Set { strict, .. } = s.access {
         return judge_store(m, by_id, s, key, toks, prim, strict);
@@ -26,34 +37,31 @@ pub(in crate::derive) fn judge(
         } else {
             prim
         };
-        if throws && prim == 0 && !top && toks.iter().all(|&t| m.closed_marker(t)) {
+        if throws && prim == 0 && !top && toks.is_empty() {
             let arms = vec!["ReferenceError (absent global)".to_string()];
             return (arms, false, Verdict::PerKind, true, FxHashMap::default());
         }
-        if prim == 0 && toks.iter().all(|&t| m.closed_marker(t)) {
+        if prim == 0 && toks.is_empty() {
             return (Vec::new(), false, Verdict::Dead, true, FxHashMap::default());
         }
-        if !m.unit_mode {
-            if let Some(name) = intrinsic_callee(m, toks, prim) {
-                if !m.unseen_builtin_writer() {
-                    return (
-                        vec![name],
-                        false,
-                        Verdict::IntrinsicCall,
-                        true,
-                        FxHashMap::default(),
-                    );
-                }
-                let why =
-                    "intrinsic callee: unknown code holds the realm and may replace the member";
+        if let Some(name) = intrinsic_callee(m, toks, prim) {
+            if !m.unseen_builtin_writer() {
                 return (
-                    Vec::new(),
+                    vec![name],
                     false,
-                    Verdict::No(why.into()),
+                    Verdict::IntrinsicCall,
                     true,
                     FxHashMap::default(),
                 );
             }
+            let why = "intrinsic callee: unknown code holds the realm and may replace the member";
+            return (
+                Vec::new(),
+                false,
+                Verdict::No(why.into()),
+                true,
+                FxHashMap::default(),
+            );
         }
         return match callee_set(m, runtime, toks, prim, top_recv) {
             Ok(t) if t.len() == 1 => (Vec::new(), top, Verdict::T0Mono, true, t),
@@ -212,20 +220,6 @@ pub(in crate::derive) fn judge(
                     }
                 });
             }
-            // A closed function's parameter marker (decision 13): what
-            // its callers pass is the stand-ins beside it; the marker
-            // only records the uses for its contract. A published method's
-            // receiver marker with published receivers too (DECISIONS 107).
-            TokKind::Obj(..) if m.closed_marker(t) => {}
-            // Any other marker stands for another unit's values with
-            // nothing beside it (DECISIONS 119): it reads as ⊤.
-            TokKind::Obj(..) if m.is_marker(t) => {
-                top = true;
-                receivers.push(m.tok_name(t));
-                verdict.get_or_insert(Verdict::No(
-                    "receiver is another unit's value (marker)".into(),
-                ));
-            }
             TokKind::Obj(tm, _) => {
                 let Some(tf) = by_id.get(tm) else {
                     receivers.push(m.tok_name(t));
@@ -275,14 +269,14 @@ pub(in crate::derive) fn judge(
                     continue;
                 }
                 if !tf.prefix_stable {
-                    if !s.is_call {
-                        if let Some(slot) = private_own_slot(m, tf, t, key, s.key) {
-                            slots.push(Some(slot));
-                            not_definite_slot = true;
-                            // This proves one slot, not a fixed full layout.
-                            fixed_shape = false;
-                            continue;
-                        }
+                    if !s.is_call
+                        && let Some(slot) = private_own_slot(m, tf, t, key, s.key)
+                    {
+                        slots.push(Some(slot));
+                        not_definite_slot = true;
+                        // This proves one slot, not a fixed full layout.
+                        fixed_shape = false;
+                        continue;
                     }
                     // OWNABS1: a layout that is not stable only through HARD
                     // marks (no escape, a stable chain) still answers the
@@ -435,7 +429,8 @@ pub(in crate::derive) fn judge(
                                     TokKind::Proto(tm) => {
                                         by_id.get(tm).is_some_and(|pf| {
                                             pf.proto_consts.iter().any(|k| k == key)
-                                        }) || (m.settled_proto.contains_key(&(*tm, s.key))
+                                        }) || ((m.settled_proto.contains_key(&(*tm, s.key))
+                                            || m.filled_keys.contains(&(*tm, s.key)))
                                             && present_from_start(m, h, s.key)
                                             && !m
                                                 .accessor_keys
@@ -617,7 +612,6 @@ pub(in crate::derive) fn judge(
             // A read only: the site stays generic (PerKind, no claim).
             TokKind::NativeProto(_, Some(crate::model::BuiltinNs::Array))
                 if !s.is_call
-                    && !m.unit_mode
                     && !m.unseen_builtin_writer()
                     && crate::builtins::native_described(
                         m,
@@ -722,10 +716,7 @@ pub(in crate::derive) fn judge(
             }
         }
     }
-    // A closed marker names no receiver: its callers' values sit beside it.
-    // With nothing beside it no receiver flows, and a proof names the
-    // receivers it is over (the value-call rule, `callee_set`).
-    let none = toks.iter().all(|&t| m.closed_marker(t));
+    let none = toks.is_empty();
     // The primitives beside the objects: the operation's own dispatch on
     // each value's kind (7.3.2 GetV, 7.1.18 ToObject). A nullish value
     // names its TypeError arm; a String, Number or Boolean reads its
@@ -763,11 +754,11 @@ pub(in crate::derive) fn judge(
         if prim & !(NULL | UNDEF) == 0 {
             verdict.get_or_insert(Verdict::Throws);
         }
-        if !s.is_call {
-            if let Some(r) = prim_absent(m, key, s.key, toks, prim) {
-                receivers.extend(r);
-                verdict.get_or_insert(Verdict::OwnDataOrAbsent);
-            }
+        if !s.is_call
+            && let Some(r) = prim_absent(m, key, s.key, toks, prim)
+        {
+            receivers.extend(r);
+            verdict.get_or_insert(Verdict::OwnDataOrAbsent);
         }
         // R9READ10 with no object beside the primitives: a call on a
         // String, Number or Boolean whose family lacks the key
@@ -776,11 +767,11 @@ pub(in crate::derive) fn judge(
         // so not `Throws`; a nullish one throws in ToObject (7.1.18). Each
         // kind is its TypeError arm, as beside an object: PerKind
         // (count-only, no claim).
-        if s.is_call {
-            if let Ok((r, _)) = beside_prims(m, key, s.key, prim, true) {
-                receivers.extend(r);
-                verdict.get_or_insert(Verdict::PerKind);
-            }
+        if s.is_call
+            && let Ok((r, _)) = beside_prims(m, key, s.key, prim, true)
+        {
+            receivers.extend(r);
+            verdict.get_or_insert(Verdict::PerKind);
         }
         verdict.get_or_insert(Verdict::No("primitive receiver".into()));
     }

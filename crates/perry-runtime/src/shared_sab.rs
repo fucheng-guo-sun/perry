@@ -26,7 +26,7 @@
 use std::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use std::collections::HashSet;
 
-std::thread_local! {
+thread_local! {
     // Shared backings are never freed today. Attribute each allocation to its
     // creator, once; receiving a shared alias contributes no new bytes.
     static BACKING_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -162,12 +162,11 @@ pub(crate) fn wrap_shared_sab(block: usize) -> *mut BufferHeader {
             .contains(&block)
     );
     unsafe {
-        let owner = crate::buffer::store::store_alloc(
+        crate::buffer::store::store_alloc(
             GC_TYPE_BUFFER_SHARED_ARRAY_BUFFER,
             crate::buffer::store::length(block) as u32,
             crate::buffer::store::Init::Foreign(crate::buffer::store::owner_data(block)),
-        );
-        owner
+        )
     }
 }
 

@@ -40,6 +40,7 @@ mod header_brand_tests;
 mod iter;
 mod mutate;
 mod numeric;
+mod numeric_direct;
 mod numeric_offset;
 mod numeric_read;
 mod numeric_write;
@@ -101,6 +102,7 @@ pub use own_props::{
     buffer_inherited_get, buffer_inherited_has, buffer_own_prop_names, buffer_read_own_prop,
     buffer_set_own_prop,
 };
+pub(crate) use transfer_view::view_as_buffer;
 // The validated detach entry point outside this crate (WHATWG byte streams).
 pub use transfer_view::{
     TransferAs, TransferRefusal, UNTRANSFERABLE_MESSAGE, is_shared_view, transfer_view,
@@ -169,7 +171,10 @@ pub use u8_codec::{
 };
 
 // ---- Re-exports: indexed access / slice / Uint8Array.set ----
-pub(crate) use access::{buffer_at, buffer_slice_copy, copy_byte_range};
+pub(crate) use access::{
+    buffer_at, copy_byte_range, slice_copy_after_conversions, subarray_after_conversions,
+    subarray_length,
+};
 pub use access::{
     js_buffer_get, js_buffer_index_get_value, js_buffer_set, js_buffer_set_from,
     js_buffer_set_from_value, js_buffer_slice,
@@ -185,9 +190,9 @@ pub use copy_write::{js_buffer_copy, js_buffer_write, js_buffer_write_len};
 // ---- Re-exports: compare / search ----
 pub(crate) use cmp::{SEARCH_TO_END, buffer_index_of_in, buffer_last_index_of_in};
 pub use cmp::{
-    js_buffer_compare, js_buffer_compare_range, js_buffer_equals, js_buffer_index_of,
-    js_buffer_index_of_enc, js_buffer_last_index_of, js_buffer_last_index_of_enc,
-    js_buffer_to_json, unbox_buffer_ptr,
+    js_buffer_compare, js_buffer_compare_range, js_buffer_compare_values, js_buffer_equals,
+    js_buffer_index_of, js_buffer_index_of_enc, js_buffer_last_index_of,
+    js_buffer_last_index_of_enc, js_buffer_to_json, unbox_buffer_ptr,
 };
 
 // ---- Re-exports: random / swap mutators ----
@@ -229,7 +234,7 @@ pub(crate) use iter::{dispatch_buffer_iterator_method_builtin, dispatch_buffer_i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perry_base64::Engine as _;
+    use perry_codec::base64::Engine as _;
 
     #[test]
     fn null_array_factories_keep_their_final_brand() {
@@ -525,14 +530,14 @@ mod tests {
     #[test]
     fn test_base64_encode_decode() {
         let original = b"Hello, World!";
-        let encoded = perry_base64::engine::general_purpose::STANDARD.encode(original);
+        let encoded = perry_codec::base64::engine::general_purpose::STANDARD.encode(original);
         let decoded = decode_base64(encoded.as_bytes());
         assert_eq!(decoded, original);
     }
 
     #[test]
     fn base64_strings_match_the_shared_codec_for_every_tail_length() {
-        use perry_base64::engine::general_purpose::{
+        use perry_codec::base64::engine::general_purpose::{
             STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
         };
         for len in 0..=10u8 {

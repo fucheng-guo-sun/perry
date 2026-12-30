@@ -38,12 +38,13 @@ pub mod zstack;
 pub use crate::pointer::{set_on_click, set_on_double_click, set_on_hover};
 use gtk4::Widget;
 use gtk4::prelude::*;
+use perry_ui::style::{Border, Gradient, Shadow};
 use perry_ui::{ControlSize, color::css};
 use std::cell::RefCell;
 
 thread_local! {
     /// Map from widget handle (1-based) to gtk4::Widget
-    static WIDGETS: RefCell<Vec<Widget>> = RefCell::new(Vec::new());
+    static WIDGETS: RefCell<Vec<Widget>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Store a widget and return its handle (1-based i64).
@@ -87,11 +88,11 @@ pub fn clear_children(handle: i64) {
             }
         } else if let Some(frame) = parent.downcast_ref::<gtk4::Frame>() {
             // Section: clear the inner box
-            if let Some(inner) = frame.child() {
-                if let Some(inner_box) = inner.downcast_ref::<gtk4::Box>() {
-                    while let Some(child) = inner_box.first_child() {
-                        inner_box.remove(&child);
-                    }
+            if let Some(inner) = frame.child()
+                && let Some(inner_box) = inner.downcast_ref::<gtk4::Box>()
+            {
+                while let Some(child) = inner_box.first_child() {
+                    inner_box.remove(&child);
                 }
             }
         }
@@ -162,10 +163,10 @@ pub fn add_child(parent_handle: i64, child_handle: i64) {
             }
         } else if let Some(frame) = parent.downcast_ref::<gtk4::Frame>() {
             // Section: add to the inner box
-            if let Some(inner) = frame.child() {
-                if let Some(inner_box) = inner.downcast_ref::<gtk4::Box>() {
-                    inner_box.append(&child);
-                }
+            if let Some(inner) = frame.child()
+                && let Some(inner_box) = inner.downcast_ref::<gtk4::Box>()
+            {
+                inner_box.append(&child);
             }
         } else {
             eprintln!("perry-ui-gtk4: add_child called on unsupported parent type");
@@ -199,13 +200,13 @@ pub fn set_opacity(handle: i64, opacity: f64) {
 }
 
 thread_local! {
-    /// Joint border state per widget handle: `(color, width)`. Both
+    /// Joint border state per widget handle. Both
     /// setters update this and re-emit the CSS rule together, because
     /// CSS requires `border-style: solid` + a non-zero width + a color
     /// all in the same provider for a border to actually render.
     /// Setting only one would otherwise be silently ignored.
-    static BORDER_STATE: RefCell<std::collections::HashMap<i64, (Option<(f64, f64, f64, f64)>, Option<f64>)>>
-        = RefCell::new(std::collections::HashMap::new());
+    static BORDER_STATE: RefCell<std::collections::HashMap<i64, Border>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 /// Regenerate the per-handle border CSS from the joint state.
@@ -213,14 +214,14 @@ fn apply_border_css(handle: i64) {
     let Some(widget) = get_widget(handle) else {
         return;
     };
-    let (color, width) =
-        BORDER_STATE.with(|s| s.borrow().get(&handle).copied().unwrap_or((None, None)));
+    let Border { color, width } =
+        BORDER_STATE.with(|s| s.borrow().get(&handle).copied().unwrap_or_default());
     // Defaults (black, 1px) let either setter alone produce a visible border, as on CALayer.
-    let (r, g, b, a) = color.unwrap_or((0.0, 0.0, 0.0, 1.0));
+    let color = color.unwrap_or([0.0, 0.0, 0.0, 1.0]);
     let w = width.unwrap_or(1.0);
     let class_name = format!("perry-bd-{}", handle);
     widget.remove_css_class(&class_name);
-    let rgba = css([r, g, b, a]);
+    let rgba = css(color);
     let decl = format!("border: {}px solid {};", w as i32, rgba);
     let is_button = widget.downcast_ref::<gtk4::Button>().is_some();
     if is_button {
@@ -245,9 +246,7 @@ fn apply_border_css(handle: i64) {
 /// Set border color. Joint state with `set_border_width`.
 pub fn set_border_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
     BORDER_STATE.with(|s| {
-        let mut state = s.borrow_mut();
-        let entry = state.entry(handle).or_insert((None, None));
-        entry.0 = Some((r, g, b, a));
+        s.borrow_mut().entry(handle).or_default().color = Some([r, g, b, a]);
     });
     apply_border_css(handle);
 }
@@ -255,9 +254,7 @@ pub fn set_border_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
 /// Set border width. Joint state with `set_border_color`.
 pub fn set_border_width(handle: i64, width: f64) {
     BORDER_STATE.with(|s| {
-        let mut state = s.borrow_mut();
-        let entry = state.entry(handle).or_insert((None, None));
-        entry.1 = Some(width);
+        s.borrow_mut().entry(handle).or_default().width = Some(width);
     });
     apply_border_css(handle);
 }
@@ -347,16 +344,13 @@ pub fn set_corner_radius(handle: i64, radius: f64) {
 /// Like `set_corner_radius`, the rule is scoped to a per-handle `perry-sh-{handle}` class:
 /// display-level at USER priority for buttons, widget-level otherwise. The class is removed
 /// before re-adding so repeated calls do not pile up stale providers.
-pub fn set_shadow(
-    handle: i64,
-    r: f64,
-    g: f64,
-    b: f64,
-    a: f64,
-    blur: f64,
-    offset_x: f64,
-    offset_y: f64,
-) {
+pub fn set_shadow(handle: i64, shadow: Shadow) {
+    let Shadow {
+        color: [r, g, b, a],
+        blur,
+        offset_x,
+        offset_y,
+    } = shadow;
     if let Some(widget) = get_widget(handle) {
         let class_name = format!("perry-sh-{}", handle);
         widget.remove_css_class(&class_name);
@@ -417,18 +411,12 @@ pub fn set_background_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
 }
 
 /// Set a linear gradient background on a widget via CSS.
-pub fn set_background_gradient(
-    handle: i64,
-    r1: f64,
-    g1: f64,
-    b1: f64,
-    a1: f64,
-    r2: f64,
-    g2: f64,
-    b2: f64,
-    a2: f64,
-    direction: f64,
-) {
+pub fn set_background_gradient(handle: i64, gradient: Gradient) {
+    let Gradient {
+        from: [r1, g1, b1, a1],
+        to: [r2, g2, b2, a2],
+        direction,
+    } = gradient;
     if let Some(widget) = get_widget(handle) {
         let angle = if direction < 0.5 {
             "to bottom"
@@ -526,10 +514,10 @@ pub fn set_height(handle: i64, height: f64) {
 /// Set distribution on a GtkBox (stack).
 /// 0 = Fill (default), 1 = FillEqually (homogeneous).
 pub fn set_distribution(handle: i64, distribution: i64) {
-    if let Some(widget) = get_widget(handle) {
-        if let Some(container) = widget.downcast_ref::<gtk4::Box>() {
-            container.set_homogeneous(distribution == 1);
-        }
+    if let Some(widget) = get_widget(handle)
+        && let Some(container) = widget.downcast_ref::<gtk4::Box>()
+    {
+        container.set_homogeneous(distribution == 1);
     }
 }
 
@@ -538,35 +526,35 @@ pub fn set_distribution(handle: i64, distribution: i64) {
 /// 5 (Leading) → Start, 9 (CenterX) → Center, 7 (Width/Fill) → Fill
 /// 3 (Top) → Start, 12 (CenterY) → Center, 4 (Bottom) → End
 pub fn set_alignment(handle: i64, alignment: i64) {
-    if let Some(widget) = get_widget(handle) {
-        if let Some(container) = widget.downcast_ref::<gtk4::Box>() {
-            let is_vertical = container.orientation() == gtk4::Orientation::Vertical;
-            if is_vertical {
-                // Vertical stack: alignment controls children's horizontal alignment
-                let align = match alignment {
-                    5 => gtk4::Align::Start,  // Leading
-                    9 => gtk4::Align::Center, // CenterX
-                    7 => gtk4::Align::Fill,   // Width
-                    _ => gtk4::Align::Fill,
-                };
-                let mut child = container.first_child();
-                while let Some(c) = child {
-                    c.set_halign(align);
-                    child = c.next_sibling();
-                }
-            } else {
-                // Horizontal stack: alignment controls children's vertical alignment
-                let align = match alignment {
-                    3 => gtk4::Align::Start,   // Top
-                    12 => gtk4::Align::Center, // CenterY
-                    4 => gtk4::Align::End,     // Bottom
-                    _ => gtk4::Align::Fill,
-                };
-                let mut child = container.first_child();
-                while let Some(c) = child {
-                    c.set_valign(align);
-                    child = c.next_sibling();
-                }
+    if let Some(widget) = get_widget(handle)
+        && let Some(container) = widget.downcast_ref::<gtk4::Box>()
+    {
+        let is_vertical = container.orientation() == gtk4::Orientation::Vertical;
+        if is_vertical {
+            // Vertical stack: alignment controls children's horizontal alignment
+            let align = match alignment {
+                5 => gtk4::Align::Start,  // Leading
+                9 => gtk4::Align::Center, // CenterX
+                7 => gtk4::Align::Fill,   // Width
+                _ => gtk4::Align::Fill,
+            };
+            let mut child = container.first_child();
+            while let Some(c) = child {
+                c.set_halign(align);
+                child = c.next_sibling();
+            }
+        } else {
+            // Horizontal stack: alignment controls children's vertical alignment
+            let align = match alignment {
+                3 => gtk4::Align::Start,   // Top
+                12 => gtk4::Align::Center, // CenterY
+                4 => gtk4::Align::End,     // Bottom
+                _ => gtk4::Align::Fill,
+            };
+            let mut child = container.first_child();
+            while let Some(c) = child {
+                c.set_valign(align);
+                child = c.next_sibling();
             }
         }
     }
@@ -591,12 +579,11 @@ pub fn remove_child(parent_handle: i64, child_handle: i64) {
                 overlay.remove_overlay(&child);
             }
         } else if let Some(frame) = parent.downcast_ref::<gtk4::Frame>() {
-            if let Some(inner) = frame.child() {
-                if let Some(inner_box) = inner.downcast_ref::<gtk4::Box>() {
-                    if child.parent().as_ref() == Some(inner_box.upcast_ref::<Widget>()) {
-                        inner_box.remove(&child);
-                    }
-                }
+            if let Some(inner) = frame.child()
+                && let Some(inner_box) = inner.downcast_ref::<gtk4::Box>()
+                && child.parent().as_ref() == Some(inner_box.upcast_ref::<Widget>())
+            {
+                inner_box.remove(&child);
             }
         } else if child.parent().is_some() {
             child.unparent();

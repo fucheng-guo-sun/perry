@@ -302,10 +302,10 @@ fn typed_feedback_trace_path_from_env() -> Option<PathBuf> {
 
 #[cfg(any(perry_diagnostics, test))]
 fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     Ok(())
 }
@@ -425,6 +425,8 @@ mod keep_typed_feedback {
 #[used(compiler)] static K17: extern "C" fn(u64, *mut ArrayHeader, u32, f64) = js_typed_feedback_array_set_f64;
     #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)] static K18: extern "C" fn(u64, *mut ArrayHeader, u32, f64) -> *mut ArrayHeader = js_typed_feedback_array_set_f64_extend;
+    #[cfg(feature = "keepalive-anchors")]
+#[used(compiler)] static K18_SLOPPY: extern "C" fn(u64, *mut ArrayHeader, u32, f64) -> *mut ArrayHeader = js_typed_feedback_array_set_f64_extend_sloppy;
     #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)] static K19: extern "C" fn(u64, f64, i32, f64, i32) -> i32 = js_typed_feedback_plain_array_index_set_guard;
     #[cfg(feature = "keepalive-anchors")]

@@ -122,7 +122,7 @@ pub(in crate::builtins) fn intrinsic_proto_seed(m: &mut Model, t: Tok) -> Option
         TokKind::Func(_, _) | TokKind::Bound(_) | TokKind::BuiltinFn(_) | TokKind::ClassObj(_) => {
             (Family::Function, None)
         }
-        TokKind::Builtin(ns) => (members::ns_chain(*ns), None),
+        TokKind::Builtin(_) => (m.toks.family(t)?, None),
         TokKind::Obj(tm, _) => match &m.tmpls[*tm as usize].kind {
             TmplKind::Arr { .. } => (Family::Array, None),
             TmplKind::BObj { what, .. } => (members::bobj_family(what), Some(*what)),
@@ -153,7 +153,6 @@ pub(crate) fn bound_root(m: &Model, t: Tok) -> Tok {
 pub(crate) fn chain_ns(m: &Model, t: Tok) -> Option<BuiltinNs> {
     match &m.toks[t as usize] {
         TokKind::Bound(b) => chain_ns(m, m.bound_root[*b as usize]),
-        TokKind::Obj(_, _) if m.virt_protos.contains_key(&t) => None,
         TokKind::Obj(tm, _) => match &m.tmpls[*tm as usize].kind {
             TmplKind::Arr { .. } => Some(BuiltinNs::Array),
             TmplKind::BObj {
@@ -168,15 +167,10 @@ pub(crate) fn chain_ns(m: &Model, t: Tok) -> Option<BuiltinNs> {
             let tm = &m.tmpls[*tm as usize];
             (tm.parent.is_none() && tm.parent_value.is_none()).then_some(BuiltinNs::Function)
         }
-        TokKind::Builtin(ns) if members::ns_chain(*ns) == Family::Function => {
+        TokKind::Builtin(_) if m.toks.family(t) == Some(Family::Function) => {
             Some(BuiltinNs::Function)
         }
-        TokKind::NativeProto(_, ns)
-            if matches!(
-                ns,
-                Some(BuiltinNs::TypedArray | BuiltinNs::TypedArrayKind(_))
-            ) =>
-        {
+        TokKind::NativeProto(_, Some(BuiltinNs::TypedArray | BuiltinNs::TypedArrayKind(_))) => {
             Some(BuiltinNs::TypedArray)
         }
         _ => None,

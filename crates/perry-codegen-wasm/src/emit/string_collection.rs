@@ -276,12 +276,6 @@ impl WasmModuleEmitter {
             "set_size",
             "set_clear",
             "set_values",
-            "collection_cursor_next",
-            "collection_cursor_epoch",
-            "collection_cursor_release",
-            "set_value_at",
-            "map_entry_key_at",
-            "map_entry_value_at",
             "date_new_val",
             "date_get_time",
             "date_to_iso_string",
@@ -549,11 +543,11 @@ impl WasmModuleEmitter {
         match stmt {
             Stmt::Let { id, name, init, .. } => {
                 // A `PreallocateTdzBoxes` before this `Let` left a placeholder.
-                if let Some(slot) = self.tdz_names.get_mut(&(self.current_mod_idx, *id)) {
-                    if slot.is_empty() {
-                        *slot = name.clone();
-                        self.intern_string(name);
-                    }
+                if let Some(slot) = self.tdz_names.get_mut(&(self.current_mod_idx, *id))
+                    && slot.is_empty()
+                {
+                    *slot = name.clone();
+                    self.intern_string(name);
                 }
                 if let Some(e) = init {
                     self.collect_strings_in_expr(e);

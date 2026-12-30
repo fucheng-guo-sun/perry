@@ -39,6 +39,7 @@
 //! refused source that is its last operand is applied to the function object,
 //! which reads an Array in place where the vector would copy it.
 
+use crate::lower_call::property_get::dynamic_dispatch::tower::TowerOwner;
 use anyhow::Result;
 use perry_hir::{CallArg, Expr};
 
@@ -184,6 +185,17 @@ fn late_may_collect(ctx: &FnCtx<'_>, late: &[&Expr]) -> bool {
     })
 }
 
+/// The operands of the call and where they are put.
+#[derive(Clone, Copy)]
+struct SpreadOperands<'r, 'a> {
+    held: &'r [Held],
+    args: &'a [CallArg],
+    stack_at: Option<usize>,
+    need: usize,
+}
+
+type RefusedLast<'f> = fn(&mut FnCtx<'f>, &[String], &[String], &Expr, &str) -> Result<String>;
+
 /// The spread argument producer.
 ///
 /// * **stack form** (`stack_at`): the source is admitted when nobody can
@@ -205,10 +217,12 @@ fn late_may_collect(ctx: &FnCtx<'_>, late: &[&Expr]) -> bool {
 fn produce<'f, 'a>(
     ctx: &mut FnCtx<'f>,
     roots: &mut rooting::RootedGroup<'a>,
-    held: &[Held],
-    args: &'a [CallArg],
-    stack_at: Option<usize>,
-    need: usize,
+    SpreadOperands {
+        held,
+        args,
+        stack_at,
+        need,
+    }: SpreadOperands<'_, 'a>,
     direct: impl FnOnce(
         &mut FnCtx<'f>,
         &[String],
@@ -217,7 +231,7 @@ fn produce<'f, 'a>(
         &str,
     ) -> Result<Vec<(String, String)>>,
     vector: impl Fn(&mut FnCtx<'f>, &[String], &str) -> Result<String>,
-    refused_last: Option<fn(&mut FnCtx<'f>, &[String], &[String], &Expr, &str) -> Result<String>>,
+    refused_last: Option<RefusedLast<'f>>,
 ) -> Result<String> {
     let Some(k) = stack_at else {
         // Vector form: evaluating the operands in order is the drain.
@@ -237,7 +251,7 @@ fn produce<'f, 'a>(
     for (i, e) in exprs[..late_at].iter().enumerate() {
         let collects = rooting::any_operand_may_collect(ctx, exprs[i + 1..late_at].iter().copied())
             || late_may_collect(ctx, late);
-        idxs.push(roots.lower(ctx, *e, collects)?);
+        idxs.push(roots.lower(ctx, e, collects)?);
     }
     let read_vals = |ctx: &mut FnCtx<'f>, roots: &rooting::RootedGroup<'a>| {
         idxs.iter()
@@ -267,7 +281,7 @@ fn produce<'f, 'a>(
         let late_vals = rooting::with_rooted_group(ctx, late.len(), |ctx, group| {
             for (i, e) in late.iter().enumerate() {
                 let collects = late_may_collect(ctx, &late[i + 1..]);
-                group.lower(ctx, *e, collects)?;
+                group.lower(ctx, e, collects)?;
             }
             group.reread_all(ctx)
         })?;
@@ -408,7 +422,12 @@ pub(super) fn emit(ctx: &mut FnCtx<'_>, s: Site<'_>) -> Result<String> {
     let pre_lookup = if s.split {
         crate::expr::calls::emit_call_location_at(ctx, s.call_byte_offset);
         let lookup = crate::expr::method_site::emit_method_site_lookup_unless(
-            ctx, s.property, &recv, &method_id, &claimed,
+            ctx,
+            s.property,
+            &recv,
+            &method_id,
+            &[],
+            &claimed,
         );
         let protect =
             stack_at.is_none() || rooting::any_operand_may_collect(ctx, exprs.iter().copied());
@@ -438,10 +457,12 @@ pub(super) fn emit(ctx: &mut FnCtx<'_>, s: Site<'_>) -> Result<String> {
     let result = produce(
         ctx,
         &mut roots,
-        &held,
-        s.args,
-        stack_at,
-        need,
+        SpreadOperands {
+            held: &held,
+            args: s.args,
+            stack_at,
+            need,
+        },
         |ctx, h, parts, default_l, merge_l| {
             tower.emit_direct_switch(ctx, &h[0], parts, default_l, merge_l)
         },
@@ -481,10 +502,12 @@ pub(crate) fn emit_function(
         let result = produce(
             ctx,
             &mut roots,
-            &[],
-            args,
-            stack_at,
-            need,
+            SpreadOperands {
+                held: &[],
+                args,
+                stack_at,
+                need,
+            },
             |ctx, _, parts, _, merge_l| {
                 let values = params(ctx, parts, fixed, &undefined);
                 let v = call(ctx, &values);
@@ -576,10 +599,12 @@ pub(crate) fn emit_value(
     let result = produce(
         ctx,
         &mut roots,
-        &[Held::Root(callee_idx)],
-        args,
-        stack_at,
-        need,
+        SpreadOperands {
+            held: &[Held::Root(callee_idx)],
+            args,
+            stack_at,
+            need,
+        },
         |ctx, held, parts, _, merge_l| {
             let values = params(ctx, parts, fixed, &undefined);
             let v = body.emit_call(ctx, &held[0], &values);
@@ -836,8 +861,10 @@ impl Tower<'_, '_> {
                         &recv_handle,
                         &slices,
                         layout_proven,
-                        owner,
-                        s.implementors[i].0,
+                        TowerOwner {
+                            owner,
+                            cid: s.implementors[i].0,
+                        },
                     )
                 }
                 None => ctx.block().call(DOUBLE, &fname, &slices),
@@ -871,12 +898,7 @@ impl Tower<'_, '_> {
         let mut phi = self.emit_direct_switch(ctx, recv_box, &parts, &generic_l, &merge_l)?;
         ctx.current_block = generic_idx;
         let by_id = |ctx: &mut FnCtx<'_>| {
-            crate::expr::call_spread::emit_method_apply_by_id(
-                ctx,
-                recv_box,
-                &self.method_id,
-                vector,
-            )
+            crate::expr::call_spread::emit_method_apply_by_id(ctx, recv_box, self.method_id, vector)
         };
         let v = match pre_value {
             None => by_id(ctx),

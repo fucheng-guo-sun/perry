@@ -19,9 +19,9 @@
 //!   handles; any other value is walked by element [[Get]].
 //! - The result is by `ReturnKind`: a handle or a promise is a native-born
 //!   value (R-EXT-RESULT); the others are the matching primitive.
-//! A perry/ui name without a row keeps the sink and the unknown result.
-//! Codegen lowers some calls by hand (`perry_dispatch::PERRY_UI_HAND_TABLE`
-//! declares those, and is consulted first, as codegen's branches are).
+//!   A perry/ui name without a row keeps the sink and the unknown result.
+//!   Codegen lowers some calls by hand (`perry_dispatch::PERRY_UI_HAND_TABLE`
+//!   declares those, and is consulted first, as codegen's branches are).
 use super::*;
 use perry_dispatch::{ArgKind, CbArg, CbResult, MethodRow, ReturnKind};
 
@@ -46,9 +46,6 @@ impl<'a> Gen<'a> {
         args: &[Expr],
         a: &[NodeId],
     ) -> Option<NodeId> {
-        if self.m.unit_mode {
-            return None;
-        }
         let (row, hand) = Self::ui_row(recv.is_some(), method)?;
         // A callback this call is handed may run inside it (a run loop),
         // and any callback of the module may run in a loop this call runs.
@@ -79,10 +76,8 @@ impl<'a> Gen<'a> {
             },
         };
         for (i, &n) in a.iter().enumerate() {
-            match kinds[i] {
-                Some(kind) => self.ui_arg(fx, kind, n, args.get(i), &why),
-                // Codegen lowers no argument past the row's.
-                None => {}
+            if let Some(kind) = kinds[i] {
+                self.ui_arg(fx, kind, n, args.get(i), &why)
             }
         }
         Some(match row.ret {
@@ -130,7 +125,7 @@ impl<'a> Gen<'a> {
             }
             // The items' ToString is not modeled here: the argument keeps
             // its sink.
-            ArgKind::TextItems => self.to_sink(n, why),
+            ArgKind::TextItems => self.send_to_sink(n, why),
             // An array literal is never made: each element is read as a
             // handle. Any other value is walked by element [[Get]], whose
             // values are read as handles.
@@ -141,7 +136,7 @@ impl<'a> Gen<'a> {
             }
             // The style keys are not modeled here: the argument keeps its
             // sink.
-            ArgKind::Style => self.to_sink(n, why),
+            ArgKind::Style => self.send_to_sink(n, why),
             ArgKind::Held => {
                 let held = self.m.ui_held_node();
                 self.m.edge(n, held);
@@ -178,7 +173,7 @@ impl<'a> Gen<'a> {
                         self.m.edge(ret, held);
                     }
                     // A `then` the runtime calls is not modeled here.
-                    CbResult::Promise => self.to_sink(ret, why),
+                    CbResult::Promise => self.send_to_sink(ret, why),
                 }
             }
             // Codegen reads an object literal's listed keys by their kind

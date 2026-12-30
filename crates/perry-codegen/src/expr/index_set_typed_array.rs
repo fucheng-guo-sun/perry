@@ -17,6 +17,7 @@
 //! lowering is the caller's to close, and `index_set.rs`'s `#5525` arm is one
 //! of the sites #7640 records as still open.
 
+use crate::expr::index_set_guarded::InboundsStoreMode;
 use anyhow::Result;
 
 use crate::types::{DOUBLE, F32, I1, I8, I16, I32, I64};
@@ -101,12 +102,14 @@ pub(super) fn lower_inline_dyn_typed_array_set(
         super::index_set_guarded::StoreIndex::CanonicalOfDouble(idx_d),
         val_double,
         "dynarr.set",
-        facts.layout_note_needed,
-        facts.write_barrier_needed,
-        facts.value_is_numeric,
-        // An untyped receiver that brands as an Array here may be anyone's:
-        // the slow arm writes no binding, and neither does the grow.
-        super::index_set_guarded::AppendGrow::forwarded(),
+        InboundsStoreMode {
+            layout_note_needed: facts.layout_note_needed,
+            write_barrier_needed: facts.write_barrier_needed,
+            value_is_numeric: facts.value_is_numeric,
+            // An untyped receiver that brands as an Array here may be anyone's:
+            // the slow arm writes no binding, and neither does the grow.
+            append_grow: super::index_set_guarded::AppendGrow::forwarded(),
+        },
         |ctx| {
             ctx.block().br(&slow_label);
             Ok(val_double.to_owned())
@@ -299,8 +302,8 @@ fn emit_inline_ta_set(
         let val_bits = blk.bitcast_double_to_i64(val_double);
         // Sign-closed, so a HANDLE_TAG object is not stored as its NaN bits.
         let val_is_plain_number = crate::codegen::emit_plain_number_bits_test(blk, &val_bits);
-        let g = blk.and(I1, &is_ptr, &addr_match);
-        let g = blk.and(I1, &g, &kind_ok);
+        let g = blk.and(I1, is_ptr, addr_match);
+        let g = blk.and(I1, &g, kind_ok);
         let g = blk.and(I1, &g, &idx_ge0);
         let g = blk.and(I1, &g, &val_is_plain_number);
         blk.and(I1, &g, &idx_lt)
@@ -315,7 +318,7 @@ fn emit_inline_ta_set(
         let idx_back = blk.sitofp(I64, &idx_i64, DOUBLE);
         let is_int = blk.fcmp("oeq", &idx_back, idx_d);
         let len = &access.len;
-        let len_i64 = blk.zext(I32, &len, I64);
+        let len_i64 = blk.zext(I32, len, I64);
         let in_bounds = blk.icmp_ult(I64, &idx_i64, &len_i64);
         blk.and(I1, &is_int, &in_bounds)
     };
@@ -381,61 +384,73 @@ fn emit_inline_ta_set(
     emit_inline_ta_int_store(
         ctx,
         b_i8,
-        &idx_i64,
-        &data_base,
-        &merge_label,
-        "0",
-        &val_i32,
+        TaIntStore {
+            idx_i64: &idx_i64,
+            data_base: &data_base,
+            merge_label: &merge_label,
+            shift: "0",
+            val_i32: &val_i32,
+        },
         I8,
     );
     emit_inline_ta_int_store(
         ctx,
         b_u8,
-        &idx_i64,
-        &data_base,
-        &merge_label,
-        "0",
-        &val_i32,
+        TaIntStore {
+            idx_i64: &idx_i64,
+            data_base: &data_base,
+            merge_label: &merge_label,
+            shift: "0",
+            val_i32: &val_i32,
+        },
         I8,
     );
     emit_inline_ta_int_store(
         ctx,
         b_i16,
-        &idx_i64,
-        &data_base,
-        &merge_label,
-        "1",
-        &val_i32,
+        TaIntStore {
+            idx_i64: &idx_i64,
+            data_base: &data_base,
+            merge_label: &merge_label,
+            shift: "1",
+            val_i32: &val_i32,
+        },
         I16,
     );
     emit_inline_ta_int_store(
         ctx,
         b_u16,
-        &idx_i64,
-        &data_base,
-        &merge_label,
-        "1",
-        &val_i32,
+        TaIntStore {
+            idx_i64: &idx_i64,
+            data_base: &data_base,
+            merge_label: &merge_label,
+            shift: "1",
+            val_i32: &val_i32,
+        },
         I16,
     );
     emit_inline_ta_int_store(
         ctx,
         b_i32,
-        &idx_i64,
-        &data_base,
-        &merge_label,
-        "2",
-        &val_i32,
+        TaIntStore {
+            idx_i64: &idx_i64,
+            data_base: &data_base,
+            merge_label: &merge_label,
+            shift: "2",
+            val_i32: &val_i32,
+        },
         I32,
     );
     emit_inline_ta_int_store(
         ctx,
         b_u32,
-        &idx_i64,
-        &data_base,
-        &merge_label,
-        "2",
-        &val_i32,
+        TaIntStore {
+            idx_i64: &idx_i64,
+            data_base: &data_base,
+            merge_label: &merge_label,
+            shift: "2",
+            val_i32: &val_i32,
+        },
         I32,
     );
     // F32: fptrunc the double to float, store.
@@ -470,20 +485,31 @@ fn emit_inline_ta_set(
     })
 }
 
+/// The lowered operands of the store.
+#[derive(Clone, Copy)]
+pub(crate) struct TaIntStore<'a> {
+    pub(crate) idx_i64: &'a str,
+    pub(crate) data_base: &'a str,
+    pub(crate) merge_label: &'a str,
+    pub(crate) shift: &'a str,
+    pub(crate) val_i32: &'a str,
+}
+
 /// Emit one per-kind integer typed-array element store block for
 /// [`lower_inline_dyn_typed_array_set`]: switches to `blk_idx`, computes the
 /// element address (`data_base + (idx << shift)`), narrows the shared
 /// ToInt32-coerced `val_i32` to `elem_ty`, stores it, and branches to
 /// `merge_label`.
-#[allow(clippy::too_many_arguments)]
 fn emit_inline_ta_int_store(
     ctx: &mut FnCtx<'_>,
     blk_idx: usize,
-    idx_i64: &str,
-    data_base: &str,
-    merge_label: &str,
-    shift: &str,
-    val_i32: &str,
+    TaIntStore {
+        idx_i64,
+        data_base,
+        merge_label,
+        shift,
+        val_i32,
+    }: TaIntStore<'_>,
     elem_ty: crate::types::LlvmType,
 ) {
     ctx.current_block = blk_idx;

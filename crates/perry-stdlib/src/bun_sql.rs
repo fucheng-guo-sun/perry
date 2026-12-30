@@ -417,7 +417,7 @@ fn sqlite_config_from_url(input: &str) -> (String, Option<BunSqliteOpenMode>) {
                 .map(|mode| match mode {
                     "ro" => BunSqliteOpenMode::ReadOnly,
                     "rw" => BunSqliteOpenMode::ReadWrite,
-                    "rwc" => BunSqliteOpenMode::ReadWriteCreate,
+                    "rwc" => BunSqliteOpenMode::Create,
                     _ => throw_plain_type("SQLite URL mode must be one of: ro, rw, rwc"),
                 });
             return (
@@ -446,7 +446,7 @@ fn normalize_sqlite_config(input: &str) -> (String, Option<BunSqliteOpenMode>) {
 
 /// `new SQL(config?, options?)` / `SQL(config?, options?)` from `"bun"`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_bun_sql_new(config_value: f64, options_value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_bun_sql_new(config_value: f64, options_value: f64) -> f64 {
     let scope = RuntimeHandleScope::new();
     let config = scope.root_nanbox_f64(config_value);
     let explicit_options = scope.root_nanbox_f64(options_value);
@@ -491,14 +491,14 @@ pub unsafe extern "C" fn js_bun_sql_new(config_value: f64, options_value: f64) -
     let handle = open_bun_sqlite_database(path, effective_options.get_nanbox_f64(), url_mode);
     let client = scope.root_nanbox_f64(make_client(handle, onclose.get_nanbox_f64()));
 
-    if let Some(onconnect) = onconnect {
-        if let Some(callback) = closure_ptr_from_value(onconnect.get_nanbox_f64()) {
-            js_closure_call1(
-                callback,
-                perry_runtime::closure::plain_call_receiver(),
-                client.get_nanbox_f64(),
-            );
-        }
+    if let Some(onconnect) = onconnect
+        && let Some(callback) = closure_ptr_from_value(onconnect.get_nanbox_f64())
+    {
+        js_closure_call1(
+            callback,
+            perry_runtime::closure::plain_call_receiver(),
+            client.get_nanbox_f64(),
+        );
     }
     client.get_nanbox_f64()
 }
@@ -592,7 +592,7 @@ mod tests {
         );
         assert_eq!(
             normalize_sqlite_config("sqlite:created.db?mode=rwc").1,
-            Some(BunSqliteOpenMode::ReadWriteCreate)
+            Some(BunSqliteOpenMode::Create)
         );
     }
 }

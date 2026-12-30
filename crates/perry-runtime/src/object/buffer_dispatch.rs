@@ -168,7 +168,7 @@ pub(crate) fn throw_unknown_encoding(value: f64) -> ! {
 /// A string `end` is the encoding, and a string `byteOffset` is the encoding
 /// in its place. Any other `byteOffset` is `+byteOffset`; NaN (`undefined`,
 /// `{}`, `"x"` …) searches the whole buffer. `end` is an exclusive bound: the
-/// length when undefined, 0 when NaN. A number `value` is a byte, whatever the
+/// length when undefined or past it, 0 for NaN. A number `value` is a byte, whatever the
 /// encoding; a string takes the encoding, an unknown name throwing
 /// `ERR_UNKNOWN_ENCODING`; a byte view (`isUint8Array`) takes it too, an
 /// unknown name searching as utf8. Any other `value` throws
@@ -205,9 +205,8 @@ pub(crate) unsafe fn node_buffer_search(
     let end = if JSValue::from_bits(end.to_bits()).is_undefined() {
         len
     } else {
-        let end = crate::builtins::js_number_coerce(end);
-        // Saturating, like the offset; the search clamps both to the data.
-        if end.is_nan() { 0 } else { end as i64 }
+        // The cast saturates, and NaN is 0.
+        crate::builtins::js_number_coerce(end) as i64
     };
     let offset = crate::builtins::js_number_coerce(offset);
     let start = match (offset.is_nan(), last) {
@@ -268,7 +267,7 @@ fn is_buffer_target(value: f64, any_view: bool) -> bool {
 /// without this guard a number/boolean argument's bit pattern is masked into a
 /// bogus pointer and dereferenced (segfault). `name` is node's parameter name
 /// (`target` / `otherBuffer`); `any_view` is set for `copy`.
-fn validate_buffer_target(value: f64, name: &str, any_view: bool) {
+pub(crate) fn validate_buffer_target(value: f64, name: &str, any_view: bool) {
     if is_buffer_target(value, any_view) {
         return;
     }
@@ -590,7 +589,7 @@ pub(crate) unsafe fn array_buffer_slice(addr: usize, args: crate::gc::RootedArgs
         detached_error();
     }
     let result = buffer.with_mut_ptr::<crate::buffer::BufferHeader, _>(|buf| {
-        crate::buffer::buffer_slice_copy(buf, start, end)
+        crate::buffer::slice_copy_after_conversions(buf, len as usize, start, end)
     });
     f64::from_bits(JSValue::pointer(result as *mut u8).bits())
 }
@@ -638,18 +637,16 @@ pub(crate) unsafe fn dispatch_written_buffer_lookup(
     method_name: &str,
     args: crate::gc::RootedArgs<'_>,
 ) -> Option<f64> {
-    if !crate::buffer::buffer_has_own_prop(addr, method_name) {
-        if let Some(member) = buffer_written_member_lookup(addr, method_name) {
-            if let Some(builtin) =
-                crate::object::native_module::callable_exports::buffer_prototype_thunk_method(
-                    member,
-                )
-            {
-                return dispatch_builtin_buffer_body(addr, builtin, args, false);
-            }
-            let buf_f64 = f64::from_bits(JSValue::pointer(addr as *mut u8).bits());
-            return call_buffer_member(member, buf_f64, &args.to_vec());
+    if !crate::buffer::buffer_has_own_prop(addr, method_name)
+        && let Some(member) = buffer_written_member_lookup(addr, method_name)
+    {
+        if let Some(builtin) =
+            crate::object::native_module::callable_exports::buffer_prototype_thunk_method(member)
+        {
+            return dispatch_builtin_buffer_body(addr, builtin, args, false);
         }
+        let buf_f64 = f64::from_bits(JSValue::pointer(addr as *mut u8).bits());
+        return call_buffer_member(member, buf_f64, &args.to_vec());
     }
     dispatch_builtin_buffer_method(addr, method_name, args)
 }
@@ -1038,33 +1035,32 @@ pub(crate) unsafe fn dispatch_builtin_buffer_body(
             let scope = crate::gc::RuntimeHandleScope::new();
             let buffer = scope.root_raw_mut_ptr(buf_ptr);
             let len = buffer.with_mut_ptr::<crate::buffer::BufferHeader, _>(|buf| {
-                crate::buffer::store::length(buf as usize) as i32
+                crate::buffer::subarray_length(buf)
             });
             let start = arg_i32(0);
-            let end = if args.len() >= 2 && !JSValue::from_bits(args.at(1).to_bits()).is_undefined()
-            {
-                arg_i32(1)
-            } else {
-                len
-            };
-            let source_is_uint8array = crate::buffer::is_uint8array_buffer(addr);
-            let result = buffer.with_mut_ptr::<crate::buffer::BufferHeader, _>(|buf| {
-                if method_name == "slice" && source_is_uint8array {
-                    crate::buffer::buffer_slice_copy(buf, start, end)
-                } else {
-                    crate::buffer::js_buffer_slice(buf, start, end)
-                }
-            });
+            let has_end =
+                args.len() >= 2 && !JSValue::from_bits(args.at(1).to_bits()).is_undefined();
+            let end = if has_end { arg_i32(1) } else { len as i32 };
             // #10873 (ES2024 %TypedArray%.prototype.subarray): a subarray of a
             // length-tracking view taken WITHOUT an `end` is itself
             // length-tracking; with an `end` it is fixed-length (the default
             // every view over a resizable buffer is registered with). Node's
             // `Buffer.prototype.subarray` always passes one.
-            if method_name == "subarray"
-                && (args.len() < 2 || JSValue::from_bits(args.at(1).to_bits()).is_undefined())
+            let tracks_length = method_name == "subarray"
+                && !has_end
                 && !crate::buffer::is_node_buffer(addr)
-                && crate::buffer::view::is_length_tracking(addr)
-            {
+                && crate::buffer::view::is_length_tracking(addr);
+            let copies = method_name == "slice" && crate::buffer::is_uint8array_buffer(addr);
+            let result = buffer.with_mut_ptr::<crate::buffer::BufferHeader, _>(|buf| {
+                if copies {
+                    crate::buffer::slice_copy_after_conversions(buf, len as usize, start, end)
+                } else if super::typed_array_proto_thunks::indices_ran_no_code(args) {
+                    crate::buffer::js_buffer_slice(buf, start, end)
+                } else {
+                    crate::buffer::subarray_after_conversions(buf, len, start, end, tracks_length)
+                }
+            });
+            if tracks_length {
                 crate::buffer::view::mark_length_tracking(result as usize);
             }
             f64::from_bits(JSValue::pointer(result as *mut u8).bits())
@@ -1098,6 +1094,11 @@ pub(crate) unsafe fn dispatch_builtin_buffer_body(
                 dst_bits
             };
             let dst_ptr = dst_addr as *mut crate::buffer::BufferHeader;
+            if crate::buffer::is_out_of_bounds_data_view(dst_addr as usize) {
+                crate::collection_iter::throw_type_error(
+                    "Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer",
+                );
+            }
             let target_start = if args.len() >= 2 { arg_i32(1) } else { 0 };
             let source_start = if args.len() >= 3 { arg_i32(2) } else { 0 };
             let source_end = if args.len() >= 4 {
@@ -1416,14 +1417,14 @@ pub(crate) unsafe fn dispatch_builtin_buffer_body(
         // validates callbacks and reads the typed store); it returns `None` for
         // names it doesn't implement.
         _ => {
-            if super::typed_array_proto_thunks::is_typed_array_buffer(addr) {
-                if let Some(r) = super::typed_array_proto_thunks::dispatch_uint8_buffer_method(
+            if super::typed_array_proto_thunks::is_typed_array_buffer(addr)
+                && let Some(r) = super::typed_array_proto_thunks::dispatch_uint8_buffer_method(
                     addr,
                     method_name,
                     args,
-                ) {
-                    return Some(r);
-                }
+                )
+            {
+                return Some(r);
             }
             // Internal perry hooks (`using` disposal probes and friends) may
             // reach any receiver; they are duck-typed and must stay non-throwing.

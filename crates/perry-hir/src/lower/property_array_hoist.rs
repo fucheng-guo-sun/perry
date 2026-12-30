@@ -417,10 +417,10 @@ fn stmt_first_read(stmt: &Stmt, recv: Recv, property: &str) -> Option<u32> {
 }
 
 fn expr_first_read(expr: &Expr, recv: Recv, property: &str) -> Option<u32> {
-    if let Expr::PropertyGet { byte_offset, .. } = expr {
-        if is_target_property(expr, recv, property) {
-            return Some(*byte_offset);
-        }
+    if let Expr::PropertyGet { byte_offset, .. } = expr
+        && is_target_property(expr, recv, property)
+    {
+        return Some(*byte_offset);
     }
     let e = |x: &Expr| expr_first_read(x, recv, property);
     match expr {
@@ -660,12 +660,7 @@ fn rewrite_expr(expr: &Expr, recv: Recv, property: &str, hoist_id: u32) -> Expr 
 
 /// `PERRY_UNBOXED_CLASS_FIELDS=0` turns off the `this.F` hoist below (and the
 /// rest of that change) without touching the closed-shape hoist above.
-fn this_hoist_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_UNBOXED_CLASS_FIELDS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
+use crate::fact_flags::unboxed_class_fields as this_hoist_enabled;
 
 /// Hoist `this.F` out of loops in a class's instance methods, where `F` is a
 /// declared array-typed data field of that class.

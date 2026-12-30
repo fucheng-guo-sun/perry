@@ -14,6 +14,7 @@ use super::super::{
     NativeLibraryManifest, TargetNativeConfig, android_target, is_android_target,
 };
 
+#[cfg(feature = "native-cli")]
 pub(crate) fn validate_native_library_manifest_value(
     package_dir: &Path,
     module_name: &str,
@@ -92,6 +93,7 @@ pub(super) fn native_manifest_target_key(target: Option<&str>) -> &'static str {
     }
 }
 
+#[cfg(feature = "native-cli")]
 fn base_target_key(target_key: &str) -> Option<&str> {
     const BASES: &[&str] = &[
         "macos",
@@ -109,13 +111,13 @@ fn base_target_key(target_key: &str) -> Option<&str> {
         return Some(target_key);
     }
     for base in BASES {
-        if let Some(suffix) = target_key.strip_prefix(&format!("{base}-")) {
-            if matches!(
+        if let Some(suffix) = target_key.strip_prefix(&format!("{base}-"))
+            && matches!(
                 suffix,
                 "arm64" | "aarch64" | "x64" | "x86_64" | "ia32" | "i686"
-            ) {
-                return Some(base);
-            }
+            )
+        {
+            return Some(base);
         }
     }
     None
@@ -124,13 +126,13 @@ fn base_target_key(target_key: &str) -> Option<&str> {
 /// Check if a package directory has a perry.nativeLibrary field in its package.json
 pub(crate) fn has_perry_native_library(package_dir: &Path) -> bool {
     let package_json = package_dir.join("package.json");
-    if let Ok(content) = reads::read_to_string(&package_json) {
-        if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content) {
-            return pkg
-                .get("perry")
-                .and_then(|p| p.get("nativeLibrary"))
-                .is_some();
-        }
+    if let Ok(content) = reads::read_to_string(&package_json)
+        && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
+    {
+        return pkg
+            .get("perry")
+            .and_then(|p| p.get("nativeLibrary"))
+            .is_some();
     }
     false
 }
@@ -143,14 +145,14 @@ pub(crate) fn has_perry_native_library(package_dir: &Path) -> bool {
 /// first-party TypeScript packages that rely on `perry/ui` or other native modules.
 pub(crate) fn has_perry_native_module(package_dir: &Path) -> bool {
     let package_json = package_dir.join("package.json");
-    if let Ok(content) = reads::read_to_string(&package_json) {
-        if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content) {
-            return pkg
-                .get("perry")
-                .and_then(|p| p.get("nativeModule"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        }
+    if let Ok(content) = reads::read_to_string(&package_json)
+        && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
+    {
+        return pkg
+            .get("perry")
+            .and_then(|p| p.get("nativeModule"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     }
     false
 }

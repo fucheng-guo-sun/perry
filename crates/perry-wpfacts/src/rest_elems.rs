@@ -18,7 +18,7 @@
 //!   the words encoded, and every fill push site of it holds only Arrays of
 //!   that fill (else `mixed push`);
 //! - every token is a plain program Array (`bindings::arr_rep`'s refusals:
-//!   no marker, not foreign, escaped or hard, no metadata write, not in a
+//!   not foreign, escaped or hard, no metadata write, not in a
 //!   unit's cell), with an I32 element rep, a fixed length or a reserved
 //!   capacity (below), dense below a floor > 0 (its storage never grows or
 //!   moves and has no hole below the floor), and not immutable (an immutable
@@ -77,25 +77,20 @@
 //! `Cons::MCall`, `Cons::Store`), so an Array a native `fill` writes with
 //! plain doubles may be admitted.
 
-use crate::bindings::{ElemRep, ModuleBindings, owner_metadata_written, tok_arr_rep};
+use crate::bindings::{ElemRep, ModuleBindings, tok_arr_rep};
 use crate::r#gen::Gen;
 use crate::model::{Cons, Model, NodeId, SiteId, TOP, TmplId, TmplKind, Tok};
+use crate::owner_writes::OwnerWrites;
 use crate::pts::{FxHashMap, FxHashSet};
 
 /// `PERRY_REST_ELEMS=0` turns the storage kind off.
 pub(crate) fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_REST_ELEMS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_REST_ELEMS")
 }
 
 /// `PERRY_REST_CAPACITY=0` turns the capacity reservation off.
 pub(crate) fn capacity_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_REST_CAPACITY").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_REST_CAPACITY")
 }
 
 /// The most slots an at-rest birth reserves (module docs).
@@ -113,7 +108,7 @@ pub(crate) fn reserve(m: &Model, tm: TmplId) -> Result<Option<u32>, &'static str
             continue;
         }
         let len = match m.arr_len.get(&t) {
-            Some(&n) => m.nodes[n as usize].range,
+            Some(&n) => m.nodes[n as usize].range(),
             None => match m.arr_birth_len.get(&tm) {
                 Some(&k) => crate::model::Iv::int(k, k),
                 None => crate::model::Iv::TOP,
@@ -170,18 +165,13 @@ pub(crate) fn fused_fill(m: &Model, call: crate::model::CallId) -> bool {
 }
 
 /// Why token `t` of template `tm` cannot be stored at rest, if it cannot.
-fn tok_refusal(m: &Model, t: Tok, tm: TmplId) -> Option<&'static str> {
-    if m.is_marker(t) || m.bare_marker(t) || m.beside_values(t) {
-        return Some("marker");
-    }
-    if m.foreign.contains_key(&tm) || m.is_escaped(t) || m.hard.contains_key(&t) {
+fn tok_refusal(w: &OwnerWrites<'_>, t: Tok, tm: TmplId) -> Option<&'static str> {
+    let m = w.model();
+    if m.is_escaped(t) || m.hard.contains_key(&t) {
         return Some("escaped");
     }
-    if owner_metadata_written(m, tm) {
+    if w.written(tm) {
         return Some("metadata");
-    }
-    if m.cell_arrs.contains_key(&t) {
-        return Some("unit cell");
     }
     if m.arr_used.contains(&t) {
         return Some("generic reader");
@@ -268,6 +258,7 @@ fn use_of(m: &Model, c: &Cons, fill_recv: bool, reads: &FxHashSet<NodeId>) -> Op
         | Cons::NotObjectProto { .. }
         | Cons::NotInstance { .. }
         | Cons::MemberOf { .. }
+        | Cons::Meet { .. }
         | Cons::NotRegExp { .. }
         | Cons::NotNull { .. }
         | Cons::RecordEntry { .. }
@@ -281,12 +272,13 @@ fn use_of(m: &Model, c: &Cons, fill_recv: bool, reads: &FxHashSet<NodeId>) -> Op
         | Cons::Falsy { .. }
         | Cons::Objects { .. }
         | Cons::TypeofObject { .. }
-        | Cons::Brand { .. }
-        | Cons::RetInto { .. }
-        | Cons::ArgInto { .. } => true,
+        | Cons::Brand { .. } => true,
         // A callee: calling or constructing an Array throws before any
         // element is read (the `new Array` holder holds what it births).
-        Cons::Call { .. } | Cons::New { .. } | Cons::NewNamed { .. } => true,
+        Cons::Call { .. }
+        | Cons::New { .. }
+        | Cons::NewViewSpecies { .. }
+        | Cons::NewNamed { .. } => true,
         // The prototype lookup a load, a method call or a protocol touch
         // continues on: the root on the holder is what decides (and a
         // builtin method or protocol records its use, `Model::rest_used`).
@@ -370,7 +362,6 @@ pub(crate) fn admit(g: &Gen<'_>) -> (FxHashSet<TmplId>, FxHashMap<TmplId, String
     if !m.rest_elems
         || !m.array_reps
         || m.aborted
-        || m.unit_mode
         || (m.rest_fills.is_empty() && m.push_fill_tmpls.is_empty())
     {
         return (cand, refused);
@@ -387,6 +378,7 @@ pub(crate) fn admit(g: &Gen<'_>) -> (FxHashSet<TmplId>, FxHashMap<TmplId, String
     births.extend(m.push_fill_tmpls.keys().copied());
     births.sort_unstable();
     births.dedup();
+    let writes = OwnerWrites::new(m);
     for tm in births {
         if !matches!(m.tmpls[tm as usize].kind, TmplKind::Arr { plain: true, .. }) {
             continue;
@@ -398,7 +390,7 @@ pub(crate) fn admit(g: &Gen<'_>) -> (FxHashSet<TmplId>, FxHashMap<TmplId, String
         let refusal = if toks.is_empty() {
             Some("no token")
         } else {
-            toks.iter().find_map(|&t| tok_refusal(m, t, tm))
+            toks.iter().find_map(|&t| tok_refusal(&writes, t, tm))
         };
         match refusal {
             Some(w) => {
@@ -539,11 +531,11 @@ fn fill_calls(
         return out;
     }
     for s in g.read_sites.iter().filter(|s| s.is_call && !s.value_call) {
-        if let Some(recvs) = out.get_mut(&(s.module, s.byte_offset)) {
-            if g.m.atoms[s.key as usize] == "fill" {
-                recvs.push(s.recv);
-                recvs.extend(copies.of(s.recv).iter().copied());
-            }
+        if let Some(recvs) = out.get_mut(&(s.module, s.byte_offset))
+            && g.m.atoms[s.key as usize] == "fill"
+        {
+            recvs.push(s.recv);
+            recvs.extend(copies.of(s.recv).iter().copied());
         }
     }
     out
@@ -677,19 +669,19 @@ pub(crate) fn export(g: &Gen<'_>, bindings: &mut [ModuleBindings]) {
     for f in &m.rest_fills {
         let mut recvs = vec![f.recv];
         recvs.extend(copies.of(f.recv).iter().copied());
-        if site_floor(m, &recvs).is_some() {
-            if let Some(mb) = bindings.get_mut(f.module as usize) {
-                mb.rest_births.push(f.offset);
-                // The capacity this birth reserves: its own template's.
-                let cap = m
-                    .site_tmpls
-                    .get(&(f.site, "Array", true, None))
-                    .and_then(|&t| m.tmpl_of(t))
-                    .filter(|tm| m.rest_tmpls.contains(tm))
-                    .and_then(|tm| reserve(m, tm).ok().flatten());
-                if let Some(cap) = cap {
-                    mb.rest_reserves.push((f.offset, cap));
-                }
+        if site_floor(m, &recvs).is_some()
+            && let Some(mb) = bindings.get_mut(f.module as usize)
+        {
+            mb.rest_births.push(f.offset);
+            // The capacity this birth reserves: its own template's.
+            let cap = m
+                .site_tmpls
+                .get(&(f.site, "Array", true, None))
+                .and_then(|&t| m.tmpl_of(t))
+                .filter(|tm| m.rest_tmpls.contains(tm))
+                .and_then(|tm| reserve(m, tm).ok().flatten());
+            if let Some(cap) = cap {
+                mb.rest_reserves.push((f.offset, cap));
             }
         }
     }
@@ -749,7 +741,7 @@ pub(crate) fn probe(m: &Model) -> Vec<String> {
             let mut len = crate::model::Iv::EMPTY;
             for t in m.tmpl_toks(tm) {
                 if let Some(&n) = m.arr_len.get(&t) {
-                    len = len.join(m.nodes[n as usize].range);
+                    len = len.join(m.nodes[n as usize].range());
                 }
             }
             let len = if len.is_top() {

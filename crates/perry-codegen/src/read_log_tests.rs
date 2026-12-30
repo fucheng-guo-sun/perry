@@ -526,6 +526,8 @@ fn with_aliases(aliases: &[(&str, perry_hir::types::Type)]) -> crate::CompileOpt
     }
 }
 
+type Aliases = Vec<(&'static str, perry_hir::types::Type)>;
+
 #[test]
 fn a_type_alias_is_read_by_name() {
     use perry_hir::types::Type;
@@ -550,7 +552,7 @@ fn a_type_alias_is_read_by_name() {
     );
     assert_eq!(changed_read(&reads, &o), None);
 
-    let changed = |edit: &dyn Fn(&mut Vec<(&'static str, Type)>)| {
+    let changed = |edit: &dyn Fn(&mut Aliases)| {
         let mut aliases = base.to_vec();
         edit(&mut aliases);
         changed_read(&reads, &with_aliases(&aliases)).cloned()
@@ -651,7 +653,7 @@ fn a_type_alias_is_hashed_by_content() {
     let (a, b) = (("a", Type::Number), ("b", alias_of("PerryI32")));
     let both = ask(object(&[a.clone(), b.clone()]));
     assert_eq!(both, ask(object(&[b.clone(), a.clone()])));
-    assert_ne!(both, ask(object(&[a.clone()])));
+    assert_ne!(both, ask(object(std::slice::from_ref(&a))));
     assert_ne!(both, ask(object(&[a, ("b", alias_of("PerryI16"))])));
 }
 
@@ -784,7 +786,9 @@ fn a_question_about_a_site_follows_the_site() {
 /// question holds only while no node of the module moved.
 #[test]
 fn a_question_about_no_site_holds_while_no_code_moved() {
-    let base = with_facts(|f| drop(f.ta_elements.insert(700, 1)));
+    let base = with_facts(|f| {
+        f.ta_elements.insert(700, 1);
+    });
     let facts = &base.program_facts.elision;
     let reads = told_at(&reads_at(&[200]).1, || {
         assert!(facts.ta_elements.get(&700).is_some());

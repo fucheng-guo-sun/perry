@@ -87,9 +87,6 @@ struct VoiceEntry {
     /// AVAudioUnitEQ with one low-pass band, bypassed until `setLowpass` gives a cutoff.
     lowpass: Option<Retained<AnyObject>>,
     sound_idx: usize,
-    #[allow(dead_code)]
-    // carries the sound's bus handle (read from SoundEntry.bus_handle) into the voice; kept so the value chain stays intact
-    bus_handle: f64,
     is_playing: bool,
     is_paused: bool,
     looping: bool,
@@ -120,18 +117,18 @@ struct Fade {
 }
 
 thread_local! {
-    static ENGINE: RefCell<Option<Retained<AnyObject>>> = RefCell::new(None);
-    static SOUNDS: RefCell<Vec<Option<SoundEntry>>> = RefCell::new(Vec::new());
-    static VOICES: RefCell<Vec<Option<VoiceEntry>>> = RefCell::new(Vec::new());
-    static BUSES: RefCell<Vec<Option<BusEntry>>> = RefCell::new(Vec::new());
-    static FADES: RefCell<Vec<Fade>> = RefCell::new(Vec::new());
-    static FADE_TIMER: RefCell<Option<Retained<AnyObject>>> = RefCell::new(None);
-    static FADE_TIMER_TARGET: RefCell<Option<Retained<AnyObject>>> = RefCell::new(None);
-    static FADE_CLASS_REGISTERED: RefCell<bool> = RefCell::new(false);
-    static PENDING_ENDED: RefCell<Vec<usize>> = RefCell::new(Vec::new());
-    static PENDING_LOADED: RefCell<Vec<usize>> = RefCell::new(Vec::new());
-    static WARNED_SET_PAN: RefCell<bool> = RefCell::new(false);
-    static WARNED_VARISPEED_FALLBACK: RefCell<bool> = RefCell::new(false);
+    static ENGINE: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static SOUNDS: RefCell<Vec<Option<SoundEntry>>> = const { RefCell::new(Vec::new()) };
+    static VOICES: RefCell<Vec<Option<VoiceEntry>>> = const { RefCell::new(Vec::new()) };
+    static BUSES: RefCell<Vec<Option<BusEntry>>> = const { RefCell::new(Vec::new()) };
+    static FADES: RefCell<Vec<Fade>> = const { RefCell::new(Vec::new()) };
+    static FADE_TIMER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static FADE_TIMER_TARGET: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static FADE_CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
+    static PENDING_ENDED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static PENDING_LOADED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static WARNED_SET_PAN: RefCell<bool> = const { RefCell::new(false) };
+    static WARNED_VARISPEED_FALLBACK: RefCell<bool> = const { RefCell::new(false) };
 }
 
 // =============================================================================
@@ -352,10 +349,12 @@ unsafe fn pcm_frames(data: *const u8, len: usize, channels: usize) -> Option<Vec
     }
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     let floats: Vec<f32> = bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
-    (floats.len() % channels == 0).then_some(floats)
+    floats.len().is_multiple_of(channels).then_some(floats)
 }
 
 /// `loadSoundPcm(samples, channels, sampleRate, bus)`: a sound from interleaved float samples
@@ -467,8 +466,6 @@ pub extern "C" fn perry_audio_on_loaded(sound: f64, callback: f64) {
         let mut sounds = s.borrow_mut();
         if let Some(Some(entry)) = sounds.get_mut(idx) {
             entry.on_loaded = Some(Callback::new(callback));
-        } else {
-            return;
         }
     });
     PENDING_LOADED.with(|p| p.borrow_mut().push(idx));
@@ -606,7 +603,6 @@ pub extern "C" fn perry_audio_play(
             varispeed: varispeed_opt,
             lowpass: lowpass_opt,
             sound_idx,
-            bus_handle: bus_h,
             is_playing: true,
             is_paused: false,
             looping,
@@ -933,13 +929,14 @@ pub extern "C" fn perry_audio_pause(playback: f64) {
     };
     VOICES.with(|v| {
         let mut voices = v.borrow_mut();
-        if let Some(Some(entry)) = voices.get_mut(idx) {
-            if entry.is_playing && !entry.is_paused {
-                unsafe {
-                    let _: () = msg_send![&*entry.player_node, pause];
-                }
-                entry.is_paused = true;
+        if let Some(Some(entry)) = voices.get_mut(idx)
+            && entry.is_playing
+            && !entry.is_paused
+        {
+            unsafe {
+                let _: () = msg_send![&*entry.player_node, pause];
             }
+            entry.is_paused = true;
         }
     });
 }
@@ -952,13 +949,13 @@ pub extern "C" fn perry_audio_resume(playback: f64) {
     };
     VOICES.with(|v| {
         let mut voices = v.borrow_mut();
-        if let Some(Some(entry)) = voices.get_mut(idx) {
-            if entry.is_paused {
-                unsafe {
-                    let _: () = msg_send![&*entry.player_node, play];
-                }
-                entry.is_paused = false;
+        if let Some(Some(entry)) = voices.get_mut(idx)
+            && entry.is_paused
+        {
+            unsafe {
+                let _: () = msg_send![&*entry.player_node, play];
             }
+            entry.is_paused = false;
         }
     });
 }
@@ -1064,11 +1061,11 @@ pub extern "C" fn perry_audio_set_rate(playback: f64, rate: f64) {
     let rate_f = (rate as f32).clamp(0.25, 4.0);
     VOICES.with(|v| {
         let voices = v.borrow();
-        if let Some(Some(entry)) = voices.get(idx) {
-            if let Some(vs) = entry.varispeed.as_ref() {
-                unsafe {
-                    let _: () = msg_send![&**vs, setRate: rate_f];
-                }
+        if let Some(Some(entry)) = voices.get(idx)
+            && let Some(vs) = entry.varispeed.as_ref()
+        {
+            unsafe {
+                let _: () = msg_send![&**vs, setRate: rate_f];
             }
         }
     });
@@ -1368,9 +1365,7 @@ fn reapply_solo_state() {
         let buses = b.borrow();
         for (i, slot) in buses.iter().enumerate() {
             if let Some(entry) = slot.as_ref() {
-                let effective: f32 = if entry.muted {
-                    0.0
-                } else if any_solo && !audible.contains(&i) {
+                let effective: f32 = if entry.muted || (any_solo && !audible.contains(&i)) {
                     0.0
                 } else {
                     entry.volume
@@ -1558,10 +1553,8 @@ unsafe extern "C" fn fade_tick(
     });
     for (handle, vol, then_stop) in to_apply {
         apply_volume_now(handle, vol);
-        if then_stop {
-            if let HandleKind::Playback(idx) = classify(handle) {
-                stop_voice(idx, 0.0);
-            }
+        if then_stop && let HandleKind::Playback(idx) = classify(handle) {
+            stop_voice(idx, 0.0);
         }
     }
     // Drain JS callbacks while we're here on the main thread.

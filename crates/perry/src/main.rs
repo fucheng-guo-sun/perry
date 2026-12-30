@@ -16,59 +16,71 @@ mod telemetry;
 #[cfg(test)]
 mod test_env_lock;
 mod update_checker;
+mod update_manifest;
 mod update_policy;
 
-use crate::cli::{dotenv, logger, terminal_progress, utc};
+#[cfg(feature = "publish-cli")]
+use crate::cli::dotenv;
+use crate::cli::{compile_line, help, logger, terminal_progress, utc};
 
 // mimalloc for the compiler process (compiled programs get theirs from perry-runtime).
 // Not in test builds: the dev-dependency perry-runtime already sets a global allocator there.
-#[cfg(all(unix, target_pointer_width = "64", not(test)))]
+#[cfg(all(any(unix, windows), target_pointer_width = "64", not(test)))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::io::IsTerminal;
 
 /// Native TypeScript Compiler
 #[derive(Parser, Debug)]
 #[command(name = "perry")]
-#[command(author, version, about = "Compile TypeScript to native executables")]
+#[command(
+    author,
+    version,
+    about = "Perry compiles TypeScript to native programs"
+)]
 #[command(propagate_version = true)]
+#[command(after_help = "\
+Example:
+  perry compile main.ts -o app
+
+Help for a command: perry <COMMAND> --help
+Documentation: https://docs.perryts.com")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// Output format
-    #[arg(long, global = true, default_value = "text")]
+    /// Format of the output
+    #[arg(
+        long,
+        global = true,
+        default_value = "text",
+        help_heading = "Global options"
+    )]
     format: OutputFormat,
 
-    /// Increase verbosity (-v, -vv, -vvv)
+    /// Show more details, such as the time of each compile phase (-vv: every step)
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     verbose: u8,
 
-    /// Suppress non-error output
+    /// Show only errors
     #[arg(short, long, global = true)]
     quiet: bool,
 
-    /// Disable colored output
-    #[arg(long, global = true)]
+    /// Do not use colors
+    #[arg(long, global = true, help_heading = "Global options")]
     no_color: bool,
 
-    /// Emit the structured manifest of supported stdlib APIs and exit.
-    /// The same source-of-truth that the unimplemented-API check (#463)
-    /// consults. Three formats:
-    /// - `json` (default): structured machine-readable manifest;
-    /// - `markdown`: Markdown reference page for docs (#465);
-    /// - `dts`: TypeScript declaration file for editor squiggles.
-    /// No subcommand is required — `perry --print-api-manifest` and
-    /// `perry --print-api-manifest=markdown` both work on their own.
+    /// Print the list of Node and Perry APIs that this version supports
     #[arg(
         long,
         global = true,
         value_enum,
         num_args = 0..=1,
-        default_missing_value = "json"
+        default_missing_value = "json",
+        hide = true
     )]
     print_api_manifest: Option<ApiManifestFormat>,
 }
@@ -96,131 +108,103 @@ pub enum Platform {
     Watchos,
     Tvos,
     Android,
-    /// Wear OS — Android on a watch. Shares the perry-ui-android backend and
-    /// `aarch64-linux-android` toolchain; only the APK packaging differs.
+    // Wear OS — Android on a watch. Shares the perry-ui-android backend and
+    // `aarch64-linux-android` toolchain; only the APK packaging differs.
     #[value(alias = "wear", alias = "wear-os")]
     Wearos,
     Linux,
     Windows,
-    /// A page directory: a Preview 1 module plus `perry-host.js`.
     Web,
-    /// A deprecated spelling of `web`, accepted with a warning.
+    // A deprecated spelling of `web`, accepted with a warning.
+    #[value(hide = true)]
     WebRuntime,
-    /// A deprecated spelling of `web`, accepted with a warning.
+    // A deprecated spelling of `web`, accepted with a warning.
+    #[value(hide = true)]
     Wasm,
-    /// The previous browser backend; goes away in the next release. `perry run` only.
+    // The previous browser backend; goes away in the next release. `perry run` only.
+    #[value(hide = true)]
     WebLegacy,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Compile TypeScript file(s) to native executable
+    /// Compile TypeScript to a native program
     #[command(alias = "build")]
-    Compile(commands::compile::CompileArgs),
+    Compile(Box<commands::compile::CompileArgs>),
 
-    /// Check TypeScript compatibility without compiling
+    /// Check that Perry can compile your code
     Check(commands::check::CheckArgs),
 
-    /// Initialize a new perry project
+    /// Create a new project
     Init(commands::init::InitArgs),
 
-    /// Install npm packages with a malware-scan gate.
-    ///
-    /// Wraps `bun install --ignore-scripts` (or `npm install --ignore-scripts`
-    /// as fallback) so no package code executes during install. After
-    /// extraction, scans `node_modules/` with bundled offline rules and
-    /// only then runs lifecycle scripts explicitly approved through
-    /// `perry.allowScripts`, `--run-scripts`, or `--run-scripts-all`.
+    /// Install npm packages after a malware scan
     Install(commands::install::InstallArgs),
 
-    /// Check environment and dependencies
+    /// Check that this computer has what Perry needs
     Doctor(commands::doctor::DoctorArgs),
 
     /// Explain an error code
     Explain(commands::explain::ExplainArgs),
 
-    /// Build, sign, package and publish your app
+    /// Build, sign and publish your app
     #[cfg(feature = "publish-cli")]
-    Publish(commands::publish::PublishArgs),
+    Publish(Box<commands::publish::PublishArgs>),
 
-    /// Set up credentials for App Store or Google Play distribution
+    /// Set up signing keys and platform tools
     #[cfg(feature = "mobile-cli")]
     Setup(commands::setup::SetupArgs),
 
-    /// Check for updates and self-update Perry
+    /// Update Perry
     Update(commands::update::UpdateArgs),
 
-    /// Scan TypeScript source for security vulnerabilities
+    /// Scan your source for security problems
     #[cfg(feature = "audit-cli")]
     Audit(commands::audit::AuditArgs),
 
-    /// Submit compiled binary for runtime verification
+    /// Check a compiled program
     #[cfg(feature = "audit-cli")]
     Verify(commands::verify::VerifyArgs),
 
-    /// Compile and run a TypeScript file in one step
+    /// Compile a program and run it
     Run(commands::run::RunArgs),
 
-    /// Watch TypeScript source and auto-recompile on changes
+    /// Rebuild and restart the program when a file changes
     #[cfg(feature = "watch-cli")]
     Dev(commands::dev::DevArgs),
 
-    /// Internationalization tools (extract strings, manage locales)
+    /// Collect the texts of your app for translation
     I18n(commands::i18n::I18nArgs),
 
-    /// Log in to your Perry account (GitHub OAuth)
+    /// Log in to your Perry account
     Login(commands::login::LoginArgs),
 
-    /// App Store management (release notes, metadata)
+    /// Edit the release notes of your app
     #[cfg(feature = "mobile-cli")]
     Appstore(commands::appstore::AppStoreArgs),
 
-    /// Generate TypeScript type stubs for Perry built-in modules
+    /// Write Perry's type definitions into your project
     Types(commands::types::TypesArgs),
 
-    /// Manage Perry's on-disk cache (default `node_modules/.cache/perry`)
+    /// Show or clear the build cache
     Cache(commands::cache::CacheArgs),
 
-    /// Install, list or remove cross-target libraries (`perry target add android`)
+    /// Install the libraries to build for another platform
     Target(commands::target::TargetArgs),
 
-    /// Sign-side tooling for `@perry/updater` (closes #229).
-    ///
-    /// `perry updater keygen` — generate Ed25519 keypair.
-    /// `perry updater sign`   — sign a binary for a v2 manifest entry.
-    /// `perry updater verify` — sanity-check a v2 signature locally.
-    /// `perry updater sign-cli-manifest` — sign an authenticated CLI update manifest.
+    /// Sign updates for your own app
     #[cfg(feature = "updater-cli")]
     Updater(commands::updater::UpdaterArgs),
 
-    /// Native-bindings package tooling (#466 Phase 3).
-    ///
-    /// `perry native init <name>`  — scaffold a new wrapper package.
-    /// `perry native validate`     — diff the manifest vs. the
-    ///                                 staticlib's exported symbols.
-    /// `perry native list`         — list bundled well-known bindings.
+    /// Create and check packages that wrap a native library
     #[cfg(feature = "native-cli")]
     Native(commands::native::NativeArgs),
 
-    /// WidgetKit / Glance build glue (issue #676).
-    ///
-    /// `perry widget init <name>` — scaffold a SwiftUI WidgetKit source
-    /// tree under `ios-widgets/<name>/` and append a `[[widget]]` entry
-    /// to `perry.toml` so the next `perry compile --target ios` builds
-    /// the widget and embeds the produced `.appex` under
-    /// `<output>.app/Frameworks/`.
+    /// Create a home-screen widget
     #[cfg(feature = "mobile-cli")]
     Widget(commands::widget::WidgetArgs),
 
-    /// Supply-chain lockfile for `perry.nativeLibrary` archives (#498).
-    ///
-    /// `perry lock`                 - verify-and-write the lockfile
-    ///                                 (default mode); equivalent to
-    ///                                 the gate `perry compile` runs.
-    /// `perry lock --update <pkg>`  - refresh `<pkg>`'s hashes after
-    ///                                 a deliberate upgrade.
-    /// `perry lock --frozen`        - CI verification only; refuses to
-    ///                                 extend the lockfile.
+    /// Record and check the hashes of native libraries
     Lock(commands::lock::LockArgs),
 }
 
@@ -301,7 +285,17 @@ pub(crate) fn compiler_stack_bytes() -> usize {
         .expect("stack size in bytes fits usize (clamped above)")
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match start() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", cli::paths::plain_paths(&format!("{error:?}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn start() -> Result<()> {
     embedded_wasm_ld::run_if_requested();
     // Install a panic hook that prints a Perry-formatted `Error:` line before
     // the default backtrace dump. Without this, a panic deep in the compile
@@ -384,6 +378,7 @@ fn extract_panic_message(payload: &Box<dyn std::any::Any + Send + 'static>) -> S
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        compile_line::give_back();
         eprintln!();
         eprintln!("Error: perry crashed unexpectedly.");
         eprintln!("       Please report this at https://github.com/PerryTS/perry/issues");
@@ -423,7 +418,8 @@ fn main_inner() -> Result<()> {
         args
     };
 
-    let cli = Cli::parse_from(effective_args);
+    let matches = help::prepare(Cli::command(), &effective_args).get_matches_from(effective_args);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
 
     // Determine if colors should be used
     let use_color = !cli.no_color && !cli.quiet && std::io::stdout().is_terminal();
@@ -470,9 +466,7 @@ fn main_inner() -> Result<()> {
 
     // Handle no command case
     if cli.command.is_none() {
-        let mut cmd = <Cli as clap::CommandFactory>::command();
-        cmd.print_help()?;
-        println!();
+        help::prepare(Cli::command(), &["-h".to_string()]).print_help()?;
         return Ok(());
     }
 
@@ -517,10 +511,25 @@ fn main_inner() -> Result<()> {
     };
 
     let result = match command {
-        Commands::Compile(mut args) => {
+        Commands::Compile(args) => {
+            let mut args = *args;
             args.quiet = cli.quiet;
             let target = args.target.as_deref().unwrap_or("native").to_string();
+            let started = std::time::Instant::now();
+            let (input, debug) = (args.input.clone(), args.debug);
             let r = commands::compile::run(args, cli.format, use_color, cli.verbose);
+            let hint = compile_line::fast_mode_hint(
+                started.elapsed(),
+                &input,
+                debug || commands::compile::is_debug_build(),
+                cli.format,
+                cli.quiet,
+                cli.verbose,
+                compile_line::stderr_is_terminal(),
+            );
+            if let Some(hint) = hint.filter(|_| r.is_ok()) {
+                eprintln!("{hint}");
+            }
             if telemetry_active {
                 let status = if r.is_ok() { "success" } else { "error" };
                 telemetry::send_event(
@@ -539,14 +548,16 @@ fn main_inner() -> Result<()> {
             commands::run::run(args, cli.format, use_color, cli.verbose, cli.quiet)
         }
         #[cfg(feature = "watch-cli")]
-        Commands::Dev(args) => commands::dev::run(args, cli.format, use_color, cli.verbose),
+        Commands::Dev(args) => commands::dev::run(args, cli.quiet, use_color, cli.verbose),
         Commands::Check(args) => commands::check::run(args, cli.format, use_color, cli.verbose),
         Commands::Init(args) => commands::init::run(args, cli.format, use_color),
         Commands::Install(args) => commands::install::run(args, cli.format, use_color),
-        Commands::Doctor(args) => commands::doctor::run(args, cli.format, use_color),
+        Commands::Doctor(args) => commands::doctor::run(args, cli.format, use_color, cli.verbose),
         Commands::Explain(args) => commands::explain::run(args, cli.format, use_color),
         #[cfg(feature = "publish-cli")]
-        Commands::Publish(args) => commands::publish::run(args, cli.format, use_color, cli.verbose),
+        Commands::Publish(args) => {
+            commands::publish::run(*args, cli.format, use_color, cli.verbose)
+        }
         #[cfg(feature = "mobile-cli")]
         Commands::Setup(args) => commands::setup::run(args),
         Commands::Update(args) => {
@@ -573,18 +584,17 @@ fn main_inner() -> Result<()> {
     };
 
     // Send telemetry for non-compile commands (compile is handled above for target/status)
-    if telemetry_active {
-        if let Some(name) = command_name {
-            if name != "compile" {
-                telemetry::send_event(
-                    name,
-                    &[
-                        ("platform", std::env::consts::OS),
-                        ("version", env!("CARGO_PKG_VERSION")),
-                    ],
-                );
-            }
-        }
+    if telemetry_active
+        && let Some(name) = command_name
+        && name != "compile"
+    {
+        telemetry::send_event(
+            name,
+            &[
+                ("platform", std::env::consts::OS),
+                ("version", env!("CARGO_PKG_VERSION")),
+            ],
+        );
     }
 
     // Print update notice if available (to stderr, non-blocking)

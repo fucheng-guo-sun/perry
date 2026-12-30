@@ -57,16 +57,20 @@ const IGNORED_DIRS: &[&str] = &[
 const TRIGGER_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "json", "toml"];
 
 #[derive(Args, Debug)]
+#[command(after_help = "\
+Examples:
+  perry dev src/main.ts
+  perry dev src/server.ts -- --port 3000")]
 pub struct DevArgs {
-    /// Entry TypeScript file
+    /// The TypeScript file the program starts with
     pub input: PathBuf,
 
-    /// Output executable path (default: .perry-dev/<entry-stem>)
-    #[arg(short, long)]
+    /// Where to write the program (default: .perry-dev/<name>)
+    #[arg(short, long, value_name = "PATH")]
     pub output: Option<PathBuf>,
 
-    /// Extra directories to watch (comma-separated or repeated)
-    #[arg(long, value_delimiter = ',')]
+    /// Another directory to watch (repeatable, or comma-separated)
+    #[arg(long, value_delimiter = ',', value_name = "DIR")]
     pub watch: Vec<PathBuf>,
 
     /// Rebuild for each line on standard input instead of watching files, and
@@ -74,13 +78,12 @@ pub struct DevArgs {
     #[arg(long, hide = true)]
     pub rebuild_on_stdin: bool,
 
-    /// Arguments to forward to the compiled binary. Place after `--`.
-    /// Example: perry dev src/main.ts -- --port 3000
+    /// Arguments for the program, after --
     #[arg(last = true)]
     pub child_args: Vec<String>,
 }
 
-pub fn run(args: DevArgs, _format: OutputFormat, use_color: bool, verbose: u8) -> Result<()> {
+pub fn run(args: DevArgs, quiet: bool, use_color: bool, verbose: u8) -> Result<()> {
     let input = args
         .input
         .canonicalize()
@@ -93,6 +96,7 @@ pub fn run(args: DevArgs, _format: OutputFormat, use_color: bool, verbose: u8) -
     }
 
     let output_path = resolve_output(&args.output, &input)?;
+    super::compile::use_dev_budget();
 
     let entry_dir = input
         .parent()
@@ -133,6 +137,7 @@ pub fn run(args: DevArgs, _format: OutputFormat, use_color: bool, verbose: u8) -
                 &output_path,
                 verbose,
                 &mut session,
+                quiet,
                 verbose_cache,
                 use_color,
             );
@@ -156,6 +161,7 @@ pub fn run(args: DevArgs, _format: OutputFormat, use_color: bool, verbose: u8) -
         &output_path,
         verbose,
         &mut session,
+        quiet,
         verbose_cache,
         use_color,
     ) {
@@ -188,7 +194,7 @@ pub fn run(args: DevArgs, _format: OutputFormat, use_color: bool, verbose: u8) -
             Ok(ev) => ev,
             Err(_) => break, // sender dropped; exit cleanly
         };
-        if !is_relevant(&first) {
+        if !is_relevant(&first, &watch_roots) {
             continue;
         }
 
@@ -225,6 +231,7 @@ pub fn run(args: DevArgs, _format: OutputFormat, use_color: bool, verbose: u8) -
             &output_path,
             verbose,
             &mut session,
+            quiet,
             verbose_cache,
             use_color,
         ) {
@@ -277,8 +284,9 @@ fn find_project_root(start: &Path) -> PathBuf {
 
 /// Decide whether a raw watcher event should trigger a rebuild. We accept
 /// modify/create/remove events on files whose extension is in `TRIGGER_EXTS`
-/// and whose path does not traverse any ignored directory.
-fn is_relevant(res: &notify::Result<Event>) -> bool {
+/// and whose path below a watched directory traverses no ignored one: the
+/// project itself may lie in a directory named `build`.
+fn is_relevant(res: &notify::Result<Event>, watch_roots: &[PathBuf]) -> bool {
     let event = match res {
         Ok(e) => e,
         Err(_) => return false,
@@ -287,17 +295,25 @@ fn is_relevant(res: &notify::Result<Event>) -> bool {
         EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) => {}
         _ => return false,
     }
-    event.paths.iter().any(|p| is_trigger_path(p))
+    event.paths.iter().any(|path| {
+        let mut below = watch_roots
+            .iter()
+            .filter_map(|root| path.strip_prefix(root).ok())
+            .peekable();
+        if below.peek().is_none() {
+            return is_trigger_path(path);
+        }
+        below.any(is_trigger_path)
+    })
 }
 
 fn is_trigger_path(path: &Path) -> bool {
     for comp in path.components() {
-        if let Component::Normal(name) = comp {
-            if let Some(s) = name.to_str() {
-                if IGNORED_DIRS.contains(&s) {
-                    return false;
-                }
-            }
+        if let Component::Normal(name) = comp
+            && let Some(s) = name.to_str()
+            && IGNORED_DIRS.contains(&s)
+        {
+            return false;
         }
     }
     match path.extension().and_then(|e| e.to_str()) {
@@ -311,10 +327,11 @@ fn build_once(
     output: &Path,
     verbose: u8,
     session: &mut DevSession,
+    quiet: bool,
     verbose_cache: bool,
     use_color: bool,
 ) -> Result<()> {
-    let args = compile_args(input, output);
+    let args = compile_args(input, output, quiet);
     session.parse_cache().reset_counters();
     let result = super::compile::run_in_session(args, session, OutputFormat::Text, true, verbose);
     let summary = session.summary().filter(|_| verbose_cache);
@@ -334,7 +351,7 @@ fn build_once(
     }
     let result = result?;
     if verify_requested() {
-        verify(input, output, session, verbose)?;
+        verify(input, output, session, quiet, verbose)?;
     }
     if verbose_cache {
         let parse_cache = session.parse_cache();
@@ -368,10 +385,16 @@ fn build_once(
 
 /// `PERRY_DEV_VERIFY`: build once more with nothing kept, in memory or on
 /// disk, and fail when the program is another one.
-fn verify(input: &Path, output: &Path, session: &DevSession, verbose: u8) -> Result<()> {
+fn verify(
+    input: &Path,
+    output: &Path,
+    session: &DevSession,
+    quiet: bool,
+    verbose: u8,
+) -> Result<()> {
     let of_session = output.with_extension("session");
     std::fs::rename(output, &of_session)?;
-    let mut args = compile_args(input, output);
+    let mut args = compile_args(input, output, quiet);
     args.no_cache = true;
     let mut full = DevSession::for_one_build();
     super::compile::run_in_session(args, &mut full, OutputFormat::Text, true, verbose)?;
@@ -388,19 +411,21 @@ fn verify(input: &Path, output: &Path, session: &DevSession, verbose: u8) -> Res
     Ok(())
 }
 
-fn compile_args(input: &Path, output: &Path) -> CompileArgs {
+fn compile_args(input: &Path, output: &Path, quiet: bool) -> CompileArgs {
     CompileArgs {
+        compiler: Default::default(),
+        checks: Default::default(),
+        speed: Default::default(),
+        native_host: Default::default(),
         define: Vec::new(),
         source_root: None,
         source_root_target: None,
         macro_import_stack: Vec::new(),
-        quiet: false,
+        quiet,
         input: input.to_path_buf(),
         output: Some(output.to_path_buf()),
         keep_intermediates: false,
-        print_hir: false,
         emit_intents: None,
-        emit_types: None,
         intents_format: Default::default(),
         no_link: false,
         no_codegen: false,
@@ -412,16 +437,6 @@ fn compile_args(input: &Path, output: &Path) -> CompileArgs {
         app_bundle_id: None,
         output_type: "executable".to_string(),
         unloadable_image: false,
-        native_class_id_start: None,
-        native_browser_code_type: None,
-        host_surface: Vec::new(),
-        native_class_id_limit: None,
-        native_class_id_receipt: None,
-        native_dynamic_layouts: false,
-        native_layout_worker_rows: 0,
-        native_layout_worker_families: 0,
-        native_layout_bands: None,
-        native_worker_image: false,
         bundle_extensions: None,
         embed: Vec::new(),
         sea: false,
@@ -438,41 +453,13 @@ fn compile_args(input: &Path, output: &Path) -> CompileArgs {
         minimal_stdlib: false,
         no_auto_optimize: false,
         debug_symbols: false,
-        native_debug: false,
-        native_sanitize: None,
         // The save-to-restart time is what `perry dev` is for.
         debug: true,
-        report_size: false,
-        record_function_order: false,
-        function_order: None,
-        function_source: None,
         no_cache: false,
         // `perry dev` has no `--cache-dir` flag of its own; the resolver
         // still honors `PERRY_CACHE_DIR` / perry.toml `[perry] cacheDir` /
         // package.json `perry.cacheDir`.
         cache_dir: None,
-        fast_math: false,
-        facts: None,
-        facts_budget: None,
-        facts_memory: None,
-        facts_stop_at: None,
-        facts_list_unknown: false,
-        allow_computed_proto_writes: false,
-        allow_computed_builtin_writes: false,
-        fp_contract: None,
-        verify_native_regions: false,
-        disable_buffer_fast_path: false,
-        explain_lowering: false,
-        typed_feedback_profile: None,
-        typed_feedback_sites: None,
-        opt_report: None,
-        statepoint_report: None,
-        emit_attest: false,
-        emit_sandbox: false,
-        lockdown: false,
-        strict_eval: false,
-        strict_dynamic_import: false,
-        strict_unimplemented: false,
         min_windows_version: "10".to_string(),
         windows_subsystem: "auto".to_string(),
         // Phase 2 v7: harmonyos signing flags. `perry dev` is the watch
@@ -484,8 +471,6 @@ fn compile_args(input: &Path, output: &Path) -> CompileArgs {
         harmonyos_profile: None,
         harmonyos_key_alias: None,
         skip_swift_build: false,
-        trace: None,
-        focus: None,
     }
 }
 
@@ -569,6 +554,10 @@ mod tests {
         Ok(Event::new(kind).add_path(PathBuf::from(path)))
     }
 
+    fn is_relevant(res: &notify::Result<Event>) -> bool {
+        super::is_relevant(res, &[])
+    }
+
     #[test]
     fn trigger_path_accepts_ts_family() {
         assert!(is_trigger_path(Path::new("src/main.ts")));
@@ -629,6 +618,20 @@ mod tests {
             "src/main.ts"
         )));
         assert!(!is_relevant(&Err(notify::Error::generic("boom"))));
+    }
+
+    #[test]
+    fn only_the_path_below_a_watched_directory_is_ignored() {
+        let roots = ["/x/build/app", "/x/dist"].map(PathBuf::from);
+        let relevant = |path: &str| {
+            let modify = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+            super::is_relevant(&ev(modify, path), &roots)
+        };
+        assert!(relevant("/x/build/app/src/main.ts"));
+        assert!(relevant("/x/dist/shared.ts"));
+        assert!(!relevant("/x/build/app/build/main.ts"));
+        assert!(!relevant("/x/build/app/node_modules/pkg/index.ts"));
+        assert!(!relevant("/x/dist/target/shared.ts"));
     }
 
     #[test]

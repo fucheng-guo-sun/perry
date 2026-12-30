@@ -92,7 +92,7 @@ impl RootedSocket {
             } else {
                 let payload = &mut *own.payload;
                 payload.ext.bytes_read = payload.ext.bytes_read.saturating_add(len as u64);
-                socket::refresh_timeout_proven(payload, own.link);
+                socket::refresh_timeout_proven(&mut *transport.payload, transport.link);
                 if park_idle {
                     let _ = tl::link_deadline_park(&mut (*transport.payload).core, transport.link);
                 }
@@ -182,10 +182,22 @@ impl RootedSocket {
     /// Submit with one proof when the physical transport cannot drive TLS JS.
     /// Drop the native view and recheck the expected generation on fallback.
     pub fn write(&self, bytes: &[u8], user: u64) -> Option<Result<usize, tl::NetError>> {
+        self.write_two(&[], bytes, user)
+    }
+    /// [`Self::write`] of `head` and `bytes` behind it as one write.
+    pub fn write_two(
+        &self,
+        head: &[u8],
+        bytes: &[u8],
+        user: u64,
+    ) -> Option<Result<usize, tl::NetError>> {
         // SAFETY: the closure submits only callback-free native I/O; it retains
         // no payload/state, and TLS driver work occurs after the view ends.
         let native = unsafe {
-            self.with_native_io(|io| io.can_write_without_js().then(|| io.write(bytes, user)))
+            self.with_native_io(|io| {
+                io.can_write_without_js()
+                    .then(|| io.write_two(head, bytes, user))
+            })
         }?;
         if let Some(result) = native {
             if user != 0 && matches!(result, Ok(1..)) {
@@ -193,6 +205,13 @@ impl RootedSocket {
             }
             Some(result)
         } else if self.is_current() {
+            let joined;
+            let bytes = if head.is_empty() {
+                bytes
+            } else {
+                joined = [head, bytes].concat();
+                &joined
+            };
             Some(write(self.value(), bytes, user))
         } else {
             None
@@ -228,6 +247,9 @@ impl NativeIo<'_> {
         self.payload.ext.bytes_written
     }
     pub fn write(&mut self, bytes: &[u8], user: u64) -> Result<usize, tl::NetError> {
+        self.write_two(&[], bytes, user)
+    }
+    fn write_two(&mut self, head: &[u8], bytes: &[u8], user: u64) -> Result<usize, tl::NetError> {
         assert!(self.can_write_without_js());
         // This is the same submission routine used by Socket.write and TLS.
         unsafe {
@@ -238,6 +260,7 @@ impl NativeIo<'_> {
                     link: self.link,
                     state: self.state,
                 },
+                head,
                 bytes,
                 user,
             )
@@ -327,11 +350,11 @@ pub fn listen_tcp(
     host: &str,
     port: u16,
     backlog: u32,
-    reuse_port: bool,
+    options: tl::BindOptions,
     no_delay: bool,
     tls_config: Option<std::sync::Arc<crate::ServerTls>>,
 ) -> Result<tl::Endpoint, tl::NetError> {
-    crate::payload_server::listen_tcp(owner, host, port, backlog, reuse_port, no_delay, tls_config)
+    crate::payload_server::listen_tcp(owner, host, port, backlog, options, no_delay, tls_config)
 }
 
 /// Listen on a Unix socket or a Windows named pipe.
@@ -609,6 +632,97 @@ pub fn deadline_cancel(owner: f64) {
         }
     }
 }
+
+/// Set once the timeout of a socket whose timer the HTTP server runs is set or
+/// turned off: until then no connection asks for its own.
+static INACTIVITY_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn inactivity_used() -> bool {
+    INACTIVITY_USED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `setTimeout` of a socket whose timer another protocol runs. That timer may
+/// already be set for something sooner, which this must not postpone: it wakes
+/// soon, and the protocol then takes the first of the two.
+pub(crate) fn note_inactivity_timeout(payload: &mut p::SocketPayload, link: OwnerLink) {
+    let ms = payload.ext.timeout_ms;
+    payload.ext.timeout_set = true;
+    INACTIVITY_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if ms == 0 {
+        payload.ext.active_at = None;
+        return;
+    }
+    payload.ext.active_at = Some(std::time::Instant::now());
+    payload.ext.stuck_bytes = 0;
+    let _ = tl::link_deadline_arm(&mut payload.core, link, ms.min(1_000));
+}
+
+/// `socket.setTimeout(ms)` without its checks.
+pub fn set_timeout(owner: f64, ms: u64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            (*window.payload).ext.timeout_ms = ms;
+            note_inactivity_timeout(&mut *window.payload, window.link);
+        }
+    }
+}
+
+/// Whether the timeout was set, or turned off, since [`forget_timeout_set`].
+pub fn timeout_set(owner: f64) -> bool {
+    unsafe { transport_window(owner).is_ok_and(|window| (*window.payload).ext.timeout_set) }
+}
+
+/// Another limit takes the place of the timeout, until it is set again.
+pub fn forget_timeout_set(owner: f64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            (*window.payload).ext.timeout_set = false;
+        }
+    }
+}
+
+/// Take over the socket's timer, or give it back.
+pub fn share_deadline(owner: f64, shared: bool) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            (*window.payload).ext.shared_deadline = shared;
+        }
+    }
+}
+
+/// The time until the socket's own timeout. `None` without one, or once it
+/// ended and the socket was not active since.
+pub fn inactivity_left(owner: f64) -> Option<std::time::Duration> {
+    if !inactivity_used() {
+        return None;
+    }
+    unsafe {
+        let payload = &(*transport_window(owner).ok()?.payload).ext;
+        let limit = std::time::Duration::from_millis(payload.timeout_ms);
+        (payload.timeout_ms != 0).then_some(())?;
+        Some(limit.saturating_sub(payload.active_at?.elapsed()))
+    }
+}
+
+/// Whether the timeout ended now, which it does once for each time the socket
+/// is silent. A write that the peer still takes in parts is activity.
+pub fn take_inactivity(owner: f64) -> bool {
+    if inactivity_left(owner).is_none_or(|left| !left.is_zero()) {
+        return false;
+    }
+    let queued = queued_bytes(owner);
+    unsafe {
+        let Ok(window) = transport_window(owner) else {
+            return false;
+        };
+        let fields = &mut (*window.payload).ext;
+        let moving = queued > 0 && queued != fields.stuck_bytes;
+        fields.stuck_bytes = queued;
+        fields.active_at = moving.then(std::time::Instant::now);
+        !moving
+    }
+}
+
 /// Start the program's own `setTimeout` again, as activity does.
 pub fn deadline_refresh(owner: f64) {
     socket::refresh_timeout(socket::link(owner));
@@ -762,6 +876,7 @@ pub fn install_server_tls(
 ) -> Result<(), String> {
     crate::payload_tls::install_server(owner, tls)
 }
+pub use crate::payload_tls::{set_key_cert, set_server_callbacks};
 
 /// Owned certificate facts for a prebuilt client configuration. Callback
 /// identity and promises belong to the Socket's ordinary JS state.
@@ -818,6 +933,8 @@ pub fn handshake_failed(state: f64) -> bool {
     let is_set = |key| p::record_get(state, key).to_bits() == JsValue::TRUE.bits();
     !is_set("tlsConnected") || is_set("identityRefused")
 }
+/// The error of a client that went away before it became secure, not rooted.
+pub use crate::payload_tls::hung_up;
 /// Whether the socket's bytes go through TLS, or will once it connects.
 pub fn tls_installed(owner: f64) -> bool {
     socket::transport_link(owner).is_ok_and(|link| {

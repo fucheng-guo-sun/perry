@@ -54,10 +54,10 @@ struct TrayEntry {
 }
 
 thread_local! {
-    static TRAYS: RefCell<Vec<TrayEntry>> = RefCell::new(Vec::new());
+    static TRAYS: RefCell<Vec<TrayEntry>> = const { RefCell::new(Vec::new()) };
     /// Monotonic uID for `NOTIFYICONDATAW.uID`. Starts at 1 — `0` is fine on
     /// Windows but reserving it matches our handle convention.
-    static NEXT_TRAY_UID: std::cell::Cell<u32> = std::cell::Cell::new(1);
+    static NEXT_TRAY_UID: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
 }
 
 /// Load an icon from a file path. Empty path → fall back to `IDI_APPLICATION`.
@@ -79,10 +79,9 @@ fn load_tray_icon(path: &str) -> HICON {
                 cx,
                 cy,
                 LR_LOADFROMFILE | LR_DEFAULTCOLOR,
-            ) {
-                if !handle.is_invalid() {
-                    return HICON(handle.0);
-                }
+            ) && !handle.is_invalid()
+            {
+                return HICON(handle.0);
             }
         }
 
@@ -302,17 +301,15 @@ pub fn handle_callback_message(wparam: usize, lparam: isize) {
                 on_click.run();
             }
         }
-        WM_RBUTTONUP => {
-            if menu_handle != 0 {
-                let mut pt = POINT::default();
-                unsafe {
-                    let _ = GetCursorPos(&mut pt);
-                    // Without this, a click elsewhere does not close the menu.
-                    let _ = SetForegroundWindow(hwnd);
-                }
-                let flags = TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN;
-                crate::menu::open(menu_handle, hwnd, pt.x, pt.y, flags);
+        WM_RBUTTONUP if menu_handle != 0 => {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                // Without this, a click elsewhere does not close the menu.
+                let _ = SetForegroundWindow(hwnd);
             }
+            let flags = TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN;
+            crate::menu::open(menu_handle, hwnd, pt.x, pt.y, flags);
         }
         _ => {}
     }

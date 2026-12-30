@@ -41,6 +41,9 @@ pub(crate) mod birth_lanes;
 #[cfg(test)]
 mod birth_lanes_tests;
 pub(crate) mod buffer_intrinsic;
+mod buffer_numeric;
+#[cfg(test)]
+mod buffer_numeric_tests;
 mod builtin;
 mod builtin_table_gate;
 mod capture_writeback;
@@ -49,7 +52,7 @@ mod closure_analysis;
 /// the array path; function-value wrappers keep every declared param.
 #[cfg(test)]
 mod closure_call_arity_tests;
-mod console_promise;
+pub(crate) mod console_promise;
 pub(crate) mod field_read_call;
 pub(crate) mod member_call;
 #[cfg(test)]
@@ -90,6 +93,9 @@ pub(crate) mod imported_call;
 pub(crate) mod index_split;
 #[cfg(test)]
 mod pipeline_call_tests;
+mod proto_call;
+#[cfg(test)]
+mod proto_call_tests;
 pub(crate) mod proven_call;
 #[cfg(test)]
 mod proven_call_tests;
@@ -225,7 +231,8 @@ pub(crate) use new_ctor_args::{
 pub(crate) use new_helpers::{
     check_derived_completion, check_stored_this, ctor_body_calls_super,
     ctor_body_closure_calls_super, ctor_body_has_value_return, ctor_body_lexically_contains_arrow,
-    ctor_chain_can_replace_this, ctor_chain_has_value_return, default_ctor_dynamic_parent_owner,
+    ctor_body_uses_new_target, ctor_chain_can_replace_this, ctor_chain_has_value_return,
+    default_ctor_dynamic_parent_owner,
 };
 // #6325 / #6326: the class-chain walk to a native base whose surface perry
 // stamps onto the instance, plus its init emitter. Shared by the implicit
@@ -352,6 +359,9 @@ pub(crate) fn lower_operands_rooted<'a>(
     lower_operands_rooted_checked(ctx, first, args, None)
 }
 
+/// Runs on the value of the leading operand before the first argument is evaluated.
+pub(crate) type OperandCheck<'a> = Option<&'a mut dyn FnMut(&mut FnCtx<'_>, &str)>;
+
 /// [`lower_operands_rooted`] with `check` run on the leading operand's value
 /// after it is evaluated and before the first argument is: a receiver whose
 /// member read throws (ToObject of `null`/`undefined`, ECMA-262 13.3.6.1
@@ -361,7 +371,7 @@ pub(crate) fn lower_operands_rooted_checked<'a>(
     ctx: &mut FnCtx<'_>,
     first: &'a Expr,
     args: &'a [Expr],
-    check: Option<&mut dyn FnMut(&mut FnCtx<'_>, &str)>,
+    check: OperandCheck<'_>,
 ) -> Result<(String, Vec<String>, crate::rooting::RootedGroup<'a>)> {
     let mut group = crate::rooting::open_rooted_group(1 + args.len());
     let collects = crate::rooting::any_operand_may_collect(ctx, args.iter());
@@ -852,23 +862,21 @@ fn lower_call_ordinary(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Res
         byte_offset,
         ..
     } = callee
+        && !ctx.wpfacts_off
+        && matches!(object.as_ref(), Expr::LocalGet(_))
+        && ctx
+            .wpfacts
+            .method_calls
+            .get(&(*byte_offset, property.clone()))
+            .is_some_and(|record| record.5)
     {
-        if !ctx.wpfacts_off
-            && matches!(object.as_ref(), Expr::LocalGet(_))
-            && ctx
-                .wpfacts
-                .method_calls
-                .get(&(*byte_offset, property.clone()))
-                .is_some_and(|record| record.5)
-        {
-            let value = property_get::try_lower_proven_method_call(ctx, callee, args)?;
-            debug_assert!(
-                value.is_some(),
-                "imported receiver must have a materialized public entry"
-            );
-            if let Some(value) = value {
-                return Ok(value);
-            }
+        let value = property_get::try_lower_proven_method_call(ctx, callee, args)?;
+        debug_assert!(
+            value.is_some(),
+            "imported receiver must have a materialized public entry"
+        );
+        if let Some(value) = value {
+            return Ok(value);
         }
     }
     if let Some(value) = property_get::try_lower_certified_map(ctx, callee, args)? {
@@ -920,6 +928,14 @@ fn lower_call_ordinary(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Res
     if let Some(value) = property_get::try_lower_proven_method_call(ctx, callee, args)? {
         return Ok(value);
     }
+    // R-PROTO-CALL: one that runs one function expression stored on a
+    // prototype calls that body.
+    if let Some(value) =
+        index_split::with_call_site(callee, || proto_call::try_lower(ctx, callee, args))?
+    {
+        crate::codegen::facts_rep::witness_number_call(ctx, callee, &value);
+        return Ok(value);
+    }
     // The call's site offset, for every route that consults the call-site
     // argument intervals (`index_split::with_call_site`).
     let value = index_split::with_call_site(callee, || lower_call_routes(ctx, callee, args))?;
@@ -968,12 +984,11 @@ fn lower_call_routes(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Resul
         if name == "js_native_module_named_esm_export_value"
             && !ctx.import_function_prefixes.contains_key(name)
         {
-            if let [Expr::String(module), Expr::String(property)] = args {
-                if let Some(export) =
+            if let [Expr::String(module), Expr::String(property)] = args
+                && let Some(export) =
                     crate::native_export_value::prepare(ctx.strings, module, property, false)
-                {
-                    return Ok(export.emit(ctx.block()));
-                }
+            {
+                return Ok(export.emit(ctx.block()));
             }
             if let Some(Expr::String(module)) = args.first() {
                 if let Some(install) = crate::nm_install::nm_install_symbol(module) {
@@ -984,19 +999,17 @@ fn lower_call_routes(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Resul
                 // otherwise fs.promises snapshots an unresolved stub.
                 if module.strip_prefix("node:").unwrap_or(module) == "fs"
                     && matches!(args.get(1), Some(Expr::String(property)) if property == "promises")
-                {
-                    if let Some(install) =
+                    && let Some(install) =
                         crate::nm_install::nm_submod_install_symbol("fs_promises")
-                    {
-                        ctx.block().call_void(install, &[]);
-                    }
+                {
+                    ctx.block().call_void(install, &[]);
                 }
             }
         }
-        if name == "js_global_get_optional" {
-            if let [Expr::String(key)] = args {
-                return crate::expr::property_get::globalget::lower_optional_global_read(ctx, key);
-            }
+        if name == "js_global_get_optional"
+            && let [Expr::String(key)] = args
+        {
+            return crate::expr::property_get::globalget::lower_optional_global_read(ctx, key);
         }
         if name == "js_global_get_or_throw_unresolved" {
             let off = ctx.strings.pending_call_offset();
@@ -1078,10 +1091,10 @@ fn lower_call_routes(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Resul
 
     // `recv.#f(args)` of a private field or accessor: its value is called,
     // never a method found by name.
-    if crate::expr::private_field_site::private_callee(ctx, callee).is_some() {
-        if let Some(v) = console_promise::try_lower_closure_call_fallthrough(ctx, callee, args)? {
-            return Ok(v);
-        }
+    if crate::expr::private_field_site::private_callee(ctx, callee).is_some()
+        && let Some(v) = console_promise::try_lower_closure_call_fallthrough(ctx, callee, args)?
+    {
+        return Ok(v);
     }
 
     // A member of a node module or of a builtin that the program writes.

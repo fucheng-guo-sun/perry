@@ -186,6 +186,12 @@ pub(crate) fn install_bs3_owner(callees: &mut Vec<String>) {
     callees.push("js_stdlib_install_bs3_owner".into());
 }
 
+/// `readline.Interface` constructs through a slot that perry-stdlib fills. A
+/// program that does not import the module leaves it out.
+pub(crate) fn install_readline(callees: &mut Vec<String>) {
+    callees.push("js_stdlib_install_readline".into());
+}
+
 /// The crypto install: the name routers of `node:crypto` and WebCrypto and
 /// the handle arms of the crypto family.
 pub const CRYPTO_INSTALL_SYMBOL: &str = "js_stdlib_install_crypto";
@@ -285,6 +291,8 @@ pub(crate) const RUNTIME_INSTALLS: &[(&str, &[&str])] = &[
         "js_runtime_install_collection_dispatch",
         &["collection-dispatch"],
     ),
+    ("js_runtime_install_object_statics", &["object-statics"]),
+    ("js_runtime_install_object_values", &["object-values"]),
     ("js_runtime_install_native_globals", &["native-globals"]),
     ("js_runtime_install_global_reflect", &["global-reflect"]),
     ("js_runtime_install_global_atomics", &["global-atomics"]),
@@ -723,7 +731,6 @@ mod tests {
             "net",
             "tls",
             "perry/websocket",
-            "node-fetch",
             "zlib",
             "events",
             "crypto",
@@ -760,10 +767,22 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         let callees = installer_callees(&wasi_stdlib_installs(&features));
-        assert!(callees.contains(&"js_stdlib_install_external_zlib_pump".to_string()));
-        assert!(callees.contains(&"js_stdlib_install_web_fetch".to_string()));
-        assert!(!callees.contains(&"js_stdlib_install_compression_gzip".to_string()));
-        assert!(!callees.contains(&"js_stdlib_install_database_sqlite".to_string()));
+        assert!(
+            callees
+                .iter()
+                .any(|i| i == "js_stdlib_install_external_zlib_pump")
+        );
+        assert!(callees.iter().any(|i| i == "js_stdlib_install_web_fetch"));
+        assert!(
+            !callees
+                .iter()
+                .any(|i| i == "js_stdlib_install_compression_gzip")
+        );
+        assert!(
+            !callees
+                .iter()
+                .any(|i| i == "js_stdlib_install_database_sqlite")
+        );
     }
 
     #[test]

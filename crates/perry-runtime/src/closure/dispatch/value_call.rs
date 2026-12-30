@@ -72,6 +72,38 @@ pub(crate) unsafe fn native_call_value_this(
     unsafe { js_native_call_value(func_value, this, args_ptr, args_len) }
 }
 
+/// [`native_call_value_this`] when `func_value` is a function that the
+/// dispatcher enters directly: a body with a call entry, no rest or
+/// `arguments` parameter, and no captured `this` to rebind. `None`, having
+/// called nothing, for any other value.
+///
+/// # Safety
+/// `args` holds live JS values.
+#[inline]
+pub(crate) unsafe fn call_direct_body(
+    func_value: f64,
+    this: crate::closure::JsThis,
+    args: &[f64],
+) -> Option<f64> {
+    use crate::closure::{CAPTURES_THIS_FLAG, FN_REST_MASK};
+    let value = crate::value::JSValue::from_bits(func_value.to_bits());
+    if !value.is_pointer() {
+        return None;
+    }
+    let closure = value.as_pointer::<ClosureHeader>();
+    let info = crate::closure::closure_info(closure)?;
+    if info.flags & FN_REST_MASK != 0
+        || !crate::closure::has_direct_call_body(info)
+        || (*closure).capture_count & CAPTURES_THIS_FLAG != 0
+    {
+        return None;
+    }
+    let entry = info.call_entry()?;
+    Some(crate::closure::body_call::call_entry_plain_slice(
+        closure, entry, this, args,
+    ))
+}
+
 /// The dispatcher body, inlined only into the two `js_native_call_value`
 /// definitions (one per panic strategy).
 #[inline(always)]
@@ -128,17 +160,17 @@ pub(super) unsafe fn dispatch_explicit_this_call(
     } else {
         None
     };
-    if let Some(info) = value_info {
-        if crate::closure::has_direct_call_body(info) {
-            return call_closure_body(
-                jsval.as_pointer(),
-                Some(info),
-                info.code,
-                this,
-                args_ptr,
-                args_len,
-            );
-        }
+    if let Some(info) = value_info
+        && crate::closure::has_direct_call_body(info)
+    {
+        return call_closure_body(
+            jsval.as_pointer(),
+            Some(info),
+            info.code,
+            this,
+            args_ptr,
+            args_len,
+        );
     }
 
     if value_info.is_some_and(|info| info.code == BOUND_FUNCTION_FUNC_PTR) {
@@ -193,12 +225,11 @@ pub(super) unsafe fn dispatch_explicit_this_call(
     // Routed through the armed ops table (see `nm_namespace_hooks`): the
     // probe can only match a bound native callable, which exists only once
     // `callable_exports` minted one (arming the table).
-    if let Some(ops) = crate::object::nm_ee_ops() {
-        if let Some(result) =
+    if let Some(ops) = crate::object::nm_ee_ops()
+        && let Some(result) =
             unsafe { (ops.ee_dynamic_super)(func_value, this, args_ptr, args_len) }
-        {
-            return result;
-        }
+    {
+        return result;
     }
 
     // Get the closure pointer from the value

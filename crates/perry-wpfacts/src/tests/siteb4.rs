@@ -7,12 +7,9 @@ use perry_hir::Module;
 fn facts_at(path: &str, src: &str) -> crate::ProgramFacts {
     let module = perry_parser::parse_typescript(src, path).expect("parses");
     let hir = perry_hir::lower_module(&module, "a", path).expect("lowers");
-    let h = vec![(path.to_string(), hir)];
+    let h = [(path.to_string(), hir)];
     let list: Vec<(String, &Module)> = h.iter().map(|(p, m)| (p.clone(), m)).collect();
-    let cfg = FactsConfig {
-        unit_io: true,
-        ..Default::default()
-    };
+    let cfg = FactsConfig::default();
     crate::compute(&list, &cfg)
 }
 
@@ -46,27 +43,6 @@ fn show_class(tag: &str, pf: &crate::ProgramFacts, class: &str) {
             );
         }
     }
-}
-
-#[allow(dead_code)] // multi-module fixture builder; no SITEB4 case uses it
-fn facts_multi(mods: &[(&str, &str)]) -> crate::ProgramFacts {
-    let h: Vec<(String, Module)> = mods
-        .iter()
-        .map(|(path, src)| {
-            let module = perry_parser::parse_typescript(src, path).expect("parses");
-            let name = path.trim_end_matches(".js").trim_end_matches(".ts");
-            (
-                path.to_string(),
-                perry_hir::lower_module(&module, name, path).expect("lowers"),
-            )
-        })
-        .collect();
-    let list: Vec<(String, &Module)> = h.iter().map(|(p, m)| (p.clone(), m)).collect();
-    let cfg = FactsConfig {
-        unit_io: true,
-        ..Default::default()
-    };
-    crate::compute(&list, &cfg)
 }
 
 const ED: &str = "class EventDispatcher {
@@ -154,18 +130,11 @@ fn whole_inh(mods: &[(&str, String)], inherited: &Inherited) -> crate::ProgramFa
                 }
                 None => perry_hir::lower_module(&module, name, &path).expect("lowers"),
             };
-            for imp in &mut hir.imports {
-                if let Some(n) = imp.source.strip_prefix("./") {
-                    imp.resolved_path = Some(format!("{n}.ts"));
-                }
-            }
+            super::resolve_siblings(&mut hir);
             (path, hir)
         })
         .collect();
-    let mut cfg = FactsConfig {
-        unit_io: true,
-        ..Default::default()
-    };
+    let mut cfg = FactsConfig::default();
     for (path, hir) in &hirs {
         for e in &hir.exports {
             let (perry_hir::Export::ReExport { source, .. }

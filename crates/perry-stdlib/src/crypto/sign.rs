@@ -4,7 +4,7 @@ use super::*;
 /// Create HMAC-SHA256
 /// crypto.createHmac('sha256', key).update(data).digest('hex') -> string
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_hmac_sha256(
+pub(crate) unsafe extern "C" fn js_crypto_hmac_sha256(
     key_ptr: *const StringHeader,
     data_ptr: *const StringHeader,
 ) -> *mut StringHeader {
@@ -30,7 +30,7 @@ pub unsafe extern "C" fn js_crypto_hmac_sha256(
 
     mac.update(&data);
     let result = mac.finalize();
-    let hex_str = perry_hex::encode(result.into_bytes());
+    let hex_str = perry_codec::hex::encode(result.into_bytes());
 
     js_string_from_bytes(hex_str.as_ptr(), hex_str.len() as u32)
 }
@@ -38,7 +38,7 @@ pub unsafe extern "C" fn js_crypto_hmac_sha256(
 /// HMAC-SHA-256 over arbitrary bytes, returning a Buffer. Used by
 /// `.digest()` (no arg) for SCRAM-SHA-256 key derivation.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_hmac_sha256_bytes(
+pub(crate) unsafe extern "C" fn js_crypto_hmac_sha256_bytes(
     key_ptr: i64,
     data_ptr: i64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
@@ -63,7 +63,7 @@ pub unsafe extern "C" fn js_crypto_hmac_sha256_bytes(
 /// private keys, a large asymmetric-crypto area exercised by Node/Bun parity
 /// suites and many real packages.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_sign_rsa_sha256(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_sign_rsa_sha256(
     algorithm: f64,
     data: f64,
     key_val: f64,
@@ -272,7 +272,7 @@ unsafe fn ml_dsa_context(key: &perry_runtime::gc::RuntimeHandle) -> f64 {
 /// `(err, signature)` on a later turn and returns `undefined` — code after the
 /// call runs before the callback.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_sign_async(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_sign_async(
     algorithm: f64,
     data: f64,
     key_val: f64,
@@ -293,7 +293,7 @@ pub unsafe extern "C-unwind" fn js_crypto_sign_async(
 
 /// crypto.verify("RSA-SHA256", data, publicOrPrivateKeyPem, signature) -> boolean.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_verify_rsa_sha256(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_verify_rsa_sha256(
     algorithm: f64,
     data: f64,
     key_val: f64,
@@ -346,7 +346,7 @@ unsafe fn verify_one_shot(
 /// `crypto.verify(algorithm, data, key, signature, callback)` callback form,
 /// delivered on a later turn like `crypto.sign`'s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_verify_async(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_verify_async(
     algorithm: f64,
     data: f64,
     key_val: f64,
@@ -404,7 +404,7 @@ unsafe fn transform_result(
 
 /// `crypto.publicEncrypt(key, buffer)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_public_encrypt(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_public_encrypt(
     key: f64,
     buffer: f64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
@@ -416,7 +416,7 @@ pub unsafe extern "C-unwind" fn js_crypto_public_encrypt(
 
 /// `crypto.privateDecrypt(key, buffer)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_private_decrypt(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_private_decrypt(
     key: f64,
     buffer: f64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
@@ -429,7 +429,7 @@ pub unsafe extern "C-unwind" fn js_crypto_private_decrypt(
 
 /// `crypto.privateEncrypt(key, buffer)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_private_encrypt(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_private_encrypt(
     key: f64,
     buffer: f64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
@@ -442,7 +442,7 @@ pub unsafe extern "C-unwind" fn js_crypto_private_encrypt(
 
 /// `crypto.publicDecrypt(key, buffer)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_public_decrypt(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_public_decrypt(
     key: f64,
     buffer: f64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
@@ -453,7 +453,7 @@ pub unsafe extern "C-unwind" fn js_crypto_public_decrypt(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_create_private_key_value(key_bits: f64) -> f64 {
+pub(crate) unsafe extern "C-unwind" fn js_crypto_create_private_key_value(key_bits: f64) -> f64 {
     let pem = crypto_key_input_to_private_pem(key_bits, KeyArg::CREATE_PRIVATE);
     let pem = match curve25519_surrogate_from_pem(&pem) {
         Some((surrogate, true)) => Zeroizing::new(surrogate),
@@ -464,7 +464,9 @@ pub unsafe extern "C-unwind" fn js_crypto_create_private_key_value(key_bits: f64
     let pem = asym_type
         .filter(|&asym_type| asym_type == 1 || is_ec_asym_type(asym_type))
         .and_then(|asym_type| key_pem(&pem, KeyKind::Private, asym_type, "pkcs8"))
-        .map_or(pem, Zeroizing::new);
+        .map(Zeroizing::new)
+        .or_else(|| pq_private_pem(&pem))
+        .unwrap_or(pem);
     // Node validates key material: `createPrivateKey("not a pem")` THROWS, it
     // does NOT produce a key with `type === undefined`. jsonwebtoken's sign()
     // relies on this — it `try { createPrivateKey(secret) } catch { createSecretKey(...) }`,
@@ -486,25 +488,29 @@ pub unsafe extern "C-unwind" fn js_crypto_create_private_key_value(key_bits: f64
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_create_public_key_value(key_bits: f64) -> f64 {
-    let pem = crypto_key_input_to_public_pem(key_bits, KeyArg::PUBLIC);
-    let asym_type = classify_public_key_surrogate(&pem);
-    // Mirror `createPrivateKey`: Node throws on non-key material rather than
-    // producing a `type === undefined` key. jsonwebtoken's verify() does
-    // `try { createPublicKey(secret) } catch { createSecretKey(...) }`, so a
-    // string HMAC secret must make createPublicKey throw to reach the
-    // createSecretKey fallback (otherwise verify picks PUB_KEY_ALGS and rejects
-    // an HS256 token with "invalid algorithm"). Accept only classifiable public
-    // keys or PEM-headed input; reject everything else.
-    if asym_type.is_none() && !pem.contains("PUBLIC KEY") && !pem.contains("PRIVATE KEY") {
-        throw_key_refusal(UNSUPPORTED_KEY);
-    }
-    new_key_object(&pem, KeyKind::Public, asym_type.unwrap_or(0))
+pub(crate) unsafe extern "C-unwind" fn js_crypto_create_public_key_value(key_bits: f64) -> f64 {
+    // A public key that Perry cannot use, or cannot even read, gives a KeyObject
+    // that every use refuses.
+    let key = {
+        let pem = key_input_pem(key_bits, KeyArg::PUBLIC, false);
+        if let Some(public) = public_pem_from_text(&pem) {
+            let asym_type = classify_public_key_surrogate(&public);
+            Ok((public, asym_type.unwrap_or(ASYM_UNSUPPORTED)))
+        } else if let Some(public) = unsupported_public_key(&pem) {
+            Ok((public, ASYM_UNSUPPORTED))
+        } else if names_public_key(&pem) {
+            Ok((pem.to_string(), ASYM_UNSUPPORTED))
+        } else {
+            Err(key_refusal(&pem))
+        }
+    };
+    let (pem, asym_type) = key.unwrap_or_else(|refusal| throw_key_refusal(refusal));
+    new_key_object(&pem, KeyKind::Public, asym_type)
 }
 
 /// `crypto.generateKeyPairSync("rsa", options)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_rsa(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_rsa(
     options_bits: f64,
 ) -> *mut ObjectHeader {
     generate_key_pair("rsa", options_bits).unwrap_or_else(|error| error.throw())
@@ -512,7 +518,7 @@ pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_rsa(
 
 /// `crypto.generateKeyPairSync("ec", options)`, for any curve.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_ec_p256(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_ec_p256(
     options_bits: f64,
 ) -> *mut ObjectHeader {
     generate_key_pair("ec", options_bits).unwrap_or_else(|error| error.throw())
@@ -520,7 +526,7 @@ pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_ec_p256(
 
 /// `crypto.generateKeyPairSync("ed25519", options)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_ed25519(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_ed25519(
     options_bits: f64,
 ) -> *mut ObjectHeader {
     generate_key_pair("ed25519", options_bits).unwrap_or_else(|error| error.throw())
@@ -528,7 +534,7 @@ pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_ed25519(
 
 /// `crypto.generateKeyPairSync("x25519", options)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_x25519(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_x25519(
     options_bits: f64,
 ) -> *mut ObjectHeader {
     generate_key_pair("x25519", options_bits).unwrap_or_else(|error| error.throw())
@@ -537,7 +543,7 @@ pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_x25519(
 /// `crypto.generateKeyPairSync(type, options)` for any other `type`, and for
 /// one only known at run time.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_named(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_generate_key_pair_sync_named(
     key_type: f64,
     options_bits: f64,
 ) -> *mut ObjectHeader {
@@ -616,7 +622,8 @@ unsafe fn generate_key_pair(
                 let (bits, exponent) = rsa_keygen_options(options.get_nanbox_f64());
                 let key = generate_rsa_key(bits, exponent)?;
                 let public = rsa_public_key_to_pem(&RsaPublicKey::from(&key));
-                let private = rsa::pkcs8::EncodePrivateKey::to_pkcs8_pem(&key, Default::default());
+                let private =
+                    rsa::pkcs8::EncodePrivateKey::to_pkcs8_pem(&key, pkcs8::LineEnding::LF);
                 (public, private.ok().map(|pem| pem.to_string()), 1)
             }
         },
@@ -723,7 +730,7 @@ unsafe fn schedule_kem_callback(
 /// Node returns `{ sharedKey, ciphertext }` where the ciphertext is the
 /// ephemeral public key and `sharedKey` is the RFC 9180 DHKEM shared secret.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_encapsulate(key_val: f64) -> *mut ObjectHeader {
+pub(crate) unsafe extern "C-unwind" fn js_crypto_encapsulate(key_val: f64) -> *mut ObjectHeader {
     encapsulate(key_val).unwrap_or_else(|error| throw_kem_error(error, "Encapsulation"))
 }
 
@@ -767,7 +774,7 @@ unsafe fn encapsulation_object(shared: &[u8], ciphertext: &[u8]) -> *mut ObjectH
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_encapsulate_async(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_encapsulate_async(
     key_val: f64,
     callback_bits: f64,
 ) -> f64 {
@@ -779,7 +786,7 @@ pub unsafe extern "C-unwind" fn js_crypto_encapsulate_async(
 
 /// `crypto.decapsulate(privateKey, ciphertext)` for X25519 ciphertexts.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_decapsulate(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_decapsulate(
     key_val: f64,
     ciphertext_val: f64,
 ) -> *mut perry_runtime::buffer::BufferHeader {
@@ -828,7 +835,7 @@ unsafe fn decapsulate(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_decapsulate_async(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_decapsulate_async(
     key_val: f64,
     ciphertext_val: f64,
     callback_bits: f64,

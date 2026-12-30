@@ -4,7 +4,7 @@ use dialoguer::{Confirm, Select};
 use perry_http_client::{Client, Request};
 use std::process::Command;
 
-use super::super::publish::{AppleSavedConfig, PerryConfig, config_path, save_config};
+use super::super::saved_config::{AppleSavedConfig, PerryConfig, config_path, save_config};
 
 use super::*;
 
@@ -197,12 +197,14 @@ pub fn macos_wizard(saved: &mut PerryConfig) -> Result<()> {
             &key_id,
             &issuer_id,
             &p8_content,
-            "MAC_APP_DISTRIBUTION",
-            &csr_pem,
-            &key_path,
-            &perry_dir.join("macos_appstore.p12"),
-            p12_password,
-            "Mac App Distribution",
+            CertificateRequest {
+                cert_type: "MAC_APP_DISTRIBUTION",
+                csr_pem: &csr_pem,
+                private_key_path: &key_path,
+                p12_output_path: &perry_dir.join("macos_appstore.p12"),
+                p12_password,
+                display_name: "Mac App Distribution",
+            },
         )?;
         cert_path = p12;
         signing_identity = identity;
@@ -214,12 +216,14 @@ pub fn macos_wizard(saved: &mut PerryConfig) -> Result<()> {
             &key_id,
             &issuer_id,
             &p8_content,
-            "MAC_INSTALLER_DISTRIBUTION",
-            &csr_pem,
-            &key_path,
-            &perry_dir.join("macos_installer.p12"),
-            p12_password,
-            "Mac Installer Distribution",
+            CertificateRequest {
+                cert_type: "MAC_INSTALLER_DISTRIBUTION",
+                csr_pem: &csr_pem,
+                private_key_path: &key_path,
+                p12_output_path: &perry_dir.join("macos_installer.p12"),
+                p12_password,
+                display_name: "Mac Installer Distribution",
+            },
         ) {
             Ok((_installer_p12, _installer_identity)) => {
                 installer_cert_path = Some(
@@ -246,12 +250,14 @@ pub fn macos_wizard(saved: &mut PerryConfig) -> Result<()> {
             &key_id,
             &issuer_id,
             &p8_content,
-            "DEVELOPER_ID_APPLICATION",
-            &csr_pem,
-            &key_path,
-            &perry_dir.join("macos_devid.p12"),
-            p12_password,
-            "Developer ID Application",
+            CertificateRequest {
+                cert_type: "DEVELOPER_ID_APPLICATION",
+                csr_pem: &csr_pem,
+                private_key_path: &key_path,
+                p12_output_path: &perry_dir.join("macos_devid.p12"),
+                p12_password,
+                display_name: "Developer ID Application",
+            },
         )?;
         if distribute_value == "both" {
             notarize_cert_path = p12;
@@ -368,6 +374,16 @@ pub fn macos_wizard(saved: &mut PerryConfig) -> Result<()> {
     Ok(())
 }
 
+/// A certificate to create, its key and where its `.p12` goes.
+pub struct CertificateRequest<'a> {
+    pub cert_type: &'a str,
+    pub csr_pem: &'a str,
+    pub private_key_path: &'a std::path::Path,
+    pub p12_output_path: &'a std::path::Path,
+    pub p12_password: &'a str,
+    pub display_name: &'a str,
+}
+
 /// Create an Apple certificate via the App Store Connect API.
 ///
 /// 1. Check for existing certs of this type (reuse if found + .p12 exists)
@@ -380,13 +396,16 @@ pub fn create_apple_certificate(
     key_id: &str,
     issuer_id: &str,
     p8_content: &str,
-    cert_type: &str,
-    csr_pem: &str,
-    private_key_path: &std::path::Path,
-    p12_output_path: &std::path::Path,
-    p12_password: &str,
-    display_name: &str,
+    request: CertificateRequest<'_>,
 ) -> Result<(String, String)> {
+    let CertificateRequest {
+        cert_type,
+        csr_pem,
+        private_key_path,
+        p12_output_path,
+        p12_password,
+        display_name,
+    } = request;
     // Check for existing certs of this type
     print!(
         "  Checking for existing {} certificate... ",
@@ -522,17 +541,16 @@ pub fn export_cert_from_keychain(
         if !line.starts_with(|c: char| c.is_ascii_digit()) {
             continue;
         }
-        if let Some(quote_start) = line.find('"') {
-            if let Some(quote_end) = line.rfind('"') {
-                if quote_end > quote_start {
-                    let name = &line[quote_start + 1..quote_end];
-                    let after_paren = line.find(") ").map(|i| i + 2).unwrap_or(0);
-                    let hash_end = line.find(" \"").unwrap_or(line.len());
-                    if hash_end > after_paren {
-                        let hash = line[after_paren..hash_end].trim().to_string();
-                        identities.push((hash, name.to_string()));
-                    }
-                }
+        if let Some(quote_start) = line.find('"')
+            && let Some(quote_end) = line.rfind('"')
+            && quote_end > quote_start
+        {
+            let name = &line[quote_start + 1..quote_end];
+            let after_paren = line.find(") ").map(|i| i + 2).unwrap_or(0);
+            let hash_end = line.find(" \"").unwrap_or(line.len());
+            if hash_end > after_paren {
+                let hash = line[after_paren..hash_end].trim().to_string();
+                identities.push((hash, name.to_string()));
             }
         }
     }
@@ -671,9 +689,9 @@ pub fn create_p12_from_cert_content(
     p12_password: &str,
     display_name: &str,
 ) -> Result<String> {
-    use perry_base64::Engine;
+    use perry_codec::base64::Engine;
 
-    let cert_der = perry_base64::engine::general_purpose::STANDARD
+    let cert_der = perry_codec::base64::engine::general_purpose::STANDARD
         .decode(cert_content_b64)
         .context("Failed to decode certificate from Apple")?;
 
@@ -681,7 +699,7 @@ pub fn create_p12_from_cert_content(
     let cert_pem_path = p12_output_path.with_extension("cer.pem");
     let cert_pem = format!(
         "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        perry_base64::engine::general_purpose::STANDARD
+        perry_codec::base64::engine::general_purpose::STANDARD
             .encode(&cert_der)
             .as_bytes()
             .chunks(76)

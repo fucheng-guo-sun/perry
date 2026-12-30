@@ -79,18 +79,30 @@ pub fn drain_quarantined_common_handles() -> usize {
 }
 
 pub fn register_handle<T: 'static + Send + Sync>(value: T) -> Handle {
+    register_with_identity(|_| value)
+}
+
+/// Construct the payload with its final ID before it becomes visible.
+pub(crate) fn register_with_identity<T: 'static + Send + Sync>(
+    make: impl FnOnce(Handle) -> T,
+) -> Handle {
     let identity = match begin_common_registration() {
         Ok(identity) => identity,
         Err(error) => {
-            drop(value);
+            drop(make);
             throw_ids_exhausted(error)
         }
     };
-    publish_payload(value, identity)
+    publish_payload(make(identity.numeric_id()), identity)
 }
 
 /// [`register_handle`] for a caller with no JavaScript frame to throw into:
 /// `None` when the shared band is exhausted.
+#[cfg(all(
+    feature = "tls-runtime",
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
 pub(crate) fn try_register_handle<T: 'static + Send + Sync>(value: T) -> Option<Handle> {
     let Ok(identity) = begin_common_registration() else {
         perry_ffi::handle_lifecycle::request_full_trace();
@@ -102,14 +114,28 @@ pub(crate) fn try_register_handle<T: 'static + Send + Sync>(value: T) -> Option<
 /// Native code is done with `handle`: from here on its only owners are
 /// JavaScript values, as for [`register_reclaimable_handle`].
 pub(crate) fn release_to_js(handle: Handle) {
-    if let Some(identity) = common_handle_registration(handle) {
-        if !perry_ffi::handle_lifecycle::is_parked(handle) {
-            perry_ffi::handle_lifecycle::park_reclaimable(identity, &COMMON_PAYLOADS);
-        }
+    release_to_js_through(handle, &COMMON_PAYLOADS);
+}
+
+/// [`release_to_js`] for a kind that also keeps state under the id: `owner`
+/// drops that state, then does what [`COMMON_PAYLOADS`] does.
+pub(crate) fn release_to_js_through(
+    handle: Handle,
+    owner: &'static dyn perry_ffi::handle_lifecycle::ParkedPayloadOwner,
+) {
+    if let Some(identity) = common_handle_registration(handle)
+        && !perry_ffi::handle_lifecycle::is_parked(handle)
+    {
+        perry_ffi::handle_lifecycle::park_reclaimable(identity, owner);
     }
 }
 
 /// Drop every registered `T` that `select` picks.
+#[cfg(all(
+    feature = "tls-runtime",
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
 pub(crate) fn drop_handles_where<T: 'static + Send + Sync>(select: impl Fn(&T) -> bool) {
     let ids: Vec<Handle> = HANDLES
         .iter()
@@ -142,7 +168,7 @@ pub fn register_reclaimable_handle<T: 'static + Send + Sync>(value: T) -> Handle
 }
 
 /// The common payload map as the owner of its reclaimable ids.
-struct CommonPayloads;
+pub(crate) struct CommonPayloads;
 
 impl perry_ffi::handle_lifecycle::ParkedPayloadOwner for CommonPayloads {
     fn release(&self, identity: NativeRegistrationIdentity) {
@@ -161,7 +187,7 @@ impl perry_ffi::handle_lifecycle::ParkedPayloadOwner for CommonPayloads {
     }
 }
 
-static COMMON_PAYLOADS: CommonPayloads = CommonPayloads;
+pub(crate) static COMMON_PAYLOADS: CommonPayloads = CommonPayloads;
 
 pub use perry_ffi::handle_lifecycle::{parked_handle_count, retain_strongly};
 

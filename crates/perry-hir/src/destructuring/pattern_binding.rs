@@ -1,6 +1,6 @@
 //! Recursive lowering of binding patterns (`let { a, b } = expr`).
 
-use super::array_fast::{self, ArraySource};
+use super::array_fast::{self, ArraySource, IteratorLocals};
 use super::*;
 use swc_common::Spanned;
 
@@ -66,14 +66,14 @@ pub(super) fn lower_default_named(
     default_expr: &ast::Expr,
     binding_name: Option<&str>,
 ) -> Result<Expr> {
-    if let Some(name) = binding_name {
-        if crate::lower::expr_assign::rhs_accepts_assignment_name(default_expr) {
-            let old = ctx.assignment_inferred_name.replace(name.to_string());
-            ctx.class_is_default = is_class_expr(default_expr);
-            let result = lower_expr(ctx, default_expr);
-            ctx.assignment_inferred_name = old;
-            return result;
-        }
+    if let Some(name) = binding_name
+        && crate::lower::expr_assign::rhs_accepts_assignment_name(default_expr)
+    {
+        let old = ctx.assignment_inferred_name.replace(name.to_string());
+        ctx.class_is_default = is_class_expr(default_expr);
+        let result = lower_expr(ctx, default_expr);
+        ctx.assignment_inferred_name = old;
+        return result;
     }
     lower_expr(ctx, default_expr)
 }
@@ -130,14 +130,17 @@ pub(crate) fn is_strictly_undefined(value: Expr, byte_offset: u32) -> Expr {
 ///   else { step = IteratorNext(iter); if (step.done) { done = true; value = undefined } else value = step.value }
 fn iterator_next_value_stmts(
     ctx: &mut LoweringContext,
-    iter_id: LocalId,
-    next_id: LocalId,
-    done_id: LocalId,
+    iterator: IteratorLocals,
     value_id: LocalId,
     track_step_failure: bool,
     read_value: bool,
     byte_offset: u32,
 ) -> Vec<Stmt> {
+    let IteratorLocals {
+        iter: iter_id,
+        next: next_id,
+        done: done_id,
+    } = iterator;
     let (step_id, step_name) = fresh_destruct_local(ctx, Type::Boolean);
     let mut pull_next = vec![
         Stmt::Let {
@@ -283,9 +286,11 @@ pub(crate) fn lower_array_pattern_binding(
                 });
                 let pull = iterator_next_value_stmts(
                     ctx,
-                    iter_id,
-                    next_id,
-                    done_id,
+                    IteratorLocals {
+                        iter: iter_id,
+                        next: next_id,
+                        done: done_id,
+                    },
                     value_id,
                     track_step_failure,
                     false,
@@ -318,9 +323,11 @@ pub(crate) fn lower_array_pattern_binding(
                     ctx,
                     rest_id,
                     rest_name,
-                    iter_id,
-                    next_id,
-                    rest_done_id,
+                    IteratorLocals {
+                        iter: iter_id,
+                        next: next_id,
+                        done: rest_done_id,
+                    },
                     arr_pat.span.lo.0,
                 ));
                 // Draining exhausts the iterator, so it is now done.
@@ -352,9 +359,11 @@ pub(crate) fn lower_array_pattern_binding(
                 });
                 let pull = iterator_next_value_stmts(
                     ctx,
-                    iter_id,
-                    next_id,
-                    done_id,
+                    IteratorLocals {
+                        iter: iter_id,
+                        next: next_id,
+                        done: done_id,
+                    },
                     value_id,
                     track_step_failure,
                     true,
@@ -589,7 +598,7 @@ pub(crate) fn lower_array_pattern_binding_guarded(
     lower_array_pattern_binding(
         ctx,
         arr_pat,
-        ArraySource::Guarded(plan),
+        ArraySource::Guarded(Box::new(plan)),
         mutable,
         is_var_decl,
         setup,
@@ -732,7 +741,7 @@ pub(crate) fn lower_pattern_binding_into(
             lower_array_pattern_binding(
                 ctx,
                 arr_pat,
-                ArraySource::Guarded(plan),
+                ArraySource::Guarded(Box::new(plan)),
                 mutable,
                 is_var_decl,
                 result,
@@ -783,19 +792,16 @@ pub(crate) fn lower_pattern_binding_into(
                             ast::PropName::Ident(ident) => {
                                 let key = ident.sym.to_string();
                                 static_keys.push(key.clone());
-                                if source_is_global_this {
-                                    if let ast::Pat::Ident(alias) = kv.value.as_ref() {
-                                        if let Some(class_name) =
-                                            global_this_constructor_alias(&key)
-                                        {
-                                            ctx.register_global_class_alias(
-                                                alias.id.sym.to_string(),
-                                                class_name.to_string(),
-                                            );
-                                            if is_global_this_fetch_constructor(class_name) {
-                                                ctx.uses_fetch = true;
-                                            }
-                                        }
+                                if source_is_global_this
+                                    && let ast::Pat::Ident(alias) = kv.value.as_ref()
+                                    && let Some(class_name) = global_this_constructor_alias(&key)
+                                {
+                                    ctx.register_global_class_alias(
+                                        alias.id.sym.to_string(),
+                                        class_name.to_string(),
+                                    );
+                                    if is_global_this_fetch_constructor(class_name) {
+                                        ctx.uses_fetch = true;
                                     }
                                 }
                                 Expr::PropertyGet {
@@ -808,19 +814,16 @@ pub(crate) fn lower_pattern_binding_into(
                             ast::PropName::Str(s) => {
                                 let key = s.value.as_str().unwrap_or("").to_string();
                                 static_keys.push(key.clone());
-                                if source_is_global_this {
-                                    if let ast::Pat::Ident(alias) = kv.value.as_ref() {
-                                        if let Some(class_name) =
-                                            global_this_constructor_alias(&key)
-                                        {
-                                            ctx.register_global_class_alias(
-                                                alias.id.sym.to_string(),
-                                                class_name.to_string(),
-                                            );
-                                            if is_global_this_fetch_constructor(class_name) {
-                                                ctx.uses_fetch = true;
-                                            }
-                                        }
+                                if source_is_global_this
+                                    && let ast::Pat::Ident(alias) = kv.value.as_ref()
+                                    && let Some(class_name) = global_this_constructor_alias(&key)
+                                {
+                                    ctx.register_global_class_alias(
+                                        alias.id.sym.to_string(),
+                                        class_name.to_string(),
+                                    );
+                                    if is_global_this_fetch_constructor(class_name) {
+                                        ctx.uses_fetch = true;
                                     }
                                 }
                                 Expr::PropertyGet {
@@ -890,15 +893,12 @@ pub(crate) fn lower_pattern_binding_into(
                         // rest, and nested destructuring leaves.
                         ctx.shadow_native_instance_if_present(&name);
                         static_keys.push(name.clone());
-                        if source_is_global_this {
-                            if let Some(class_name) = global_this_constructor_alias(&name) {
-                                ctx.register_global_class_alias(
-                                    name.clone(),
-                                    class_name.to_string(),
-                                );
-                                if is_global_this_fetch_constructor(class_name) {
-                                    ctx.uses_fetch = true;
-                                }
+                        if source_is_global_this
+                            && let Some(class_name) = global_this_constructor_alias(&name)
+                        {
+                            ctx.register_global_class_alias(name.clone(), class_name.to_string());
+                            if is_global_this_fetch_constructor(class_name) {
+                                ctx.uses_fetch = true;
                             }
                         }
                         let ty = assign
@@ -1062,10 +1062,8 @@ mod iterator_close_tests {
                             return true;
                         }
                     }
-                    Stmt::Try { body, .. } => {
-                        if check(body) {
-                            return true;
-                        }
+                    Stmt::Try { body, .. } if check(body) => {
+                        return true;
                     }
                     _ => {}
                 }
@@ -1141,7 +1139,18 @@ mod record_control_tests {
     #[test]
     fn iterator_step_control_uses_its_constructed_boolean_and_single_publication() {
         let mut ctx = LoweringContext::new("record_control");
-        let stmts = iterator_next_value_stmts(&mut ctx, 1, 2, 3, 4, false, true, 0);
+        let stmts = iterator_next_value_stmts(
+            &mut ctx,
+            IteratorLocals {
+                iter: 1,
+                next: 2,
+                done: 3,
+            },
+            4,
+            false,
+            true,
+            0,
+        );
         let Stmt::If {
             condition,
             else_branch: Some(pull),

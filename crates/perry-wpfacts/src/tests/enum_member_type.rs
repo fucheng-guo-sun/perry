@@ -40,6 +40,8 @@ fn string_member_index_is_still_a_string_key() {
     assert_eq!(e, None, "a string enum member names a modeled native");
 }
 
+type ExportedEnum = (String, String, Vec<(String, perry_hir::EnumValue)>);
+
 /// Whole-program facts of modules as the pipeline prepares them: relative
 /// imports resolved, and each module's imported enums fixed up from the
 /// declaring module's exported enums (run_pipeline's `fix_imported_enums`).
@@ -50,15 +52,11 @@ fn enum_modules(mods: &[(&str, &str)]) -> ProgramFacts {
             let path = format!("{name}.ts");
             let module = perry_parser::parse_typescript(src, &path).expect("parses");
             let mut hir = perry_hir::lower_module(&module, name, &path).expect("lowers");
-            for imp in &mut hir.imports {
-                if let Some(n) = imp.source.strip_prefix("./") {
-                    imp.resolved_path = Some(format!("{n}.ts"));
-                }
-            }
+            super::resolve_siblings(&mut hir);
             (path, hir)
         })
         .collect();
-    let exported: Vec<(String, String, Vec<(String, perry_hir::EnumValue)>)> = hirs
+    let exported: Vec<ExportedEnum> = hirs
         .iter()
         .flat_map(|(p, m)| {
             m.enums.iter().filter(|e| e.is_exported).map(move |e| {

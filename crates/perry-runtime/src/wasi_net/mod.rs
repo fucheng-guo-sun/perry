@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 #[path = "../turnloop_net/abi.rs"]
 pub mod abi;
+pub use abi::BindOptions;
 #[path = "../event_pump/service_errors.rs"]
 pub(crate) mod errors;
 #[cfg(all(target_os = "wasi", target_env = "p1"))]
@@ -308,9 +309,11 @@ pub fn tcp_listen(
     subsystem: u8,
     addr: SocketAddr,
     backlog: u32,
-    reuse_port: bool,
+    options: impl Into<abi::BindOptions>,
     nodelay: bool,
 ) -> NetResult<SocketAddr> {
+    // An IPv6 socket of WASI takes no IPv4 client in any case.
+    let reuse_port = options.into().reuse_port;
     initialize();
     STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -580,6 +583,10 @@ pub fn wake_at_phase(id: i64, subsystem: u8, phase: u64) {
     initialize();
     STATE.with(|s| s.borrow_mut().wakes.push((phase, subsystem, id)));
 }
+/// Whether the peer sent something unread: this transport cannot ask.
+pub fn has_unread(_id: i64) -> bool {
+    false
+}
 pub fn set_ref(id: i64, referenced: bool) -> NetResult<()> {
     with_handle(id, "ref", |h| {
         h.referenced = referenced;
@@ -761,7 +768,18 @@ fn advance_attempt(h: &mut Handle) -> bool {
 extern "C" fn pump() -> i32 {
     #[cfg(all(target_os = "wasi", target_env = "p1"))]
     drain_signals();
-    poll_stdin();
+    // A phase wake keeps the loop from parking. Preview 2's asynchronous
+    // input stream needs a poll with a live deadline to observe peer EOF
+    // before the wake releases a request onto the idle connection.
+    let due = STATE.with(|s| {
+        let s = s.borrow();
+        s.wakes.iter().any(|&(at, _, _)| at <= s.phase)
+    });
+    if cfg!(target_env = "p2") && due {
+        park(Duration::from_millis(1));
+    } else {
+        poll_stdin();
+    }
     let mut events = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let State {
@@ -902,26 +920,26 @@ extern "C" fn pump() -> i32 {
                     NetCompletion::wrote(id, w.user, w.bytes.len(), h.queued()),
                 );
             }
-            if h.writes.is_empty() {
-                if let Some(user) = h.shutdown.take() {
-                    let result = unsafe { perry_wasi_socket_shutdown(h.fd) };
-                    completion(
-                        events,
-                        h.subsystem,
-                        h.owner.as_ref(),
-                        if result < 0 {
-                            NetCompletion::error(
-                                id,
-                                user,
-                                0,
-                                errors::from_os(-result, "shutdown"),
-                                true,
-                            )
-                        } else {
-                            NetCompletion::shutdown(id, user)
-                        },
-                    );
-                }
+            if h.writes.is_empty()
+                && let Some(user) = h.shutdown.take()
+            {
+                let result = unsafe { perry_wasi_socket_shutdown(h.fd) };
+                completion(
+                    events,
+                    h.subsystem,
+                    h.owner.as_ref(),
+                    if result < 0 {
+                        NetCompletion::error(
+                            id,
+                            user,
+                            0,
+                            errors::from_os(-result, "shutdown"),
+                            true,
+                        )
+                    } else {
+                        NetCompletion::shutdown(id, user)
+                    },
+                );
             }
             if h.reading {
                 for _ in 0..32 {

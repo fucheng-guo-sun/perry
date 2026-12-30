@@ -926,8 +926,10 @@ impl<'a> Deserializer<'a> {
         let len = self.read_varint()? as usize;
         let bytes = self.read_raw(len)?;
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let s = String::from_utf16_lossy(&units);
         Some(cp_box_string(&s))
@@ -1366,7 +1368,19 @@ fn scan_v8_serde_roots(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
 
 /// Drop the state of dead instances, and forget the written objects that died,
 /// before their addresses are reused.
+///
+/// The collector calls this in every program; an empty slot means no instance
+/// was ever made.
 pub(crate) fn prune_dead_v8_instances(is_dead: &dyn Fn(usize) -> bool) {
+    if let Some(prune) = PRUNE_DEAD.peek() {
+        prune(is_dead);
+    }
+}
+
+static PRUNE_DEAD: crate::feature_hooks::Hook<fn(&dyn Fn(usize) -> bool)> =
+    crate::feature_hooks::Hook::empty();
+
+fn prune_dead(is_dead: &dyn Fn(usize) -> bool) {
     DESERIALIZERS.with(|d| d.borrow_mut().drop_dead(is_dead));
     SERIALIZERS.with(|s| {
         let mut serializers = s.borrow_mut();
@@ -1379,7 +1393,9 @@ pub(crate) fn prune_dead_v8_instances(is_dead: &dyn Fn(usize) -> bool) {
     });
 }
 
-fn register_root_scanner() {
+/// Called before an instance is made: its roots and its prune.
+fn register_gc_hooks() {
+    PRUNE_DEAD.set(prune_dead);
     crate::gc::gc_register_mutable_root_scanner_named_once("v8_serde", scan_v8_serde_roots);
 }
 
@@ -1420,7 +1436,7 @@ pub(crate) fn v8_class_deserializer_wire_format_version(id: usize) -> u32 {
 
 /// Allocate a fresh `Serializer` and return its registry id.
 pub(crate) fn v8_class_serializer_new() -> usize {
-    register_root_scanner();
+    register_gc_hooks();
     SERIALIZERS.with(|s| s.borrow_mut().insert(Serializer::new()))
 }
 
@@ -1501,7 +1517,7 @@ pub(crate) fn v8_class_serializer_release(id: usize) -> Vec<u8> {
 
 /// Allocate a fresh `Deserializer` over a copy of `bytes`; returns its id.
 pub(crate) fn v8_class_deserializer_new(bytes: Vec<u8>) -> usize {
-    register_root_scanner();
+    register_gc_hooks();
     DESERIALIZERS.with(|d| {
         d.borrow_mut().insert(OwnedDeserializer {
             buf: bytes,
@@ -1515,10 +1531,10 @@ pub(crate) fn v8_class_deserializer_new(bytes: Vec<u8>) -> usize {
 
 pub(crate) fn v8_class_deserializer_read_header(id: usize) {
     DESERIALIZERS.with(|d| {
-        if let Some(de) = d.borrow_mut().get_mut(id) {
-            if let Some(version) = de.with(|inner| inner.read_header()) {
-                de.version = u32::try_from(version).unwrap_or(u32::MAX);
-            }
+        if let Some(de) = d.borrow_mut().get_mut(id)
+            && let Some(version) = de.with(|inner| inner.read_header())
+        {
+            de.version = u32::try_from(version).unwrap_or(u32::MAX);
         }
     });
 }

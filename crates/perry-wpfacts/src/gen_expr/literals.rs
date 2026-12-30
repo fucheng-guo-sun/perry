@@ -1,6 +1,7 @@
 //! Object and array literals: one template per literal expression.
 
 use crate::r#gen::{Fx, Gen};
+use crate::gen_expr::properties::stores::StoreOwner;
 use crate::model::*;
 use perry_hir::{ArrayElement, Expr, ObjectPart};
 
@@ -41,11 +42,7 @@ impl<'a> Gen<'a> {
             // Per unit the site ordinal counts this unit's literals only, so
             // the unit names the literal (DECISIONS 94: a published plain
             // literal is a layout contract, its display the key).
-            display: format!(
-                "{}{}:{{lit#{site}}}",
-                self.mods[mi as usize].path_short(),
-                self.unit_suffix()
-            ),
+            display: format!("{}:{{lit#{site}}}", self.mods[mi as usize].path_short(),),
             birth_keys: atoms.clone(),
             definite: atoms,
             declared: Vec::new(),
@@ -100,8 +97,10 @@ impl<'a> Gen<'a> {
                         Key::Named(a),
                         vn,
                         format!("lit.{k}"),
-                        Some(tm),
-                        true,
+                        StoreOwner {
+                            owner: Some(tm),
+                            birth: true,
+                        },
                     );
                 }
                 obj
@@ -131,8 +130,10 @@ impl<'a> Gen<'a> {
                         Key::Named(a),
                         vn,
                         format!("enum.{k}"),
-                        Some(tm),
-                        true,
+                        StoreOwner {
+                            owner: Some(tm),
+                            birth: true,
+                        },
                     );
                 }
                 obj
@@ -178,10 +179,20 @@ impl<'a> Gen<'a> {
                         // run-time key (`js_object_literal_set_computed`,
                         // with its U8 own computed key).
                         let kn = self.expr(fx, key);
-                        self.to_property_key(kn);
+                        self.convert_to_property_key(kn);
                         let vn = self.expr(fx, value);
                         if self.m.spread_key_sabotage {
-                            self.store(fx, obj, Key::any(), vn, "lit[]".into(), Some(tm), true);
+                            self.store(
+                                fx,
+                                obj,
+                                Key::any(),
+                                vn,
+                                "lit[]".into(),
+                                StoreOwner {
+                                    owner: Some(tm),
+                                    birth: true,
+                                },
+                            );
                         } else {
                             // Rule SPREAD-KEY: the member is defined under the
                             // key its value names (CreateDataPropertyOrThrow,
@@ -227,8 +238,10 @@ impl<'a> Gen<'a> {
                                 Key::Named(a),
                                 vn,
                                 format!("lit.{k}"),
-                                Some(tm),
-                                true,
+                                StoreOwner {
+                                    owner: Some(tm),
+                                    birth: true,
+                                },
                             );
                         }
                         ObjectPart::Spread(_) => {
@@ -294,10 +307,11 @@ impl<'a> Gen<'a> {
                 }
                 // A push-filled birth is born with its final length.
                 let filled = crate::push_fills::born_at(self, e, tm);
-                if self.m.const_arrays && !filled {
-                    if let Some(c) = crate::const_arrays::literal_elems(mi, elems) {
-                        self.m.arr_const.insert(tm, c);
-                    }
+                if self.m.const_arrays
+                    && !filled
+                    && let Some(c) = crate::const_arrays::literal_elems(mi, elems)
+                {
+                    self.m.arr_const.insert(tm, c);
                 }
                 let t = self.m.tok(TokKind::Obj(tm, NO_CTX));
                 let fa = self.m.field_any(t);

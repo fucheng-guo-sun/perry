@@ -6,49 +6,68 @@ use console::style;
 use perry_http_client::{Client, Form, Request};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::OutputFormat;
 
 #[derive(Args, Debug)]
+#[command(after_help = "\
+Examples:
+  perry verify ./app
+  perry verify --attest ./app")]
 pub struct VerifyArgs {
-    /// Path to compiled binary
+    /// The compiled program
     pub binary: PathBuf,
 
-    /// Target platform
+    /// Platform of the program
     #[arg(long, default_value = "linux-x64")]
     pub target: String,
 
-    /// Application type (gui, server, cli)
-    #[arg(long, default_value = "server")]
+    /// Kind of program: gui, server or cli
+    #[arg(long, default_value = "server", value_name = "TYPE")]
     pub app_type: String,
 
-    /// Auth strategy (none, login-form, api-key, test-mode)
-    #[arg(long, default_value = "none")]
+    /// How the program signs users in: none, login-form, api-key or test-mode
+    #[arg(
+        long,
+        default_value = "none",
+        value_name = "KIND",
+        help_heading = "Service"
+    )]
     pub auth: String,
 
-    /// Run audit on source before verifying binary
-    #[arg(long)]
+    /// Also scan this source for security problems
+    #[arg(long, value_name = "PATH")]
     pub audit: Option<String>,
 
-    /// Verify service URL
-    #[arg(long, default_value = "https://verify.perryts.com")]
+    /// Address of the service
+    #[arg(
+        long,
+        default_value = "https://verify.perryts.com",
+        value_name = "URL",
+        help_heading = "Service"
+    )]
     pub verify_url: String,
 
-    /// Poll interval in seconds
-    #[arg(long, default_value = "3")]
+    /// Seconds between two questions to the service
+    #[arg(
+        long,
+        default_value = "3",
+        value_name = "SECONDS",
+        help_heading = "Service"
+    )]
     pub poll_interval: u64,
 
-    /// Timeout in seconds
-    #[arg(long, default_value = "300")]
+    /// Seconds to wait for the result
+    #[arg(
+        long,
+        default_value = "300",
+        value_name = "SECONDS",
+        help_heading = "Service"
+    )]
     pub timeout: u64,
 
-    /// #504 — verify the binary against its sidecar attestation file
-    /// (`<binary>.attest.json`) instead of submitting to the remote
-    /// runtime-verification service. The attestation is produced by
-    /// `perry compile --emit-attest`; this flag recomputes SHA-256
-    /// of the binary on disk and reports a single ok/mismatch line.
-    /// No network calls.
+    /// Compare with the file that --emit-attest wrote, without the network
     #[arg(long)]
     pub attest: bool,
 }
@@ -84,20 +103,31 @@ pub struct VerifyStep {
     pub error: Option<String>,
 }
 
+/// A binary and how the verify service has to run it.
+pub struct VerifyRequest<'a> {
+    pub binary_path: &'a std::path::Path,
+    pub target: &'a str,
+    pub app_type: &'a str,
+    pub auth: &'a str,
+}
+
 /// Core verify logic — reusable from publish.rs
 ///
 /// Synchronous: submit, then sleep-and-poll. There was never anything to
 /// overlap with, so it blocks the calling thread rather than a runtime's.
 pub fn run_verify_check(
-    binary_path: &PathBuf,
+    request: VerifyRequest<'_>,
     verify_url: &str,
-    target: &str,
-    app_type: &str,
-    auth: &str,
     poll_interval: u64,
     timeout: u64,
     format: OutputFormat,
 ) -> Result<VerifyStatusResponse> {
+    let VerifyRequest {
+        binary_path,
+        target,
+        app_type,
+        auth,
+    } = request;
     if !binary_path.exists() {
         bail!("Binary not found: {}", binary_path.display());
     }
@@ -114,8 +144,8 @@ pub fn run_verify_check(
     let binary_data = fs::read(binary_path)
         .with_context(|| format!("Failed to read {}", binary_path.display()))?;
 
-    use perry_base64::Engine;
-    let b64 = perry_base64::engine::general_purpose::STANDARD.encode(&binary_data);
+    use perry_codec::base64::Engine;
+    let b64 = perry_codec::base64::engine::general_purpose::STANDARD.encode(&binary_data);
 
     // Build config and manifest
     let config_json = serde_json::json!({
@@ -195,22 +225,22 @@ pub fn run_verify_check(
             }
             "running" => {
                 // Print step updates
-                if let OutputFormat::Text = format {
-                    if let Some(ref steps) = status.steps {
-                        for step in steps {
-                            if step.status == "passed" || step.status == "failed" {
-                                let icon = if step.status == "passed" {
-                                    style("✓").green()
-                                } else {
-                                    style("✗").red()
-                                };
-                                eprintln!(
-                                    "    {} {} ({}ms)",
-                                    icon,
-                                    step.name,
-                                    step.duration_ms.unwrap_or(0)
-                                );
-                            }
+                if let OutputFormat::Text = format
+                    && let Some(ref steps) = status.steps
+                {
+                    for step in steps {
+                        if step.status == "passed" || step.status == "failed" {
+                            let icon = if step.status == "passed" {
+                                style("✓").green()
+                            } else {
+                                style("✗").red()
+                            };
+                            eprintln!(
+                                "    {} {} ({}ms)",
+                                icon,
+                                step.name,
+                                step.duration_ms.unwrap_or(0)
+                            );
                         }
                     }
                 }
@@ -243,19 +273,19 @@ fn display_verify_results(status: &VerifyStatusResponse) {
                 step.name,
                 step.duration_ms.unwrap_or(0)
             );
-            if let Some(ref err) = step.error {
-                if !err.is_empty() {
-                    eprint!(" — {}", style(err).red());
-                }
+            if let Some(ref err) = step.error
+                && !err.is_empty()
+            {
+                eprint!(" — {}", style(err).red());
             }
             eprintln!();
         }
     }
 
-    if let Some(ref err) = status.error {
-        if !err.is_empty() {
-            eprintln!("    {}", style(err).red());
-        }
+    if let Some(ref err) = status.error
+        && !err.is_empty()
+    {
+        eprintln!("    {}", style(err).red());
     }
 
     if let Some(ms) = status.duration_ms {
@@ -269,8 +299,10 @@ fn display_verify_results(status: &VerifyStatusResponse) {
 /// #504 — local attestation verification. Reads `<binary>.attest.json`,
 /// recomputes SHA-256 of the binary on disk, reports a single ok or
 /// mismatch line + exit code. No network, no consent prompt.
-fn run_local_attest_verify(binary: &PathBuf, format: OutputFormat) -> Result<()> {
-    let canonical = binary.canonicalize().unwrap_or_else(|_| binary.clone());
+fn run_local_attest_verify(binary: &Path, format: OutputFormat) -> Result<()> {
+    let canonical = binary
+        .canonicalize()
+        .unwrap_or_else(|_| binary.to_path_buf());
     let manifest = super::attest::verify_against_sidecar(&canonical)?;
     match format {
         OutputFormat::Text => {
@@ -311,7 +343,7 @@ pub fn run(args: VerifyArgs, format: OutputFormat, _use_color: bool) -> Result<(
         return run_local_attest_verify(&args.binary, format);
     }
 
-    if !crate::commands::publish::check_beta_consent("verify") {
+    if !crate::commands::saved_config::check_beta_consent("verify") {
         bail!("Aborted.");
     }
 
@@ -328,21 +360,25 @@ pub fn run(args: VerifyArgs, format: OutputFormat, _use_color: bool) -> Result<(
             super::audit::run_audit_check(
                 &path,
                 &args.verify_url,
-                &args.app_type,
-                "all",
-                "",
-                "D",
-                false,
+                crate::commands::audit::AuditRules {
+                    app_type: &args.app_type,
+                    severity: "all",
+                    ignore: "",
+                    fail_on: "D",
+                    deep_scan: false,
+                },
                 format,
             )?;
         }
 
         let result = run_verify_check(
-            &args.binary,
+            VerifyRequest {
+                binary_path: &args.binary,
+                target: &args.target,
+                app_type: &args.app_type,
+                auth: &args.auth,
+            },
             &args.verify_url,
-            &args.target,
-            &args.app_type,
-            &args.auth,
             args.poll_interval,
             args.timeout,
             format,
@@ -375,7 +411,7 @@ pub fn run(args: VerifyArgs, format: OutputFormat, _use_color: bool) -> Result<(
     })();
 
     if let Err(ref e) = result {
-        crate::commands::publish::report_beta_error(
+        crate::commands::saved_config::report_beta_error(
             "verify",
             &format!("{e:#}"),
             Some(&target_hint),

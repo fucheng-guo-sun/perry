@@ -39,6 +39,7 @@ pub(crate) fn new_target_collection_adder(
         src,
         Cons::TypeIs {
             mask: prim::ALL & !(prim::UNDEF | prim::NULL),
+            unknown: true,
             dst: given,
         },
     );
@@ -129,6 +130,7 @@ fn adder_site(m: &Model, call: CallId, this: ThisArg, args: Vec<NodeId>, ret: No
         // iterator, `iterate`).
         region: c.region,
         fwd_of: None,
+        own_to: None,
     }
 }
 
@@ -176,6 +178,7 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
             site: c.site,
             region: c.region,
             fwd_of: None,
+            own_to: None,
         });
         m.why_mint(c2, None, u32::MAX);
         return new_builtin_ns(m, ns, c2);
@@ -279,6 +282,7 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
                         site: call2,
                         region: pr,
                         fwd_of: None,
+                        own_to: None,
                     },
                     move |m, tg, call2| m.cons(tg, Cons::Call { call: call2 }),
                 );
@@ -448,15 +452,15 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
                 true => site_tmpl(m, call, what),
                 false => site_view(m, call, what),
             };
-            if ns == BuiltinNs::DataView {
-                if let TokKind::Obj(tm, _) = m.toks[o as usize] {
-                    crate::dv_watch::born(m, call, tm);
-                }
+            if ns == BuiltinNs::DataView
+                && let TokKind::Obj(tm, _) = m.toks[o as usize]
+            {
+                crate::dv_watch::born(m, call, tm);
             }
-            if let BuiltinNs::TypedArrayKind(name) = ns {
-                if let TokKind::Obj(tm, _) = m.toks[o as usize] {
-                    crate::ta_slice::site_kind(m, tm, name);
-                }
+            if let BuiltinNs::TypedArrayKind(name) = ns
+                && let TokKind::Obj(tm, _) = m.toks[o as usize]
+            {
+                crate::ta_slice::site_kind(m, tm, name);
             }
             // A view's buffer: an ArrayBuffer argument (23.2.5.1.3
             // InitializeTypedArrayFromArrayBuffer, 25.3.2.1 DataView), else
@@ -523,14 +527,10 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
         // so `new Number(x)` and `new C(x)` with C = Number are one model.
         BuiltinNs::Number | BuiltinNs::String | BuiltinNs::Boolean => {
             let c = m.calls[call as usize].clone();
-            if ns != BuiltinNs::Boolean {
-                if let Some(&a) = c.arg(0) {
-                    string_methods::to_prim(
-                        m,
-                        a,
-                        "primitive wrapper constructor ToNumeric/ToString",
-                    );
-                }
+            if ns != BuiltinNs::Boolean
+                && let Some(&a) = c.arg(0)
+            {
+                string_methods::to_prim(m, a, "primitive wrapper constructor ToNumeric/ToString");
             }
             // The wrapper records its kind (its realm prototype and slot).
             let what = match ns {
@@ -669,18 +669,14 @@ pub(crate) fn construct_realm(m: &mut Model, name: &str, call: CallId, by_name: 
         // to the body of node:async_hooks' constructor (perry-codegen
         // lower_call/builtin.rs: `js_async_local_storage_new`): what its
         // declaration says.
-        "AsyncLocalStorage"
-            if !m.unit_mode && super::effects::declared_construct(ALS).is_some() =>
-        {
+        "AsyncLocalStorage" if super::effects::declared_construct(ALS).is_some() => {
             let e = super::effects::declared_construct(ALS).expect("guarded");
             super::effects::run_construct(m, e, call);
         }
         // The same for `new AsyncResource(type, opts)` and the fold of
         // `new async_hooks.AsyncResource(..)` (perry-codegen
         // lower_call/builtin.rs: `js_async_resource_new(type, opts)`).
-        "AsyncResource"
-            if !m.unit_mode && super::effects::declared_construct(ASYNC_RESOURCE).is_some() =>
-        {
+        "AsyncResource" if super::effects::declared_construct(ASYNC_RESOURCE).is_some() => {
             let e = super::effects::declared_construct(ASYNC_RESOURCE).expect("guarded");
             super::effects::run_construct(m, e, call);
         }
@@ -690,8 +686,8 @@ pub(crate) fn construct_realm(m: &mut Model, name: &str, call: CallId, by_name: 
             // later in the solve: the replay) is the unknown constructor
             // again; a delete only makes the binding absent, whose `new`
             // throws the realm's ReferenceError (`native_value_written`).
-            Some(e) if !m.unit_mode && !by_name => super::effects::run_construct(m, e, call),
-            Some(e) if !m.unit_mode => {
+            Some(e) if !by_name => super::effects::run_construct(m, e, call),
+            Some(e) => {
                 let g = m.tok(TokKind::Builtin(BuiltinNs::GlobalThis));
                 let a = m.atom(name);
                 if super::native_protocol::native_value_written(m, g, a) {

@@ -19,8 +19,6 @@ pub(in crate::emit) const EAGER: &[&str] = &[
     "iteratorRestAppend",
     "iteratorRestToArray",
     "typedArrayForOfAdmits",
-    "collectionWalkIterator",
-    "collectionWalkEntry",
 ];
 
 /// Every bridge this module calls, for the string table.
@@ -41,8 +39,6 @@ pub(in crate::emit) const BRIDGES: &[&str] = &[
     "rt_iterableToArray",
     "rt_arrayIterationPatched",
     "rt_typedArrayForOfAdmits",
-    "rt_collectionWalkIterator",
-    "rt_collectionWalkEntry",
     "rt_requireObjectCoercible",
 ];
 
@@ -110,7 +106,9 @@ impl<'a> FuncEmitCtx<'a> {
                 };
                 self.emit_select(func, mode, protocol, |ctx, func| ctx.emit_expr(func, len));
             }
-            ("arrayRecordIndex", [value]) => self.emit_expr(func, value),
+            ("arrayRecordIndex", [value] | [value, Expr::Integer(_)]) => {
+                self.emit_expr(func, value)
+            }
             // `(source, payload := ..., source := undefined)`: the payload write is the
             // value; `source` only names the binding the last operand clears.
             ("arrayRecordPayload", [_source, payload, clear]) => {

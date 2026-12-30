@@ -10,27 +10,30 @@ pub struct AppStoreArgs {
     pub command: AppStoreCommand,
 
     /// Project directory
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", value_name = "DIR")]
     pub project: String,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum AppStoreCommand {
-    /// Set or update "What's New" release notes for App Store / Google Play
-    UpdateNotes {
-        /// The release notes text
+    /// Set the "What's New" text of the next release
+    #[command(name = "update-notes")]
+    Update {
+        /// The release notes
         text: String,
 
-        /// Locale to set (e.g. "en", "de"). If omitted, sets for all configured i18n locales.
+        /// Language of the text, such as en or de (default: every language of the project)
         #[arg(long)]
         locale: Option<String>,
     },
 
-    /// Show current release notes
-    ShowNotes,
+    /// Show the release notes
+    #[command(name = "show-notes")]
+    Show,
 
-    /// Clear all release notes
-    ClearNotes,
+    /// Delete the release notes
+    #[command(name = "clear-notes")]
+    Clear,
 }
 
 pub fn run(args: AppStoreArgs) -> Result<()> {
@@ -44,11 +47,11 @@ pub fn run(args: AppStoreArgs) -> Result<()> {
     let content = fs::read_to_string(&toml_path)?;
 
     match args.command {
-        AppStoreCommand::UpdateNotes { text, locale } => {
+        AppStoreCommand::Update { text, locale } => {
             update_notes(&toml_path, &content, &text, locale.as_deref())
         }
-        AppStoreCommand::ShowNotes => show_notes(&content),
-        AppStoreCommand::ClearNotes => clear_notes(&toml_path, &content),
+        AppStoreCommand::Show => show_notes(&content),
+        AppStoreCommand::Clear => clear_notes(&toml_path, &content),
     }
 }
 
@@ -101,7 +104,7 @@ fn update_notes(
             .unwrap_or(content.len());
         format!(
             "{}{}{}",
-            &content[..start].trim_end(),
+            content[..start].trim_end(),
             notes_section,
             &content[end..]
         )

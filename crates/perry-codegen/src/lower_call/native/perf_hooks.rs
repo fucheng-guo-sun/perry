@@ -1,7 +1,7 @@
 //! node:perf_hooks codegen lowering — `performance.*` User Timing + ELU and
 //! PerformanceObserver instance methods, dispatched to the `js_perf_*` runtime
 //! helpers. Extracted from `native/mod.rs` to keep that file under the
-//! 2k-LOC gate (`scripts/check_file_size.sh`).
+//! 2k-LOC gate (`scripts/check/check_file_size.sh`).
 
 use anyhow::Result;
 use perry_hir::Expr;
@@ -28,9 +28,11 @@ pub(super) fn lower_perf_hooks_method(
     // `.takeRecords()` lower with `object = Some(obs)` (obs is typed as the
     // imported class); pass the observer object value through — the runtime
     // re-derives the registry index from it.
-    if object.is_some() && matches!(method, "observe" | "disconnect" | "takeRecords") {
+    if let Some(observer) = object
+        && matches!(method, "observe" | "disconnect" | "takeRecords")
+    {
         let undef = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
-        let obs_val = lower_expr(ctx, object.unwrap())?;
+        let obs_val = lower_expr(ctx, observer)?;
         let v = match method {
             "observe" => {
                 let opts = match args.first() {

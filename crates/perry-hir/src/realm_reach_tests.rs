@@ -470,6 +470,33 @@ fn get_builtin_module_is_require_for_reach() {
     );
 }
 
+#[test]
+fn a_loader_call_names_the_module_to_link() {
+    let loaded = |source: &str| reach(source).loaded.into_iter().collect::<Vec<_>>();
+    for source in [
+        "import { createRequire } from \"node:module\"; createRequire(import.meta.url)(\"node:http\");",
+        "import { createRequire as make } from \"node:module\"; make(import.meta.url)(\"http\");",
+        "import * as m from \"node:module\"; const load = m.createRequire(\"/\"); load(\"http\");",
+        "process.getBuiltinModule(\"http\");",
+        "const { getBuiltinModule: load } = process; load?.(\"node:http\");",
+        "const name = \"http\"; process.getBuiltinModule(name);",
+        "function f(process) { return process[\"getBuiltinModule\"](\"http\"); }",
+        "import { createRequire } from \"node:module\"; const load = createRequire(\"/\"); load(\"http\" as string);",
+        "import { createRequire } from \"node:module\"; const load = createRequire(\"/\"); load(`http`);",
+        "import { createRequire } from \"node:module\"; const load = createRequire(\"/\"); load(\"node:\" + \"http\");",
+    ] {
+        assert_eq!(loaded(source), ["http"], "{source}");
+    }
+    for source in [
+        "import \"node:http\"; log(\"http\");",
+        "const load = (name) => name; load(\"http\");",
+        "process.getBuiltinModule(name);",
+        "await import(\"node:http\");",
+    ] {
+        assert!(loaded(source).is_empty(), "{source}");
+    }
+}
+
 /// Each source loads node:fs with a literal: the scan must add it and stay
 /// partial. The same source with a non-literal argument must be top.
 fn assert_loads_fs(form: &str, literal: &str) {
@@ -633,6 +660,58 @@ fn require_used_as_a_value_is_top() {
         let r = reach(source);
         assert!(!r.is_full(), "{source}: {r:?}");
         assert!(r.names.contains("node:fs"), "{source}: {r:?}");
+    }
+}
+
+#[test]
+fn a_declaration_without_a_value_leaves_the_global() {
+    let reach = |source: String| {
+        let module = perry_parser::parse_typescript(&source, "realm.ts").expect(&source);
+        scan(&module, CATALOG)
+    };
+    for declaration in [
+        "import type { Map } from './m.ts';",
+        "import type Map from './m.ts';",
+        "import { type Map, helper } from './m.ts';",
+        "import { type Other as Map } from './m.ts';",
+        "interface Map {}",
+        "type Map = {};",
+        "declare class Map {}",
+        "declare function Map(): void;",
+        "declare const Map: any;",
+        "declare enum Map { A }",
+        "declare namespace Map { const size: number; }",
+        "declare namespace Map.Inner { const size: number; }",
+        "namespace Map { export type Key = string; }",
+        "declare global { class Map {} var Set: any; }",
+        "declare module 'm' { export class Map {} }",
+        "import type Map = require('./m.ts');",
+        "import Map = require('./m.ts');",
+    ] {
+        let value = reach(format!("{declaration} export const m = new Map();"));
+        assert!(value.names.contains("Map"), "{declaration}");
+        let types = reach(format!(
+            "{declaration} export class M implements Map {{ m?: Map }}"
+        ));
+        assert!(!types.names.contains("Map"), "{declaration}");
+    }
+    for binding in [
+        "import { Map } from './m.ts';",
+        "import { type Other, Map } from './m.ts';",
+        "class Map {}",
+        "function Map(): void; function Map() {}",
+        "enum Map { A }",
+        "namespace Map { export const size = 1; }",
+        "import Map = Own.Map;",
+        "using Map = open();",
+        "class Map {} namespace Map { export type Key = string; }",
+    ] {
+        let own = reach(format!("{binding} export const m = new Map();"));
+        assert!(!own.names.contains("Map"), "{binding}");
+    }
+    for alias in ["import M = Map;", "import M = globalThis.Map;"] {
+        let read = reach(format!("{alias} export const m = new M();"));
+        assert!(read.names.contains("Map"), "{alias}");
     }
 }
 

@@ -477,6 +477,7 @@ fn imported_remote() -> ImportedClass {
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec!["read".to_string()],
         proven_this_method_names: Vec::new(),
@@ -497,6 +498,7 @@ fn imported_remote() -> ImportedClass {
         getter_return_types: Vec::new(),
         setter_names: Vec::new(),
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["child".to_string()],
         unlisted_fields: Vec::new(),
         field_types: vec![Type::Union(vec![

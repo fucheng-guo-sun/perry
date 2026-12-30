@@ -24,7 +24,7 @@
 //! (`PROT_READ`) are protected. A read of a `W_D` word (rule 2) or a write of a
 //! `W_D`/`R_D` word (rule 3) makes that init a member from then on; the next
 //! pass records it from its start. Passes repeat until D stops growing.
-//! Rule 4 (relaxed, `PERRY_SNAP_RULE4=1`): when the first dynamically
+//! Rule 4 (relaxed, off with `PERRY_SNAP_Q7=0`): when the first dynamically
 //! imported evaluation starts, every word that exists then is watched for
 //! writes; an init of the dynamic subgraph that writes one joins D.
 //!
@@ -1017,7 +1017,7 @@ pub(super) fn start_if_requested() -> bool {
     true
 }
 
-// Not `start`: scripts/gc_runtime_root_holders.py walks function names, and a
+// Not `start`: scripts/check/gc_runtime_root_holders.py walks function names, and a
 // census fn named like a scanner callee would read GLOBAL_ROOTS as covered.
 unsafe fn start_census(out: String) {
     let seeded: Vec<usize> = std::env::var("PERRY_SNAP_D")

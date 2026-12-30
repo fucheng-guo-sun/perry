@@ -237,7 +237,28 @@ pub unsafe fn call_value(func: f64, this: JsThis, args: &[f64]) -> f64 {
     unsafe { js_native_call_value(func, this, args.as_ptr(), args.len()) }
 }
 
+/// The callback of `destroy(error, callback)` of a native stream. Node calls it
+/// at once: with the error or `null`, and with no argument when the stream was
+/// destroyed before.
+pub fn call_destroy_callback(callback: f64, was_destroyed: bool, error: f64) {
+    if unsafe { js_value_is_closure(callback.to_bits() as i64) } == 0 {
+        return;
+    }
+    let given = crate::JsValue::from_bits(error.to_bits());
+    let error = if given.is_undefined() {
+        f64::from_bits(crate::JsValue::NULL.bits())
+    } else {
+        error
+    };
+    let args = [error];
+    let args = if was_destroyed { &[] } else { &args[..] };
+    let undefined = f64::from_bits(crate::JsValue::UNDEFINED.bits());
+    // SAFETY: the classifier above proved a callable value.
+    unsafe { call_value(callback, JsThis::from_f64(undefined), args) };
+}
+
 unsafe extern "C" {
+    fn js_value_is_closure(value: i64) -> i32;
     /// perry-runtime's runtime trap (`exception::js_trap_call`): pushes a
     /// handler entry, runs `body(ctx)` under the landing-pad shim, pops the
     /// entry. 0 = returned, 1 = a JS throw landed (value in the exception
@@ -349,30 +370,76 @@ impl JsClosure {
         unsafe { js_closure_call0(self.0, this) }
     }
 
-    /// Invoke with one argument. See [`Self::call0`].
+    /// Invoke with one argument.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and `arg0` is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call1(self, this: JsThis, arg0: f64) -> f64 {
         unsafe { js_closure_call1(self.0, this, arg0) }
     }
 
-    /// Invoke with two arguments. See [`Self::call0`].
+    /// Invoke with two arguments.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and every argument is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call2(self, this: JsThis, arg0: f64, arg1: f64) -> f64 {
         unsafe { js_closure_call2(self.0, this, arg0, arg1) }
     }
 
-    /// Invoke with three arguments. See [`Self::call0`].
+    /// Invoke with three arguments.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and every argument is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call3(self, this: JsThis, arg0: f64, arg1: f64, arg2: f64) -> f64 {
         unsafe { js_closure_call3(self.0, this, arg0, arg1, arg2) }
     }
 
-    /// Invoke with four arguments. See [`Self::call0`].
+    /// Invoke with four arguments.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and every argument is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call4(self, this: JsThis, arg0: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
         unsafe { js_closure_call4(self.0, this, arg0, arg1, arg2, arg3) }
     }
 
-    /// Invoke with any number of arguments. See [`Self::call0`].
+    /// Invoke with any number of arguments.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and every value of `args` is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call_slice(self, this: JsThis, args: &[f64]) -> f64 {
         unsafe { js_closure_call_array(self.0 as i64, this, args.as_ptr(), args.len() as i64) }
     }
+}
+
+/// Own the source declaration of a native body-info expression.
+/// The build producer consumes the realm facts; runtime code receives the
+/// original initializer, preserving its static identity and ABI.
+#[macro_export]
+macro_rules! realm_decl {
+    (info_expr $expression:expr_2021; realm { $($facts:tt)* }) => {
+        $expression
+    };
+    (info $info:item realm { $($facts:tt)* }) => {
+        $info
+    };
+    // A declaration with nothing to emit (an effects-only block above a
+    // body): read by the realm-table build only.
+    ($($facts:tt)*) => {};
 }
 
 #[cfg(test)]
@@ -396,20 +463,4 @@ mod tests {
         unsafe { set_closure_capture_f64(closure, 0, 42.0) };
         assert_eq!(unsafe { closure_capture_f64(closure, 0) }, 42.0);
     }
-}
-
-/// Own the source declaration of a native body-info expression.
-/// The build producer consumes the realm facts; runtime code receives the
-/// original initializer, preserving its static identity and ABI.
-#[macro_export]
-macro_rules! realm_decl {
-    (info_expr $expression:expr_2021; realm { $($facts:tt)* }) => {
-        $expression
-    };
-    (info $info:item realm { $($facts:tt)* }) => {
-        $info
-    };
-    // A declaration with nothing to emit (an effects-only block above a
-    // body): read by the realm-table build only.
-    ($($facts:tt)*) => {};
 }

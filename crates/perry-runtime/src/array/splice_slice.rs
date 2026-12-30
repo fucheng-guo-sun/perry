@@ -518,16 +518,6 @@ pub(crate) fn index_operand_across(arr: *const ArrayHeader, v: f64) -> (f64, *co
     operand_across_slow(arr, v, crate::builtins::js_number_coerce)
 }
 
-/// [`index_operand_across`] for a `length` operand, whose ToNumber throws
-/// for a BigInt or a Symbol.
-#[inline]
-pub(crate) fn length_operand_across(arr: *const ArrayHeader, v: f64) -> (f64, *const ArrayHeader) {
-    if (v.to_bits() & 0x7FFF_0000_0000_0000) < 0x7FF9_0000_0000_0000 {
-        return (v, arr);
-    }
-    operand_across_slow(arr, v, crate::builtins::js_number_coerce)
-}
-
 #[inline(never)]
 fn operand_across_slow(
     arr: *const ArrayHeader,
@@ -776,26 +766,11 @@ pub extern "C" fn js_array_slice(
             // through `Get`, whose getter can collect: the same rooted copy.
             return slice_with_species(arr, start_idx, slice_len);
         }
-        // The default species: ArrayCreate(count), filled by slot writes.
-        let array = crate::array::species::default_species_array(slice_len as usize, 0);
-
-        // A plain source: the raw slots are the spec `HasProperty`/`Get`
-        // answers, and nothing in the copy calls out.
-        let src_elements =
-            crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
-        (*array).length = slice_len;
-        let dst_elements =
-            crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut f64;
-        for i in 0..slice_len as usize {
-            // GC_STORE_AUDIT(BARRIERED): raw source reads cannot call out; rebuild follows the copy.
-            ptr::write(
-                dst_elements.add(i),
-                ptr::read(src_elements.add(start_idx as usize + i)),
-            );
-        }
-        rebuild_array_layout(array);
-
-        array
+        // The default species: ArrayCreate(count). A plain source: the raw
+        // slots are the spec `HasProperty`/`Get` answers, no program code ran
+        // since the bounds were read, and what the header of the source says
+        // about its elements holds for a part of them.
+        super::dense_append::part_of(arr, start_idx, slice_len)
     }
 }
 

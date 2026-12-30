@@ -42,7 +42,7 @@
 //!
 //! Two lists name the resolver, for different reasons.
 //! `root_reload::NON_COLLECTING` (with the checker's `NONCOLLECTING` in
-//! `scripts/gc_root_dominance_check.py` and the archive's call-effects table,
+//! `scripts/gc/gc_root_dominance_check.py` and the archive's call-effects table,
 //! which must prove it `CannotCollect`) is the GC-leaf list: no root reload
 //! after the call. `module::linkage::COLD_ARM_HELPERS` is the cold-arm list:
 //! every call sits behind a forwarded-bit test, so LLVM lays it out off the
@@ -55,6 +55,7 @@
 //! (`codegen::global_transfer`): with thread agents in the program they are
 //! never healed. Every other holder lives in one agent's heap.
 
+use crate::expr::write_barrier::TestedSlot;
 use anyhow::Result;
 use perry_hir::Expr;
 
@@ -322,10 +323,12 @@ fn store_heap(
                 ctx,
                 ptr,
                 healed,
-                &obj_handle,
-                &obj_bits,
-                &addr,
-                true,
+                TestedSlot {
+                    layout_parent_bits: &obj_handle,
+                    barrier_parent_bits: &obj_bits,
+                    slot_addr: &addr,
+                    write_barrier_needed: true,
+                },
                 "heal_field",
                 true,
             );

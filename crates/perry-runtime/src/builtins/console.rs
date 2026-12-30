@@ -9,6 +9,7 @@
 #[cfg(feature = "ohos-napi")]
 use super::println;
 use super::*;
+use crate::object_value_doors::object_door;
 
 /// Print a value to stdout (console.log implementation)
 #[unsafe(no_mangle)]
@@ -389,13 +390,7 @@ pub extern "C" fn js_console_log_i64(value: i64) {
 crate::realm_decl! { "console.log", effects = { util_format(rest(0)); bind(pool("node:diagnostics_channel:subscribers")); when(local(0), callable, { calls(pool("node:diagnostics_channel:subscribers"), this = prim(undefined), args = [fresh(Array.prototype, elems = [rest(0)]), prim(str)]) }); returns(prim(undefined)) } }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_console_log_spread(arr_ptr: *const crate::array::ArrayHeader) {
-    if arr_ptr.is_null() {
-        println!();
-        return;
-    }
-
-    crate::node_submodules::diagnostics_channel_publish_console("log", arr_ptr);
-    print_console_formatted(arr_ptr, false);
+    print_console("log", arr_ptr, false);
 }
 
 // R-HELD F1: it publishes its argument array to the `console.info`
@@ -405,13 +400,7 @@ pub extern "C" fn js_console_log_spread(arr_ptr: *const crate::array::ArrayHeade
 crate::realm_decl! { "console.info", effects = { util_format(rest(0)); bind(pool("node:diagnostics_channel:subscribers")); when(local(0), callable, { calls(pool("node:diagnostics_channel:subscribers"), this = prim(undefined), args = [fresh(Array.prototype, elems = [rest(0)]), prim(str)]) }); returns(prim(undefined)) } }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_console_info_spread(arr_ptr: *const crate::array::ArrayHeader) {
-    if arr_ptr.is_null() {
-        println!();
-        return;
-    }
-
-    crate::node_submodules::diagnostics_channel_publish_console("info", arr_ptr);
-    print_console_formatted(arr_ptr, false);
+    print_console("info", arr_ptr, false);
 }
 
 // R-HELD F1: it publishes its argument array to the `console.debug`
@@ -421,13 +410,7 @@ pub extern "C" fn js_console_info_spread(arr_ptr: *const crate::array::ArrayHead
 crate::realm_decl! { "console.debug", effects = { util_format(rest(0)); bind(pool("node:diagnostics_channel:subscribers")); when(local(0), callable, { calls(pool("node:diagnostics_channel:subscribers"), this = prim(undefined), args = [fresh(Array.prototype, elems = [rest(0)]), prim(str)]) }); returns(prim(undefined)) } }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_console_debug_spread(arr_ptr: *const crate::array::ArrayHeader) {
-    if arr_ptr.is_null() {
-        println!();
-        return;
-    }
-
-    crate::node_submodules::diagnostics_channel_publish_console("debug", arr_ptr);
-    print_console_formatted(arr_ptr, false);
+    print_console("debug", arr_ptr, false);
 }
 
 // R-HELD F1: it publishes its argument array to the `console.error`
@@ -438,13 +421,7 @@ crate::realm_decl! { "console.error", effects = { util_format(rest(0)); bind(poo
 /// Print multiple values to stderr (console.error with spread support)
 #[unsafe(no_mangle)]
 pub extern "C" fn js_console_error_spread(arr_ptr: *const crate::array::ArrayHeader) {
-    if arr_ptr.is_null() {
-        eprintln!();
-        return;
-    }
-
-    crate::node_submodules::diagnostics_channel_publish_console("error", arr_ptr);
-    print_console_formatted(arr_ptr, true);
+    print_console("error", arr_ptr, true);
 }
 
 // R-HELD F1: it publishes its argument array to the `console.warn`
@@ -456,12 +433,7 @@ crate::realm_decl! { "console.warn", effects = { util_format(rest(0)); bind(pool
 #[unsafe(no_mangle)]
 pub extern "C" fn js_console_warn_spread(arr_ptr: *const crate::array::ArrayHeader) {
     // console.warn is essentially the same as console.error in Node.js
-    if arr_ptr.is_null() {
-        eprintln!();
-        return;
-    }
-    crate::node_submodules::diagnostics_channel_publish_console("warn", arr_ptr);
-    print_console_formatted(arr_ptr, true);
+    print_console("warn", arr_ptr, true);
 }
 
 // R-HELD F1: it publishes its argument array to the `console.log`
@@ -472,6 +444,50 @@ crate::realm_decl! { "console.dirxml", effects = { util_format(rest(0)); bind(po
 /// `console.dirxml(...data)`: node's `this.log(...data)`.
 pub fn js_console_dirxml_spread(arr_ptr: *const crate::array::ArrayHeader) {
     js_console_log_spread(arr_ptr)
+}
+
+/// Print one console call's arguments to its stream: a blank line for a null
+/// array, which is a call without arguments.
+fn print_console(channel: &str, args: *const crate::array::ArrayHeader, stderr: bool) {
+    if let Some(print) = object_door!(CONSOLE_PRINT, print_with_object_support) {
+        return print(channel, args, stderr);
+    }
+    if args.is_null() {
+        return write_plain_line("", stderr);
+    }
+    // SAFETY: a live argument array; the formatting allocates no heap value.
+    let args = unsafe {
+        std::slice::from_raw_parts(
+            crate::array::array_elements_ptr(args) as *const f64,
+            (*args).length as usize,
+        )
+    };
+    let text = super::formatting::format_primitives(args);
+    write_plain_line(&text, stderr);
+}
+
+/// A line written to the stream itself: without objects the program has
+/// replaced neither stream's `write` and opened no console group.
+fn write_plain_line(text: &str, stderr: bool) {
+    use std::io::Write;
+    if stderr {
+        let _ = writeln!(crate::agent_state::stdio::stderr().lock(), "{text}");
+    } else {
+        let _ = writeln!(crate::agent_state::stdio::stdout().lock(), "{text}");
+    }
+}
+
+/// [`print_console`] for arguments of any type.
+pub(crate) fn print_with_object_support(
+    channel: &str,
+    args: *const crate::array::ArrayHeader,
+    stderr: bool,
+) {
+    if args.is_null() {
+        return print_console_text("", stderr);
+    }
+    crate::node_submodules::diagnostics_channel_publish_console(channel, args);
+    print_console_formatted(args, stderr);
 }
 
 fn print_console_formatted(arr_ptr: *const crate::array::ArrayHeader, stderr: bool) {
@@ -780,7 +796,7 @@ unsafe fn install_console_instance_state(
         crate::meta_obj_runtime_born!(obj),
         crate::object::MetaReason::RuntimeHandle,
     );
-    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state) as *const u64);
+    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state));
     (*meta).native_state = crate::value::JSValue::pointer(state.cast()).bits();
     crate::gc::runtime_write_barrier_slot(
         meta as usize,
@@ -1039,24 +1055,27 @@ pub extern "C" fn js_console_new(options: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let options = scope.root_nanbox_f64(options);
     let stdout_prop = scope.root_nanbox_f64(object_property(options.get_nanbox_f64(), b"stdout"));
-    let stdout;
-    let stderr_candidate;
-    let options_value;
-    if !null_or_undefined(stdout_prop.get_nanbox_f64()) {
-        stdout = stdout_prop;
-        stderr_candidate =
-            scope.root_nanbox_f64(object_property(options.get_nanbox_f64(), b"stderr"));
-        options_value = options;
-    } else if has_write_method(options.get_nanbox_f64()) {
-        stdout = options;
-        stderr_candidate = scope.root_nanbox_f64(undefined_value());
-        options_value = scope.root_nanbox_f64(undefined_value());
-    } else {
-        stdout = stdout_prop;
-        stderr_candidate =
-            scope.root_nanbox_f64(object_property(options.get_nanbox_f64(), b"stderr"));
-        options_value = options;
-    }
+
+    let (stdout, stderr_candidate, options_value) =
+        if !null_or_undefined(stdout_prop.get_nanbox_f64()) {
+            (
+                stdout_prop,
+                scope.root_nanbox_f64(object_property(options.get_nanbox_f64(), b"stderr")),
+                options,
+            )
+        } else if has_write_method(options.get_nanbox_f64()) {
+            (
+                options,
+                scope.root_nanbox_f64(undefined_value()),
+                scope.root_nanbox_f64(undefined_value()),
+            )
+        } else {
+            (
+                stdout_prop,
+                scope.root_nanbox_f64(object_property(options.get_nanbox_f64(), b"stderr")),
+                options,
+            )
+        };
     let ignore_errors =
         unsafe { decode_dir_bool_option(options.get_nanbox_f64(), "ignoreErrors") }.unwrap_or(true);
     js_console_new_resolved(
@@ -1138,7 +1157,7 @@ fn format_console_instance_args(args: &[f64]) -> String {
         let next = arr.with_mut_ptr(|a| crate::array::js_array_push_f64(a, arg.get_nanbox_f64()));
         arr.set_raw_mut_ptr(next);
     }
-    jsvalue_string_content(arr.with_const_ptr(|a| js_util_format(a))).unwrap_or_default()
+    jsvalue_string_content(arr.with_const_ptr(js_util_format)).unwrap_or_default()
 }
 
 fn console_instance_label(args: &[f64]) -> String {
@@ -1527,8 +1546,7 @@ pub extern "C" fn js_console_assert_spread(cond: f64, args_arr_handle: i64) {
             eprintln!("Assertion failed");
             return;
         }
-        let elements = crate::array::array_elements_ptr(arr_ptr as *const crate::array::ArrayHeader)
-            as *const f64;
+        let elements = crate::array::array_elements_ptr(arr_ptr) as *const f64;
         let first_is_text = crate::validators::is_string(*elements);
         let formatted = js_util_format(arr_ptr);
         let msg = jsvalue_string_content(formatted).unwrap_or_default();
@@ -1630,68 +1648,26 @@ pub extern "C" fn js_console_clear() {
 /// Decode `options.depth` from a NaN-boxed `console.dir(value, options)`
 /// second arg. Mirrors Node:
 ///   - missing key / non-object options → return `None` (caller defaults to 2)
-///   - `null` → `Some(usize::MAX)` (unlimited)
-///   - non-negative integer → that many levels of nesting
-///   - negative or non-finite → clamp to 0 (matches Node's coerce-to-zero)
+///   - `null`, `Infinity` → `Some(isize::MAX)` (unlimited)
+///   - a number → that many levels of nesting; below 0 not even the value itself
 ///
 /// # Safety
 ///
 /// `options_value` must be a valid NaN-boxed JSValue.
-pub(crate) unsafe fn decode_dir_depth_option(options_value: f64) -> Option<usize> {
-    let jsval = JSValue::from_bits(options_value.to_bits());
-    if !jsval.is_pointer() {
-        return None;
+pub(crate) unsafe fn decode_dir_depth_option(options_value: f64) -> Option<isize> {
+    let v = JSValue::from_bits(decode_dir_option(options_value, "depth")?.to_bits());
+    if v.is_null() {
+        return Some(isize::MAX);
     }
-    let ptr: *const crate::array::ArrayHeader = jsval.as_pointer();
-    if ptr.is_null() || (ptr as usize) < 0x10000 || ((ptr as u64) >> 48) != 0 {
-        return None;
-    }
-    // Confirm this is a regular object before dereferencing as ObjectHeader.
-    let gc_header = (ptr as *const u8).sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
-    if crate::gc_type_is_not_object!((*gc_header).obj_type) {
-        return None;
-    }
-    let obj_ptr = ptr as *const crate::object::ObjectHeader;
-    let keys_array_view = crate::object::object_keys(obj_ptr);
-    let keys_array = keys_array_view.arr();
-    if keys_array.is_null() {
-        return None;
-    }
-    let key_count = keys_array_view.count() as usize;
-    for i in 0..key_count {
-        let key_val = crate::array::js_array_get(keys_array, i as u32);
-        if !key_val.is_string() {
-            continue;
+    // Saturating; no value lies past a depth of NaN.
+    let limit = |n: f64| {
+        if n.is_nan() {
+            isize::MAX
+        } else {
+            n.floor() as isize
         }
-        let key_ptr = key_val.as_string_ptr();
-        if key_ptr.is_null() {
-            continue;
-        }
-        let key_len = (*key_ptr).byte_len as usize;
-        let key_data = (key_ptr as *const u8).add(std::mem::size_of::<StringHeader>());
-        let key_bytes = std::slice::from_raw_parts(key_data, key_len);
-        if key_bytes != b"depth" {
-            continue;
-        }
-        let raw = f64::from_bits(crate::object::js_object_get_key_field(obj_ptr, i as u32).bits());
-        let v = JSValue::from_bits(raw.to_bits());
-        if v.is_null() {
-            return Some(usize::MAX);
-        }
-        if v.is_number() {
-            let n = v.as_number();
-            if n.is_nan() {
-                return Some(0);
-            }
-            if n.is_infinite() {
-                return if n > 0.0 { Some(usize::MAX) } else { Some(0) };
-            }
-            let n_i = n as i64;
-            return Some(if n_i < 0 { 0 } else { n_i as usize });
-        }
-        return None;
-    }
-    None
+    };
+    v.is_number().then(|| limit(v.as_number()))
 }
 
 /// Decode `options.showHidden` from a NaN-boxed `console.dir` second arg.
@@ -1726,6 +1702,15 @@ pub(crate) unsafe fn decode_dir_bool_option(options_value: f64, option_name: &st
 
 /// The value of an own option, as the program wrote it.
 pub(crate) unsafe fn decode_dir_option(options_value: f64, option_name: &str) -> Option<f64> {
+    decode_option_near(options_value, option_name, 0)
+}
+
+/// [`decode_dir_option`], looking first at the entry `near`.
+pub(crate) unsafe fn decode_option_near(
+    options_value: f64,
+    option_name: &str,
+    near: usize,
+) -> Option<f64> {
     let jsval = JSValue::from_bits(options_value.to_bits());
     if !jsval.is_pointer() {
         return None;
@@ -1746,7 +1731,8 @@ pub(crate) unsafe fn decode_dir_option(options_value: f64, option_name: &str) ->
     }
     let target = option_name.as_bytes();
     let key_count = keys_array_view.count() as usize;
-    for i in 0..key_count {
+    let near = near.min(key_count);
+    for i in (near..key_count).chain(0..near) {
         let key_val = crate::array::js_array_get(keys_array, i as u32);
         if !key_val.is_string() {
             continue;
@@ -1761,9 +1747,9 @@ pub(crate) unsafe fn decode_dir_option(options_value: f64, option_name: &str) ->
         if key_bytes != target {
             continue;
         }
-        return Some(f64::from_bits(
-            crate::object::js_object_get_key_field(obj_ptr, i as u32).bits(),
-        ));
+        let value = crate::object::js_object_get_key_field(obj_ptr, i as u32);
+        // The place of a property the program has not written.
+        return (value.bits() != crate::value::TAG_HOLE).then(|| f64::from_bits(value.bits()));
     }
     None
 }
@@ -1777,6 +1763,9 @@ pub(crate) unsafe fn decode_dir_option(options_value: f64, option_name: &str) ->
 /// Both args must be valid NaN-boxed JSValues.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_console_dir_with_options(value: f64, options_value: f64) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(value);
+    let options_value = super::formatting::settled_options(options_value);
     let max_depth = decode_dir_depth_option(options_value).unwrap_or(2);
     let show_hidden = decode_dir_show_hidden_option(options_value).unwrap_or(false);
     // Node's `console.dir` defaults to `customInspect: false`, surfacing the
@@ -1786,10 +1775,13 @@ pub unsafe extern "C" fn js_console_dir_with_options(value: f64, options_value: 
     let custom_inspect = decode_dir_bool_option(options_value, "customInspect").unwrap_or(false);
     let getters =
         decode_dir_option(options_value, "getters").map_or(Getters::None, Getters::from_option);
-    let sorted = decode_dir_bool_option(options_value, "sorted").unwrap_or(false);
+    let sorted = decode_dir_option(options_value, "sorted").map_or(Sorted::No, Sorted::from_option);
     let compact = decode_dir_bool_option(options_value, "compact").unwrap_or(true);
     let colors = decode_dir_bool_option(options_value, "colors").unwrap_or(false);
+    let default = InspectSettings::DEFAULT;
     let settings = InspectSettings {
+        max_array_length: super::formatting::max_array_length_option(options_value),
+        break_length: super::formatting::break_length_option(options_value),
         depth: max_depth,
         colors,
         show_hidden,
@@ -1797,18 +1789,22 @@ pub unsafe extern "C" fn js_console_dir_with_options(value: f64, options_value: 
         getters,
         sorted,
         compact,
-        ..InspectSettings::DEFAULT
+        is_compact_true: super::formatting::is_compact_true(&[options_value]),
+        ..default
     };
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let value = scope.root_nanbox_f64(value);
-    let options = if custom_inspect {
+    let options = if custom_inspect || sorted == Sorted::ByFunction {
         super::formatting::primitive_options(options_value)
     } else {
         f64::from_bits(crate::value::TAG_UNDEFINED)
     };
     let _settings = InspectSettingsGuard::with_options(settings, options);
-    let value = value.get_nanbox_f64();
-    println!("{}", format_jsvalue(value, 0));
+    let indent = console_group_prefix();
+    let text = format_jsvalue(value.get_nanbox_f64(), 0);
+    if indent.is_empty() {
+        println!("{text}");
+    } else {
+        println!("{indent}{}", text.replace('\n', &format!("\n{indent}")));
+    }
 }
 
 #[cfg(test)]

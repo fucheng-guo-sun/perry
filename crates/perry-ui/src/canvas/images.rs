@@ -20,8 +20,13 @@ pub type Loaded = (i64, f64, f64);
 /// Every image loaded, each once. A handle is a position here plus one.
 pub struct Images<I>(Vec<Image<I>>);
 
+impl<I> Default for Images<I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<I> Images<I> {
-    #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
         Self(Vec::new())
     }
@@ -94,7 +99,7 @@ fn cut(start: f64, length: f64, own: f64, to: f64, to_length: f64) -> Option<(f6
     let scale = to_length / length;
     let from = start.max(0.0);
     let kept = (start + length).min(own) - from;
-    (kept > 0.0 && scale > 0.0).then(|| (from, kept, to + (from - start) * scale, kept * scale))
+    (kept > 0.0 && scale > 0.0).then_some((from, kept, to + (from - start) * scale, kept * scale))
 }
 
 /// A promise of `{ width, height }` with the handle `drawImage` takes, or of the error.

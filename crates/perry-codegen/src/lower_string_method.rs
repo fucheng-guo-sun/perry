@@ -627,7 +627,6 @@ fn coerce_concat_arg_to_box(ctx: &mut FnCtx<'_>, arg: &Expr, raw_box: &str) -> S
     crate::expr::nanbox_string_result(ctx.block(), &handle)
 }
 
-#[allow(clippy::too_many_lines)]
 fn lower_string_method_dispatch(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
@@ -1408,7 +1407,7 @@ fn lower_string_method_dispatch(
                 StringCoercion::Search(&method_id),
                 later_coercion_may_collect(ctx, property, args, 0),
             )?;
-            let pos_i32 = pre_coerce_index(ctx, &arg_group, args, 1, false)?;
+            let pos_i32 = pre_coerce_index(ctx, &arg_group, args, 1, property == "endsWith")?;
             let recv_box = reread_recv(ctx, group, recv);
             let recv_handle = unbox_str_handle(ctx.block(), &recv_box);
             let other_handle = arg_group.reread_emitted(ctx, other);

@@ -45,8 +45,8 @@ pub(crate) use pod::{
     scalar_replaced_field_is_raw_f64, scalar_replaced_field_raw_f64_store_state,
 };
 pub(crate) use predicates::{
-    is_array_expr, is_native_module_dynamic_index, is_plain_array_expr, is_promise_expr,
-    receiver_class_name, receiver_is_error_type, static_type_of,
+    is_array_expr, is_array_type, is_native_module_dynamic_index, is_plain_array_expr,
+    is_promise_expr, receiver_class_name, receiver_is_error_type, static_type_of,
 };
 // Re-exported so the `#[cfg(test)] mod tests` (which reaches trunk items via
 // `super::*`) can keep calling `tuple_index_literal` directly.
@@ -60,9 +60,10 @@ pub(crate) use refine::{
     is_process_namespace_version_property, proven_type_from_init, refine_type_from_init,
 };
 pub(crate) use strings::{
-    class_name_extends_url_search_params, is_declared_map_expr, is_declared_string_expr,
-    is_definitely_string_expr, is_map_expr, is_readonly_set_expr, is_set_expr, is_string_expr,
-    is_url_search_params_expr, is_url_search_params_subclass_expr, map_static_type_args,
+    class_name_extends_url_search_params, is_claimed_string_key, is_declared_map_expr,
+    is_declared_string_expr, is_definitely_string_expr, is_map_expr, is_readonly_set_expr,
+    is_set_expr, is_string_claim, is_string_expr, is_url_search_params_expr,
+    is_url_search_params_subclass_expr, map_static_type_args, reads_as_string,
     set_static_type_args, string_proof_is_declared_only, string_value_is_runtime_guaranteed,
 };
 

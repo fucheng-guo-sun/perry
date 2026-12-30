@@ -49,6 +49,7 @@ pub(in crate::object) use builtin::{
     web_text_construct, web_url_construct, web_webcrypto_construct, web_webfetch_construct,
 };
 mod collections;
+pub(crate) use collections::construct as construct_collection;
 mod native_receiver;
 mod rooted_arguments;
 pub(crate) use rooted_arguments::construct_rooted_arguments;
@@ -264,12 +265,11 @@ pub(super) unsafe fn construct_function_impl(
         {
             return value;
         }
-        if module == "perf_hooks" {
-            if let Some(result) =
+        if module == "perf_hooks"
+            && let Some(result) =
                 crate::perf_hook_slots::construct_perf_hooks_class(&method, args_ptr, args_len)
-            {
-                return result;
-            }
+        {
+            return result;
         }
         if module == "perf_histogram"
             && matches!(method.as_str(), "RecordableHistogram" | "ELDHistogram")
@@ -284,10 +284,11 @@ pub(super) unsafe fn construct_function_impl(
         {
             let ptr =
                 crate::value::JS_NATIVE_SQLITE_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
-            if !ptr.is_null() {
-                let dispatch: crate::value::JsNativeSqliteDispatchFn = std::mem::transmute(ptr);
-                return dispatch(method.as_ptr(), method.len(), args_ptr, args_len, 1);
+            if ptr.is_null() {
+                return crate::object::native_module_dispatch::missing_provider(&module, &method);
             }
+            let dispatch: crate::value::JsNativeSqliteDispatchFn = std::mem::transmute(ptr);
+            return dispatch(method.as_ptr(), method.len(), args_ptr, args_len, 1);
         }
         // Devirt phase 2: node-module-namespaced constructors (tty/fs/vm/tls/
         // wasi/readline/repl/stream) dispatch through the per-module ctor
@@ -295,10 +296,10 @@ pub(super) unsafe fn construct_function_impl(
         // unimported module's constructors are referenced only via that install
         // symbol, so they dead-strip. `None` falls through to the dynamic-
         // dispatch ctors below (http/events/zlib) and the global-name match.
-        if let Some(ctor) = crate::object::nm_ctor_lookup(&module) {
-            if let Some(result) = ctor(&module, &method, args_ptr, args_len) {
-                return result;
-            }
+        if let Some(ctor) = crate::object::nm_ctor_lookup(&module)
+            && let Some(result) = ctor(&module, &method, args_ptr, args_len)
+        {
+            return result;
         }
         // #4904: `new http.Agent(opts)` / `new http.ClientRequest(opts)` /
         // `new http.IncomingMessage(socket)` / `new http.ServerResponse(req)`
@@ -321,24 +322,25 @@ pub(super) unsafe fn construct_function_impl(
         {
             let ptr =
                 crate::value::JS_NATIVE_HTTP_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
-            if !ptr.is_null() {
-                let dispatch: unsafe extern "C" fn(
-                    *const u8,
-                    usize,
-                    *const u8,
-                    usize,
-                    *const f64,
-                    usize,
-                ) -> f64 = std::mem::transmute(ptr);
-                return dispatch(
-                    module.as_ptr(),
-                    module.len(),
-                    method.as_ptr(),
-                    method.len(),
-                    args_ptr,
-                    args_len,
-                );
+            if ptr.is_null() {
+                return crate::object::native_module_dispatch::missing_provider(&module, &method);
             }
+            let dispatch: unsafe extern "C" fn(
+                *const u8,
+                usize,
+                *const u8,
+                usize,
+                *const f64,
+                usize,
+            ) -> f64 = std::mem::transmute(ptr);
+            return dispatch(
+                module.as_ptr(),
+                module.len(),
+                method.as_ptr(),
+                method.len(),
+                args_ptr,
+                args_len,
+            );
         }
         // `new <bound async_hooks.AsyncLocalStorage>()` / `<...AsyncResource>()`.
         // Next.js stores the native ctor on `globalThis.AsyncLocalStorage` and
@@ -395,11 +397,12 @@ pub(super) unsafe fn construct_function_impl(
         {
             let ptr =
                 crate::value::JS_NATIVE_ZLIB_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
-            if !ptr.is_null() {
-                let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
-                    std::mem::transmute(ptr);
-                return dispatch(method.as_ptr(), method.len(), args_ptr, args_len);
+            if ptr.is_null() {
+                return crate::object::native_module_dispatch::missing_provider(&module, &method);
             }
+            let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
+                std::mem::transmute(ptr);
+            return dispatch(method.as_ptr(), method.len(), args_ptr, args_len);
         }
     }
 
@@ -413,7 +416,7 @@ pub(super) unsafe fn construct_function_impl(
         );
     }
     #[cfg(feature = "dyn-eval")]
-    if let Some(value) = crate::dyn_eval::construct_derived_default(
+    if let Some(value) = crate::dyn_eval_hooks::construct_derived_default(
         func_value,
         raw_args(args_ptr, args_len),
         func_value,
@@ -786,7 +789,7 @@ fn class_object_class_id(value: f64) -> Option<u32> {
         return None;
     }
     let obj = crate::value::JSValue::from_bits(value.to_bits()).as_pointer::<ObjectHeader>();
-    let class_id = js_object_get_class_id(obj);
+    let class_id = crate::object::object_member_class_id(obj);
     if class_id != 0 && is_class_id_registered(class_id) {
         Some(class_id)
     } else {
@@ -1068,9 +1071,11 @@ unsafe fn new_function_construct_with_new_target_impl(
         return value;
     }
     #[cfg(feature = "dyn-eval")]
-    if let Some(value) =
-        crate::dyn_eval::construct_derived_default(func_value, raw_args(args_ptr, args_len), nt)
-    {
+    if let Some(value) = crate::dyn_eval_hooks::construct_derived_default(
+        func_value,
+        raw_args(args_ptr, args_len),
+        nt,
+    ) {
         return value;
     }
     if nt.to_bits() == func_value.to_bits() {
@@ -1108,7 +1113,7 @@ unsafe fn new_function_construct_with_new_target_impl(
             std::slice::from_raw_parts(args_ptr, args_len)
         };
         if collections::handles(identity) {
-            return collections::construct(identity, func_value, args, nt);
+            return crate::collection_hook_slots::construct()(identity, func_value, args, nt);
         }
         if identity == BuiltinConstructorIdentity::Object {
             return construct_object_with_new_target(nt);
@@ -1292,13 +1297,12 @@ unsafe fn new_function_construct_with_new_target_impl(
     // is called, and its state goes onto the instance.
     if let Some((module, method)) =
         bound_native_callable_module_and_method(func_handle.get_nanbox_f64())
+        && module == "v8"
     {
-        if module == "v8" {
-            let instance = nt_scope.root_nanbox_f64(nan_boxed);
-            let args = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
-            if crate::object::nm_v8_subclass_init(&method, nan_boxed, args.as_ptr(), args.len()) {
-                return instance.get_nanbox_f64();
-            }
+        let instance = nt_scope.root_nanbox_f64(nan_boxed);
+        let args = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
+        if crate::object::nm_v8_subclass_init(&method, nan_boxed, args.as_ptr(), args.len()) {
+            return instance.get_nanbox_f64();
         }
     }
 
@@ -1344,7 +1348,7 @@ pub(crate) fn is_callable_function_value(value: f64) -> bool {
     if !jv.is_pointer() {
         return false;
     }
-    let ptr = jv.as_pointer() as *const crate::closure::ClosureHeader;
+    let ptr = jv.as_pointer::<crate::closure::ClosureHeader>();
     crate::closure::is_closure_ptr(ptr as usize)
 }
 
@@ -1354,7 +1358,7 @@ pub(super) fn is_arrow_function_value(value: f64) -> bool {
     if !jv.is_pointer() {
         return false;
     }
-    let ptr = jv.as_pointer() as *const crate::closure::ClosureHeader;
+    let ptr = jv.as_pointer::<crate::closure::ClosureHeader>();
     if !is_callable_function_value(value) {
         return false;
     }

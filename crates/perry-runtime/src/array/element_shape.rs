@@ -165,7 +165,7 @@ crate::perry_thread_local! {
 }
 
 #[cfg(test)]
-std::thread_local! {
+thread_local! {
     static ARRAY_SUBCLASS_PREFIX_STORE_HITS: std::cell::Cell<u64> = const {
         std::cell::Cell::new(0)
     };
@@ -440,11 +440,11 @@ pub(crate) unsafe fn forget_element_shape_after_full_prune(user_ptr: usize) {
         !ELEMENT_SHAPES.with(|m| m.borrow().contains_key(&user_ptr)),
         "full death prune left an element-shape record for a swept owner"
     );
-    if let Some(header) = array_gc_header(user_ptr as *const ArrayHeader) {
-        if header_has_bit(header) {
-            clear_bit(header);
-            bump_epoch();
-        }
+    if let Some(header) = array_gc_header(user_ptr as *const ArrayHeader)
+        && header_has_bit(header)
+    {
+        clear_bit(header);
+        bump_epoch();
     }
 }
 

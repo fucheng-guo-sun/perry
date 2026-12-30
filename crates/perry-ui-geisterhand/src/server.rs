@@ -31,8 +31,7 @@ unsafe extern "C" {
 // Callback kind constants (must match perry-runtime/src/geisterhand_registry.rs)
 const CB_ON_CLICK: u8 = 0;
 const CB_ON_CHANGE: u8 = 1;
-#[allow(dead_code)] // kept in lockstep with perry-runtime geisterhand_registry callback-kind enumeration
-const CB_ON_SUBMIT: u8 = 2;
+// 2 is a submit, which no route sends.
 const CB_ON_HOVER: u8 = 3;
 const CB_ON_DOUBLE_CLICK: u8 = 4;
 
@@ -743,18 +742,17 @@ pub fn run_server(port: u16) {
                             unsafe {
                                 perry_geisterhand_free_string(ptr, len);
                             }
-                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
-                                if let Some(w) = arr.iter().find(|w| {
+                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&json)
+                                && let Some(w) = arr.iter().find(|w| {
                                     w.get("label")
                                         .and_then(|l| l.as_str())
                                         .map(|l| l.to_lowercase().contains(&needle))
                                         .unwrap_or(false)
-                                }) {
-                                    break ok_json(
-                                        &serde_json::to_string(w)
-                                            .unwrap_or_else(|_| "{}".to_string()),
-                                    );
-                                }
+                                })
+                            {
+                                break ok_json(
+                                    &serde_json::to_string(w).unwrap_or_else(|_| "{}".to_string()),
+                                );
                             }
                         }
                         if start.elapsed() >= timeout {

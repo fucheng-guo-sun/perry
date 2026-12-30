@@ -114,12 +114,7 @@ const SPECIAL_TAG16_I64: &str = "32764"; // 0x7FFC
 /// `PERRY_FACTS_ARRAY_STORE=0` (`off`, `false`) turns the tier off.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_ARRAY_STORE").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_FACTS_ARRAY_STORE"))
 }
 
 /// The receiver's rep for the element store `e` (`object[k] = v`), when the
@@ -355,10 +350,12 @@ pub(super) fn emit(
         ctx.current_block = add_idx;
         emit_add(
             ctx,
-            &handle,
-            idx_i32,
-            val_double,
-            &slot,
+            AddOperands {
+                handle: &handle,
+                idx_i32,
+                val_double,
+                slot: &slot,
+            },
             floor_key,
             reserved_word.as_deref(),
             &cold_label,
@@ -420,6 +417,15 @@ pub(super) fn emit(
     Ok(ctx.block().phi(DOUBLE, &incoming))
 }
 
+/// The lowered operands of an add.
+#[derive(Clone, Copy)]
+pub(crate) struct AddOperands<'a> {
+    pub(crate) handle: &'a str,
+    pub(crate) idx_i32: &'a str,
+    pub(crate) val_double: &'a str,
+    pub(crate) slot: &'a str,
+}
+
 /// R-ELEM-ADD: the store of a plain double into the hole `slot` at
 /// `idx <u capacity`, a hole fill below the length or an append at it.
 /// An absent own index makes [[Set]] walk the prototype chain
@@ -436,13 +442,14 @@ pub(super) fn emit(
 /// layout, so it requires `_reserved & 0x2800 == 0` (all-pointer claim and
 /// element-shape proof both absent). Any other add
 /// (past the length, an index on the default chain) takes `cold_label`.
-#[allow(clippy::too_many_arguments)]
 fn emit_add(
     ctx: &mut FnCtx<'_>,
-    handle: &str,
-    idx_i32: &str,
-    val_double: &str,
-    slot: &str,
+    AddOperands {
+        handle,
+        idx_i32,
+        val_double,
+        slot,
+    }: AddOperands<'_>,
     floor_key: bool,
     reserved: Option<&str>,
     cold_label: &str,

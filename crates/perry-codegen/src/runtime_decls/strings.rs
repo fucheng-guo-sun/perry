@@ -86,6 +86,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // (`crates/perry-runtime/src/string.rs:88`)
     module.declare_function("js_string_append", I64, &[I64, I64]);
     module.declare_function("js_string_append_known_heap", I64, &[I64, I64]);
+    module.declare_function("js_string_append_short", I64, &[I64, I64]);
 
     // String methods (Phase B.12).
     // All take/return raw i64 string handles. Length args are i32.
@@ -725,6 +726,8 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // SHORT_STRING_TAG value is decoded by tag instead of being mask-cast into
     // a bogus pointer (which segfaulted on `(a + b)[0]`).
     module.declare_function("js_string_index_get_boxed", DOUBLE, &[DOUBLE, DOUBLE]);
+    // The same read for a key proven a Number, which names no method.
+    module.declare_function("js_string_index_get_number", DOUBLE, &[DOUBLE, DOUBLE]);
     // #2787: NaN-safe JS index coercion (undefined/NaN -> 0, trunc, clamp) for
     // the char-access methods, replacing a raw `fptosi` that is UB on a NaN.
     module.declare_function("js_string_index_to_i32", I32, &[DOUBLE]);
@@ -986,7 +989,11 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_util_debuglog", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_util_diff", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_util_inherits", DOUBLE, &[DOUBLE, DOUBLE]);
-    module.declare_function("js_util_is_deep_strict_equal", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function(
+        "js_util_is_deep_strict_equal",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE],
+    );
     module.declare_function("js_util_strip_vt_control_characters", DOUBLE, &[DOUBLE]);
     module.declare_function("js_util_style_text", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
     module.declare_function("js_util_get_call_sites", DOUBLE, &[DOUBLE, DOUBLE]);
@@ -1051,6 +1058,18 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // #6386: direct DataView accessor entries for statically-typed receivers
     // (kind codes = `DataViewKind` repr(i32) discriminants; trailing i32 is
     // the source-level argc, forwarded for the generic-dispatch fallback).
+    module.declare_function("js_buffer_numeric_plain", I32, &[DOUBLE]);
+    module.declare_function("js_buffer_read_direct", DOUBLE, &[DOUBLE, DOUBLE, I32]);
+    module.declare_function(
+        "js_buffer_write_direct",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE, I32],
+    );
+    module.declare_function(
+        "js_buffer_numeric_builtin",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE, I32],
+    );
     module.declare_function(
         "js_data_view_get_direct",
         DOUBLE,
@@ -1507,13 +1526,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // #6075: current index of a key/value (or -1) for the delete-safe for-of
     // fast path. Takes the NaN-boxed collection + key; strips internally.
     module.declare_function("js_map_find_key_index", DOUBLE, &[DOUBLE, DOUBLE]);
-    // The delete-safe for-of cursor: (NaN-boxed collection, cursor, epoch) →
-    // next live raw index or -1, and the collection's compaction epoch the
-    // loop stores after each step. See perry-hir `map_set_delete_safe_for_of`.
-    module.declare_function("js_map_cursor_next", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
-    module.declare_function("js_map_compaction_epoch", DOUBLE, &[DOUBLE]);
-    module.declare_function("js_set_cursor_next", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
-    module.declare_function("js_set_compaction_epoch", DOUBLE, &[DOUBLE]);
     // Map/Set forEach: (collection_ptr, callback_nanboxed_f64, thisArg_f64) -> void (#2830)
     module.declare_function("js_map_foreach", VOID, &[I64, DOUBLE, DOUBLE]);
     module.declare_function("js_set_foreach", VOID, &[I64, DOUBLE, DOUBLE]);
@@ -1766,7 +1778,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_borrowed_method_reads", I32, &[I32, DOUBLE]);
     module.declare_function("js_borrowed_method_capture", DOUBLE, &[I32, I32]);
     // `super(...spread)` — dynamic-arity ancestor ctor invocation on `this`.
-    module.declare_function("js_super_construct_apply", VOID, &[I32, DOUBLE, DOUBLE]);
+    module.declare_function("js_super_construct_apply", DOUBLE, &[I32, DOUBLE, DOUBLE]);
     // `super.method(...)` on a class with a runtime-registered (dynamic) parent
     // — resolve the method from the registered parent chain and call on `this`.
     module.declare_function(
@@ -1831,6 +1843,8 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     );
     module.declare_function("js_function_ctor_from_strings", DOUBLE, &[PTR, I64]);
     module.declare_function("js_eval_in_scope", DOUBLE, &[DOUBLE; 6]);
+    module.declare_function("js_text_mark", DOUBLE, &[DOUBLE; 2]);
+    module.declare_function("js_text_rule_install", VOID, &[PTR, I64]);
     // `new <callee>(...spread)` — codegen folds every argument (regular +
     // spread-expanded) into one JS array and hands it here; the runtime
     // materialises a flat buffer and forwards to `js_new_function_construct`.
@@ -1914,9 +1928,19 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // module, in a program that cannot register loader hooks: rejects with
     // `ERR_MODULE_NOT_FOUND`, names no builtin.
     module.declare_function("js_module_dynamic_import_not_found", DOUBLE, &[DOUBLE]);
+    // The match arm of a resolved `import()` without top-level await: the
+    // target's `__init` and namespace global, as addresses.
+    module.declare_function("js_module_dynamic_import_evaluate", DOUBLE, &[I64, I64]);
     // #13488: a resolved `import()` site validates its options first; `0`
     // or the rejected promise the call evaluates to.
     module.declare_function("js_module_dynamic_import_check_options", I64, &[DOUBLE]);
+    // Whether a run-time specifier is the path, or the `file:` URL, of a
+    // compiled file.
+    module.declare_function(
+        "js_module_dynamic_import_names_file",
+        I32,
+        &[DOUBLE, DOUBLE],
+    );
     module.declare_function(
         "js_module_dynamic_import_deferred",
         DOUBLE,

@@ -297,7 +297,7 @@ fn the_page_answers_what_the_program_side_does_not() {
     assert_eq!(typeof_of(object.get_nanbox_f64()), "object");
 
     // The fake page returns the callee's id plus the argument count, minus it for `new`.
-    let args = [boxed("a"), boxed("b")];
+    let args = [1.0, 2.0];
     let called = unsafe {
         crate::closure::native_call_value_this(
             function.get_nanbox_f64(),
@@ -307,6 +307,19 @@ fn the_page_answers_what_the_program_side_does_not() {
         )
     };
     assert_eq!(called, 3.0);
+    unsafe {
+        use crate::object::method_call::{js_method_call_value_text, member_value_is_callable};
+        assert!(member_value_is_callable(function.get_nanbox_f64()));
+        assert!(!member_value_is_callable(object.get_nanbox_f64()));
+        let called = js_method_call_value_text(
+            function.get_nanbox_f64(),
+            object.get_nanbox_f64(),
+            args.as_ptr(),
+            args.len(),
+            c"o.greet.call".as_ptr(),
+        );
+        assert_eq!(called, 3.0);
+    }
     let constructed =
         unsafe { members::call_page(function.get_nanbox_f64(), 0.0, args.as_ptr(), 2, true) };
     assert_eq!(constructed, Some(-1.0));
@@ -370,7 +383,7 @@ fn what_the_program_has_answers_first_and_its_getters_still_ask_the_page() {
     let made = unsafe {
         crate::object::js_native_call_method_str_key(
             object.get_nanbox_f64(),
-            value::js_nanbox_get_pointer(name) as i64,
+            value::js_nanbox_get_pointer(name),
             args.as_ptr(),
             1,
         )
@@ -378,6 +391,9 @@ fn what_the_program_has_answers_first_and_its_getters_still_ask_the_page() {
     assert_eq!(made, 2.0);
 
     assert!(members::iterator(object.get_nanbox_f64()).is_some());
+    assert!(crate::symbol::iterator_of(object.get_nanbox_f64()).is_some());
+    let own = value::js_nanbox_pointer(crate::object::js_object_alloc(0, 0) as i64);
+    assert_eq!(crate::symbol::iterator_of(own), None);
     let iterator = crate::symbol::well_known_symbol("iterator");
     let iterator = f64::from_bits(value::JSValue::pointer(iterator as *const u8).bits());
     value::js_dyn_index_set(object.get_nanbox_f64(), iterator, closure(&LOCAL_NAME));

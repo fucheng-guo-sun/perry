@@ -132,11 +132,11 @@ impl Model {
         // 10.1.8.1 OrdinaryGet; `Promise.all`, 27.2.4.1): where `holder`
         // denotes `origin`, its chain is not read.
         let owned = matches!(key, Key::Named(a) if builtins::namespace_owns(self, origin, a));
-        if !self.unit_mode && holder != origin && !self.is_elem_key(key) && !owned {
-            if self.is_proto_key(key) {
-                if let ChainAct::Load(dst, _) = act {
-                    self.proto_value_at(holder, dst);
-                }
+        if holder != origin && !self.is_elem_key(key) && !owned {
+            if self.is_proto_key(key)
+                && let ChainAct::Load(dst, _) = act
+            {
+                self.proto_value_at(holder, dst);
             }
             let cv = self.cv(holder, key);
             match act {
@@ -339,7 +339,7 @@ impl Model {
     /// Non-callable runtime objects retain the namespace escape rule.
     /// Callable objects enter `escape_inner`, just like program objects.
     pub(crate) fn builtin_fields_sink(&mut self, t: Tok, reason: Option<u32>) {
-        if self.unit_mode || t == TOP {
+        if t == TOP {
             return;
         }
         if builtins::builtin_function(self, t) {
@@ -448,6 +448,7 @@ impl Model {
             self.realm_hold_tok(h, Some(reason));
         }
         builtins::note_realm_held(self);
+        builtins::realm_reaches_pools(self);
     }
 
     /// Unknown code exists: every String form that held only while it did
@@ -476,9 +477,7 @@ impl Model {
         if builtins::builtin_function(self, t) {
             return self.escape(t, r);
         }
-        if self.unit_mode
-            || builtins::global_object(self, t)
-            || !matches!(self.toks[t as usize], TokKind::Builtin(_))
+        if builtins::global_object(self, t) || !matches!(self.toks[t as usize], TokKind::Builtin(_))
         {
             return;
         }
@@ -540,5 +539,6 @@ impl Model {
             self.builtin_fields_sink(h, None);
         }
         builtins::note_realm_held(self);
+        builtins::realm_reaches_pools(self);
     }
 }

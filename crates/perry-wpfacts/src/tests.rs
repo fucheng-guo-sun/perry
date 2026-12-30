@@ -6,6 +6,7 @@ mod accessor_after_data_store;
 mod accessor_keys;
 mod accessor_layout_exit;
 mod accessor_per_receiver;
+mod accessor_present;
 mod accessor_reach;
 mod accessor_receiver;
 mod act_closed;
@@ -80,6 +81,7 @@ pub(crate) mod box_computed_read;
 mod boxed_primitive_methods;
 mod buf_inherited;
 mod bufeq_pointsto;
+mod buffer_change_results;
 mod buffer_view_reads;
 mod builtin_ctor_call;
 mod builtin_fn_absent_member;
@@ -117,9 +119,9 @@ mod closure_context;
 mod clsanon1;
 mod clsenv1;
 mod code_unit_lanes;
+mod collection_loop_items;
 mod collection_read;
 mod collection_this;
-mod collection_walk;
 mod computed_delete_absent;
 pub(crate) mod computed_key_members;
 mod computed_method_key;
@@ -156,6 +158,7 @@ mod define_through_unknown;
 mod defkey_proto;
 pub(crate) mod delivery_boundaries;
 mod delseed1;
+mod desc_class_proto;
 mod desc_obj;
 mod desckeyed;
 pub(crate) mod described_holder_computed_read;
@@ -182,6 +185,7 @@ mod enum_define;
 mod enum_member_type;
 mod enum_read_after_delete;
 mod env_run;
+mod error_kind_proto;
 mod error_proto_data_keys;
 mod error_to_string;
 mod escape_roots;
@@ -210,6 +214,7 @@ mod fn_birth;
 mod fn_inst_default_proto;
 mod fn_intrinsic_proto;
 mod fn_ohop;
+mod fn_own;
 mod fn_proto_members;
 mod fnproto_absent;
 mod fnproto_noenum;
@@ -246,11 +251,13 @@ mod global_namespace_store;
 mod global_sentinel;
 mod globesc1;
 mod gopd_key;
+mod grown_name;
 mod guards1;
 mod guards3;
 mod hard_keeps_chain;
 mod held_lengths;
 mod hold_once;
+mod holder_written;
 mod host_accessor_descriptors;
 mod host_member_store;
 mod host_objects;
@@ -282,6 +289,7 @@ mod int_webs;
 mod internal_slot_no_property;
 mod interp_from_facts;
 mod iter_close;
+mod iter_own;
 mod iter_realm_value;
 mod iterator_global;
 mod iterator_helper_self_step;
@@ -304,12 +312,15 @@ mod json_wild_parent;
 mod key_replay;
 mod key_signs;
 mod key_strings;
+mod large_sets;
+mod late_accessor;
 mod late_slots;
 mod layout_key;
 mod ledger;
 mod list_caps;
 mod lit_accessor;
 mod lit_pos;
+mod literal_layout;
 mod load_relay;
 mod locked_builtins;
 mod locked_delete;
@@ -317,6 +328,7 @@ mod locked_store;
 mod locked_top_define;
 mod locked_top_store;
 mod logical_and;
+mod lookup_by_hash;
 mod loop_condition_write;
 mod loop_step;
 mod made_root_calls;
@@ -340,6 +352,7 @@ mod named_native_delete;
 mod names_define;
 mod namespace_own_members;
 mod namespace_own_static;
+mod namespace_tag;
 mod narrow_else;
 mod native_accessor_get;
 mod native_array_proto;
@@ -364,6 +377,8 @@ mod node_rule_set;
 mod node_v8_serde_prototype;
 mod not_error;
 mod not_instance;
+mod ns_call_why;
+mod null_end_locked_read;
 mod null_proto_box_key;
 mod null_this;
 mod num_key;
@@ -392,6 +407,7 @@ mod own_prop_trap;
 mod own_store_read;
 mod own_values_proto;
 mod ownabs1;
+mod owner_writes;
 mod parent_value;
 mod path_copy;
 mod pfx_head;
@@ -425,7 +441,9 @@ mod promise_adopts_thenable;
 mod promise_all_positions;
 mod promise_all_result_instance;
 mod proof_receivers;
+mod proto_call;
 mod proto_defined_key;
+mod proto_filled;
 mod proto_key_read;
 mod proto_lock_keys;
 mod proto_value;
@@ -439,7 +457,6 @@ mod proxy_late_site;
 mod proxy_new_value;
 mod proxy_receiver;
 mod psym_absent;
-mod pts_radix_sort;
 mod pure_reads;
 mod px1;
 mod px_key_num;
@@ -468,6 +485,7 @@ mod records;
 mod recursive_births;
 mod recv_call_cycle;
 mod reflect_construct;
+mod reflect_define_bool;
 mod reflect_new_target;
 mod reflect_value_call;
 mod regex_capture_suffix;
@@ -492,12 +510,15 @@ mod rest_per_call_site;
 mod rest_positions;
 mod rest_shift;
 mod rest_spread;
+mod ret_own;
 mod root4162;
+mod run_own;
 mod runtime_errors;
 mod runtime_helpers;
 mod rx_match_all;
 mod set_proto_result;
 mod setproto_noseed;
+mod settled_creates;
 mod shaped_key_accessors;
 mod shared_native_call;
 mod shared_run_site;
@@ -521,6 +542,7 @@ mod spread_iterable_args;
 mod spread_root;
 mod st2;
 mod static_call_value;
+mod static_callee;
 mod static_name;
 mod stdout_chain;
 mod stdout_emit_decl;
@@ -553,6 +575,8 @@ mod ta_birth_prim;
 mod ta_elements;
 mod ta_key_miss;
 mod ta_kind_read;
+mod ta_len_chain;
+mod ta_member;
 mod ta_owner_attached;
 mod ta_protos;
 mod ta_views;
@@ -583,7 +607,9 @@ mod unknown_seeds;
 mod url_fresh;
 mod usound2;
 mod uuid_infix_keys;
+mod value_parent_keys;
 mod value_run_context;
+mod var_map_keys;
 mod var_read_first;
 mod wasm_construct_writes_no_intrinsic;
 mod weakref1;
@@ -623,6 +649,15 @@ pub(crate) fn fixture_source_path(name: &str) -> String {
     format!("/nonexistent-perry-wpfacts-fixtures/{name}")
 }
 
+const CJS_ROOT: &str = if cfg!(windows) { "C:/" } else { "/" };
+
+fn cjs_facts(src: &str) -> ProgramFacts {
+    // The path registry only specializes absolute names. Windows needs a drive.
+    #[cfg(windows)]
+    let src = &src.replace("\"/", &format!("\"{CJS_ROOT}"));
+    facts(src)
+}
+
 fn facts(src: &str) -> ProgramFacts {
     facts_with(src, FactsConfig::default())
 }
@@ -656,6 +691,16 @@ fn facts_with(src: &str, mut cfg: FactsConfig) -> ProgramFacts {
 pub(crate) fn foreign_code(mut hir: perry_hir::Module) -> perry_hir::Module {
     mark_foreign(&mut hir, true);
     hir
+}
+
+/// Resolve each `./name` import to the fixture module `name.ts`. Without it
+/// the import is unresolved, and binds `true`.
+pub(crate) fn resolve_siblings(hir: &mut perry_hir::Module) {
+    for imp in &mut hir.imports {
+        if let Some(n) = imp.source.strip_prefix("./") {
+            imp.resolved_path = Some(format!("{n}.ts"));
+        }
+    }
 }
 
 /// `foreign_code` for a harness that resolves `./` specifiers to its own
@@ -1032,9 +1077,7 @@ fn bounds_hold_during_generation() {
     }
     let full = facts(&src);
     assert!(!full.stats.aborted);
-    // An explicit node limit (max_pts / 8) far below what generation
-    // creates: the analysis stops at it, claims nothing and names the limit
-    // (the compile fails; there is no fallback).
+    // Generation alone exceeds the node limit (max_pts / 8).
     let bounded = facts_with(
         &src,
         FactsConfig {
@@ -1609,272 +1652,8 @@ fn new_subscribers_receive_current_values_once_and_then_later_deliveries() {
     }
 }
 
-#[test]
-fn cjs_literal_registry_paths_do_not_merge_unrelated_exports() {
-    let pf = facts(
-        r#"
-        class Left { x = 1; }
-        class Right { x = "right"; }
-        __perry_register_path_module("/cjsr-left.js", new Left());
-        __perry_register_path_module("/cjsr-right.js", new Right());
-        const left = __perry_require_path_module("/cjsr-left.js");
-        const right = __perry_require_path_module("/cjsr-right.js");
-        console.log(left.x, right.x);
-    "#,
-    );
-    let sites: Vec<_> = pf.sites.iter().filter(|s| s.key == "x").collect();
-    assert_eq!(sites.len(), 2, "{}", pf.dump_text());
-    assert!(
-        sites.iter().all(|s| s.verdict == Verdict::T0Mono),
-        "{}",
-        pf.dump_text()
-    );
-    assert_ne!(sites[0].receivers, sites[1].receivers);
-}
-
-#[test]
-fn cjs_nonliteral_publication_can_replace_literal_path() {
-    let pf = facts(
-        r#"
-        class Left { x = 1; }
-        class Right { x = "right"; }
-        __perry_register_path_module("/cjsr-left.js", new Left());
-        function publish(path) { __perry_register_path_module(path, new Right()); }
-        publish("/cjsr-left.js");
-        console.log(__perry_require_path_module("/cjsr-left.js").x);
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert_ne!(site.verdict, Verdict::T0Mono, "{}", pf.dump_text());
-}
-
-#[test]
-fn cjs_dynamic_lookup_keeps_all_publications() {
-    let pf = facts(
-        r#"
-        class Left { x = 1; }
-        class Right { x = "right"; }
-        __perry_register_path_module("/cjsr-left.js", new Left());
-        __perry_register_path_module("/cjsr-right.js", new Right());
-        function read(path) { return __perry_require_path_module(path).x; }
-        console.log(read("/cjsr-left.js"), read("/cjsr-right.js"));
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    // Two object receivers, plus the nullish TypeError arm of a registry miss
-    // (`requirePathModule` may return undefined): the arm is named, not counted.
-    assert_eq!(
-        site.receivers,
-        ["t.ts:Left", "t.ts:Right", "primitive:undefined (TypeError)"],
-        "{}",
-        pf.dump_text()
-    );
-    assert_eq!(site.verdict, Verdict::T0Set, "{}", pf.dump_text());
-}
-
-#[test]
-fn cjs_registry_summary_does_not_reach_every_module() {
-    let mut source = String::new();
-    for i in 0..20 {
-        source.push_str(&format!("class C{i} {{ x = {i}; }} __perry_register_path_module(\"/cjsr-{i}.js\", new C{i}());\n"));
-    }
-    source.push_str("console.log(__perry_require_path_module(\"/cjsr-0.js\").x);");
-    let pf = facts(&source);
-    for i in 0..20 {
-        assert!(
-            tmpl(&pf, &format!("C{i}")).prefix_stable,
-            "{}",
-            pf.dump_text()
-        );
-    }
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert_eq!(site.verdict, Verdict::T0Mono, "{}", pf.dump_text());
-}
-
-#[test]
-fn cjs_cache_slot_holds_its_own_record() {
-    // CJL2: a static edge of a program that is not closed reads its target's
-    // cache slot by its literal path. The runtime caches a record under its
-    // own canonical path only, so that slot holds the record published under
-    // it (and whatever user code stores there), never every record the
-    // registry summary holds.
-    let pf = facts(
-        r#"
-        class A { x = 1; }
-        class B { x = 2; }
-        const cache = __perry_declared_keys("/cjsc-a.js", "/cjsc-b.js");
-        const ra = { exports: new A(), __perry_cjs_record: true };
-        const rb = { exports: new B(), __perry_cjs_record: true };
-        cache["/cjsc-a.js"] = ra;
-        cache["/cjsc-b.js"] = rb;
-        __perry_register_path_module("/cjsc-a.js", ra);
-        __perry_register_path_module("/cjsc-b.js", rb);
-        __perry_cjs_install(cache, undefined);
-        const cached = cache["/cjsc-a.js"];
-        console.log(cached.exports.x);
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert_eq!(site.receivers.len(), 1, "{}", pf.dump_text());
-    assert_eq!(site.verdict, Verdict::T0Mono, "{}", pf.dump_text());
-}
-
-/// `require.cache` (`__perry_declared_keys`) has a null prototype: a read by
-/// a computed key holds the records and `undefined`, never what
-/// `Object.prototype` holds (its `constructor`: `Object`, `Function`). A
-/// store on what such a read returns (the loader's `child.parent = module`)
-/// is then a store on a record, not on a builtin (E20), and a call of it is
-/// no `Function(...)` call (E14). With `Object.prototype` as the prototype
-/// (`__perry_declared_keys_object`) the same read reaches the builtins, and a
-/// store under a key the realm does not read back (`name`, `parent`) is
-/// their own field (rule R1, `realm_reads_store`).
-fn null_proto_read(births: &str, key: &str) -> Option<String> {
-    let pf = facts(&format!(
-        r#"
-        class Parent {{ x = 1; }}
-        class Child {{ y = 2; }}
-        const cache = {births}("/npr-a.js", "/npr-b.js");
-        cache["/npr-a.js"] = new Child();
-        function read(path) {{ return cache[path]; }}
-        const parent = new Parent();
-        const got = read(String(Math.random()));
-        if (got !== undefined) got.{key} = parent;
-        console.log(parent.x);
-    "#
-    ));
-    tmpl(&pf, "Parent").escape.clone()
-}
-
-#[test]
-fn a_computed_read_of_a_null_prototype_record_stops_at_the_record() {
-    assert_eq!(null_proto_read("__perry_declared_keys", "parent"), None);
-    assert_eq!(null_proto_read("__perry_declared_keys", "name"), None);
-    assert_eq!(null_proto_read("__perry_declared_keys", "__proto__"), None);
-    assert_eq!(
-        null_proto_read("__perry_declared_keys_object", "name"),
-        None
-    );
-    // The runtime reads by name only (owner 2026-11-24 #1; DEC 250): a
-    // `__proto__` store into an Object-prototype record escapes nothing.
-    assert_eq!(
-        null_proto_read("__perry_declared_keys_object", "__proto__"),
-        None
-    );
-    assert_eq!(
-        null_proto_read("__perry_declared_keys_object", "parent"),
-        None
-    );
-}
-
-#[test]
-fn cjs_main_is_one_record_and_does_not_alias_every_export() {
-    let pf = facts(
-        r#"
-        class Value { x = 1; }
-        __perry_cjs_install(__perry_declared_keys(), { exports: undefined, __perry_cjs_record: true });
-        const first = process.mainModule;
-        const second = process.mainModule;
-        first.exports = new Value();
-        Object.defineProperties(first, { tag: { value: 1 } });
-        console.log(second.exports.x);
-    "#,
-    );
-    assert!(tmpl(&pf, "Value").prefix_stable, "{}", pf.dump_text());
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert_eq!(site.verdict, Verdict::T0Mono, "{}", pf.dump_text());
-}
-
-#[test]
-fn cjs_main_record_reaches_code_through_process_main_module() {
-    // The installed main record is what `process.mainModule` reads: a store
-    // through it is a store on the record, not lost to unmodeled code.
-    let pf = facts(
-        r#"
-        class Value { x = 1; }
-        __perry_cjs_install(__perry_declared_keys(), new Value());
-        process.mainModule.x = "written";
-    "#,
-    );
-    let x = field(tmpl(&pf, "Value"), "x");
-    assert!(!x.readonly, "{}", pf.dump_text());
-    assert!(
-        x.kind.prims & crate::model::prim::STR != 0,
-        "{}",
-        pf.dump_text()
-    );
-}
-
-#[test]
-fn define_properties_invokes_own_descriptor_getters() {
-    let pf = facts(
-        r#"
-        class Value { x = 1; }
-        const target = {};
-        const descriptors = { get a() { return { value: new Value() }; } };
-        Object.defineProperties(target, descriptors);
-        console.log(target.a.x);
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert!(
-        site.receivers.iter().any(|r| r.ends_with(":Value")),
-        "{}",
-        pf.dump_text()
-    );
-}
-
-#[test]
-fn cjs_main_can_carry_a_user_iterator_protocol() {
-    let pf = facts(
-        r#"
-        class Value { x = 1; }
-        __perry_cjs_install(__perry_declared_keys(), { exports: undefined, __perry_cjs_record: true });
-        const main = process.mainModule;
-        main[Symbol.iterator] = () => main;
-        main.next = () => ({ value: new Value(), done: false });
-        for (const value of main) { console.log(value.x); break; }
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert!(
-        site.receivers.iter().any(|r| r.ends_with(":Value")),
-        "{}",
-        pf.dump_text()
-    );
-}
-
-#[test]
-fn own_descriptor_enumeration_observes_late_accessor_constraints() {
-    // Solver constraints activate in points-to order, independently of the
-    // source order: a previously enumerated holder must retain its getter
-    // subscription when a later constraint supplies an own accessor.
-    let pf = facts(
-        r#"
-        class Target {}
-        class Value { x = 1; }
-        const target = new Target();
-        const descriptors = {};
-        Object.defineProperties(target, descriptors);
-        Object.defineProperty(descriptors, "a", { get() { return { value: new Value() }; } });
-        console.log(target.a.x);
-    "#,
-    );
-    // The getter ran: its `{ value: Value }` is a descriptor
-    // `defineProperties` reads, so `target.a` holds the `Value`. (FVA 4.3a:
-    // `descriptors` gains `a` as an accessor key, so the descriptor value is
-    // the getter's result, not an unknown accessor's.)
-    let x: Vec<_> = pf.sites.iter().filter(|s| s.key == "x").collect();
-    assert!(!x.is_empty(), "{}", pf.dump_text());
-    assert!(
-        x.iter()
-            .all(|s| s.receivers.iter().any(|r| r.ends_with(":Value"))),
-        "{}",
-        pf.dump_text()
-    );
-}
-
-mod markers;
-use markers::marker_model;
+#[path = "tests_cjs_cases.rs"]
+mod cjs_cases;
 
 mod array_iter_lock;
 mod async_result;
@@ -1933,6 +1712,7 @@ mod native_proto_member;
 mod native_push;
 mod native_value_call;
 mod nparg_error_args;
+mod ns_default_name;
 mod ns_inherit;
 mod ns_receiver;
 mod offset_twins;
@@ -1961,6 +1741,7 @@ mod typed_array_methods;
 mod typed_locale_args;
 mod uirow;
 mod vbuf_red;
+mod view_species;
 mod w3e;
 mod w3g;
 mod web_timer_methods;
@@ -2110,6 +1891,7 @@ mod dyn_src;
 mod elems1;
 mod emitter_value;
 mod env1;
+mod esc_pop;
 mod et1;
 mod ev1;
 mod evteff;
@@ -2179,6 +1961,7 @@ mod navigator_decl;
 mod navigator_store;
 mod new_target_adder;
 mod new_verdicts;
+mod no_getter;
 mod nocall1;
 mod node_certificate;
 mod node_promise_hooks;
@@ -2309,6 +2092,7 @@ mod thisbind1;
 mod throw_extent;
 mod topc;
 mod typeof_call;
+mod typeof_local;
 mod typeof_object;
 mod typeof_str;
 mod unres_import;
@@ -2324,7 +2108,6 @@ mod w3k;
 mod w3l;
 mod wbound;
 mod whyhold1;
-mod widened_finite_keys;
 mod worker_msg;
 mod worker_report;
 mod worker_then;

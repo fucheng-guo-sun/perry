@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY scripts/install-llvm23-debian.sh /opt/perry-build-tools/install-llvm23-debian.sh
+COPY scripts/build/install_llvm23_debian.sh /opt/perry-build-tools/install-llvm23-debian.sh
 RUN sh /opt/perry-build-tools/install-llvm23-debian.sh
 ENV LLVM_SYS_231_PREFIX=/usr/lib/llvm-23
 ENV PATH="/usr/lib/llvm-23/bin:${PATH}"
@@ -61,9 +61,6 @@ WORKDIR /perry
 COPY --from=builder /perry/target/release/perry /usr/local/bin/perry
 COPY --from=builder /perry/target/release/libperry_runtime.a /usr/local/lib/libperry_runtime.a
 COPY --from=builder /perry/target/release/libperry_runtime.a.gc-effects /usr/local/lib/libperry_runtime.a.gc-effects
-
-# Set library path for linking
-ENV PERRY_RUNTIME_LIB=/usr/local/lib/libperry_runtime.a
 
 ENTRYPOINT ["perry"]
 

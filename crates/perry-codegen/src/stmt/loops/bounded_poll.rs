@@ -75,12 +75,7 @@ pub(crate) const BUDGET: u64 = 65_536;
 /// `PERRY_FACTS_BOUNDED_LOOPS=0` keeps every poll.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_BOUNDED_LOOPS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_FACTS_BOUNDED_LOOPS"))
 }
 
 fn diag_enabled() -> bool {
@@ -181,9 +176,9 @@ fn revoke(ctx: &mut FnCtx<'_>, p: &Poll) {
         label: done,
         meta: None,
     });
-    for idx in p.check + 1..p.end {
+    for (idx, block) in blocks.iter_mut().enumerate().take(p.end).skip(p.check + 1) {
         if idx != p.done {
-            let insts = blocks[idx].insts_mut();
+            let insts = block.insts_mut();
             insts.clear();
             insts.push(LlInst::Unreachable);
         }
@@ -207,16 +202,16 @@ pub(crate) fn begin(ctx: &mut FnCtx<'_>, l: Loop<'_>) -> bool {
         trip(ctx, l)
     };
     let mut count_slot = None;
-    if let Some(t) = trip {
-        if crate::verify_facts::enabled() {
-            crate::verify_facts::consumed(
-                crate::verify_facts::Fact::LoopTrip,
-                || serde_json::json!({ "local": t.counter, "lo": t.lo, "hi": t.hi }),
-            );
-            let slot = ctx.func.alloca_entry(I64);
-            ctx.block().store(I64, "0", &slot);
-            count_slot = Some(slot);
-        }
+    if let Some(t) = trip
+        && crate::verify_facts::enabled()
+    {
+        crate::verify_facts::consumed(
+            crate::verify_facts::Fact::LoopTrip,
+            || serde_json::json!({ "local": t.counter, "lo": t.lo, "hi": t.hi }),
+        );
+        let slot = ctx.func.alloca_entry(I64);
+        ctx.block().store(I64, "0", &slot);
+        count_slot = Some(slot);
     }
     let entry = if !crate::verify_facts::enabled() {
         super::safepoint::emit_entry_poll(ctx).map(|(check, done)| Poll {
@@ -724,10 +719,10 @@ fn jumps_to_latch(stmts: &[Stmt], plain: bool) -> bool {
 fn progress_counters(l: Loop<'_>) -> Vec<u32> {
     let mut out = Vec::new();
     let mut add = |id: Option<u32>| {
-        if let Some(id) = id {
-            if !out.contains(&id) {
-                out.push(id);
-            }
+        if let Some(id) = id
+            && !out.contains(&id)
+        {
+            out.push(id);
         }
     };
     let stmt_target = |s: Option<&Stmt>| match s {

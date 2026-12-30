@@ -131,10 +131,10 @@ pub(crate) fn buffer_exposure_with_keys(
         })
         .collect();
     for s in &hir.init {
-        if let Stmt::Let { id, name, .. } = s {
-            if exported.contains(name.as_str()) {
-                structural.insert(*id);
-            }
+        if let Stmt::Let { id, name, .. } = s
+            && exported.contains(name.as_str())
+        {
+            structural.insert(*id);
         }
     }
     exposed.extend(structural.iter().copied());
@@ -713,10 +713,10 @@ impl<'a> Scan<'a> {
                 self.walk_expr(e);
             }
             Stmt::Return(Some(e), _) => {
-                if let Some((f, body)) = self.cur_fn {
-                    if body == self.body {
-                        self.returns.entry(f).or_default().push(e);
-                    }
+                if let Some((f, body)) = self.cur_fn
+                    && body == self.body
+                {
+                    self.returns.entry(f).or_default().push(e);
                 }
                 self.walk_expr(e);
             }
@@ -1026,12 +1026,11 @@ fn number_key(e: &Expr, numbers: &Numbers<'_, '_>) -> bool {
         Expr::Integer(_) | Expr::Number(_) => true,
         Expr::LocalGet(id) | Expr::Update { id, .. } => numbers.ids.contains(id),
         Expr::Binary {
-            op: BinaryOp::Add,
-            left,
-            right,
-            ..
-        } => number_key(left, numbers) && number_key(right, numbers),
-        Expr::Binary { left, right, .. } => number_key(left, numbers) || number_key(right, numbers),
+            op: BinaryOp::Add, ..
+        } => perry_hir::walker::all_expr_children(e, |child| number_key(child, numbers)),
+        Expr::Binary { .. } => {
+            perry_hir::walker::any_expr_child(e, |child| number_key(child, numbers))
+        }
         Expr::IndexGet { object, index, .. } => match (object.as_ref(), index.as_ref()) {
             (Expr::LocalGet(view), Expr::Integer(i)) => numbers.in_bounds(*view, *i),
             _ => false,
@@ -1298,10 +1297,10 @@ fn never_string_locals(hir: &Module, scan: &Scan<'_>) -> NeverString {
         let mut drop = Vec::new();
         let mut drop_fns = Vec::new();
         for &f in &ns.returns {
-            if let Some(rs) = scan.returns.get(&f) {
-                if !rs.iter().all(|r| holds(r, &ns)) {
-                    drop_fns.push(f);
-                }
+            if let Some(rs) = scan.returns.get(&f)
+                && !rs.iter().all(|r| holds(r, &ns))
+            {
+                drop_fns.push(f);
             }
         }
         for id in &ns.locals {

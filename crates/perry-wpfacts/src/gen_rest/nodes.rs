@@ -4,6 +4,7 @@
 //! flows (`elem_store`, `elem_load`, `callback`, `array_cb`). The match itself
 //! stays in `gen_rest`: routing is one exhaustive table, not a per-group guess.
 use super::*;
+use crate::gen_expr::properties::stores::StoreOwner;
 
 impl<'a> Gen<'a> {
     pub(super) fn typed_array_new(&mut self, fx: &Fx, e: &Expr) -> NodeId {
@@ -52,10 +53,8 @@ impl<'a> Gen<'a> {
                 "typed-array constructor element ToNumber/ToBigInt",
             );
             self.m.cons(v, Cons::ShareBuffer { ta: t });
-            if owner {
-                if let TokKind::Obj(tm, _) = self.m.toks[t as usize] {
-                    self.m.ta_birth_input.insert(tm, v);
-                }
+            if owner && let TokKind::Obj(tm, _) = self.m.toks[t as usize] {
+                self.m.ta_birth_input.insert(tm, v);
             }
         }
         let fa = self.m.field_any(t);
@@ -230,10 +229,9 @@ impl<'a> Gen<'a> {
             return a;
         }
         let name = format!(
-            "{}{}{}#{}",
+            "{}{}#{}",
             crate::model::SY_PREFIX,
             self.mods[mi as usize].path_short(),
-            self.unit_suffix(),
             self.sym_sites.len()
         );
         let a = self.m.atom(&name);
@@ -249,7 +247,7 @@ impl<'a> Gen<'a> {
         fx: &Fx,
         string: &Expr,
         name: &str,
-        operands: &[&Box<Expr>],
+        operands: &[&Expr],
     ) -> NodeId {
         let s = self.expr(fx, string);
         crate::builtins::string_methods::to_prim(&mut self.m, s, "string method receiver ToString");
@@ -364,7 +362,17 @@ impl<'a> Gen<'a> {
     /// Store `v` into every element/entry of what `recv` holds.
     pub(super) fn elem_store(&mut self, fx: &Fx, recv: NodeId, v: NodeId, what: &str) {
         let ek = self.m.elem_key();
-        self.store(fx, recv, ek, v, what.to_string(), None, false);
+        self.store(
+            fx,
+            recv,
+            ek,
+            v,
+            what.to_string(),
+            StoreOwner {
+                owner: None,
+                birth: false,
+            },
+        );
     }
 
     /// The fill push `e` (`push_fills`) of fill `fill`: the element store
@@ -411,7 +419,7 @@ impl<'a> Gen<'a> {
     /// promise, so it runs in the shared cell (rejections; DESIGN SEEDE
     /// section 8), not the caller's region.
     pub(super) fn async_callback(&mut self, cb: NodeId, args: Vec<NodeId>) -> NodeId {
-        let region = std::mem::replace(&mut self.m.gen_region, Some(self.thrown));
+        let region = self.m.gen_region.replace(self.thrown);
         let (call, r) = self.new_call(ThisArg::Undef, args, vec![]);
         self.m.step_calls.insert(call);
         self.m.cons(cb, Cons::Call { call });

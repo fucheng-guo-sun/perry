@@ -47,7 +47,9 @@ pub(crate) mod builtin_proto;
 mod call_entry;
 pub(crate) mod closure_births;
 pub mod codegen;
+pub(crate) mod collection_record;
 pub(crate) mod collectors;
+pub(crate) mod view_record;
 pub use collectors::life_census::enabled as life_census_enabled;
 pub(crate) mod concat_site_cache;
 pub mod debug_info;
@@ -68,18 +70,11 @@ pub(crate) mod gc_call_effects;
 pub mod verify_facts;
 /// DECISIONS 217 switch: `--allow-computed-proto-writes`.
 pub mod proto_guard_flag {
-    /// The environment form of `--allow-computed-proto-writes` (a build-cache
-    /// input: `compile_env`).
-    pub const ENV: &str = "PERRY_ALLOW_COMPUTED_PROTO_WRITES";
-
-    /// The user turned the computed-key `__proto__` assumption off: no
-    /// runtime guard, and the facts keep the Node treatment of a computed or
+    /// `--allow-computed-proto-writes` turned the computed-key `__proto__`
+    /// assumption off: no runtime guard, and the facts keep the Node treatment of a computed or
     /// copied key `"__proto__"`.
     pub fn allowed() -> bool {
-        matches!(
-            std::env::var(ENV).as_deref(),
-            Ok("1") | Ok("on") | Ok("true")
-        )
+        perry_hir::compile_settings::get().allow_computed_proto_writes
     }
 }
 pub use gc_call_effects::GcEffects;
@@ -96,6 +91,7 @@ pub(crate) mod proto_constants;
 pub(crate) mod quiet;
 pub use layout_desc::array_families::assign_birth_layouts;
 pub use layout_families::ProgramLayouts;
+pub use proto_constants::MAX_OTHER_MODULE_CLASSES;
 #[cfg(test)]
 mod app_identity_tests;
 #[cfg(all(test, feature = "llvm-inprocess"))]
@@ -186,6 +182,7 @@ pub mod workers;
 pub use codegen::fresh_class_templates::accessor_needs_evaluation;
 pub use codegen::helpers::body_has_fixed_generator_state;
 pub use codegen::platform_number;
+pub use codegen::thread_refused_variables;
 pub use codegen::{
     AccessorKind, AppMetadata, BirthProto, BirthShape, ClassMethodCall, CompileOptions,
     ConstFnBirth, ConstructorContracts, CtorAbi, DefinedClassShape, DirectAbi, ElisionFacts,
@@ -205,6 +202,7 @@ pub use codegen::{
 };
 // Whether the stacks of a target list the frames of copied loop helpers.
 pub use codegen::copied_frames_named;
+pub use codegen::{JobProgress, phase_lines, with_job_progress};
 
 // The `.next/server/**` predicate the driver and the entry seed share.
 pub use codegen::is_nextjs_runtime_module;

@@ -149,7 +149,12 @@ pub(super) fn log_collection(
         counts.dead_block_bytes,
         memory_suffix(),
     );
-    crate::state::state().shapes.report_dynamic_rows("gc");
+    if let Some(report) = crate::object_value_doors::object_door!(
+        REPORT_SHAPES,
+        crate::object::shapes::report_dynamic_rows
+    ) {
+        report("gc");
+    }
 }
 
 /// wasip1 with `wasm-discard`: the linear memory's size and what the host has
@@ -322,7 +327,6 @@ impl OldYoungEdgeVerifyStats {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_missing_diag(
         &mut self,
         parent: usize,
@@ -842,10 +846,6 @@ pub(super) struct BarrierTraceCounters {
     pub(super) remembered_set_insert_attempts: u64,
     pub(super) new_inserts: u64,
     pub(super) dirty_page_mark_attempts: u64,
-    /// #7187 Phase B: dirty-page mark attempts short-circuited by the
-    /// "already dirty" page cache. Counted INSIDE `dirty_page_mark_attempts`,
-    /// so `attempts - cache_hits` is what still reaches the modbuf.
-    pub(super) dirty_page_cache_hits: u64,
     pub(super) new_dirty_pages: u64,
     pub(super) conservative_parent_span_marks: u64,
     pub(super) unarmed_skips: u64,
@@ -863,7 +863,6 @@ impl BarrierTraceCounters {
             remembered_set_insert_attempts: 0,
             new_inserts: 0,
             dirty_page_mark_attempts: 0,
-            dirty_page_cache_hits: 0,
             new_dirty_pages: 0,
             conservative_parent_span_marks: 0,
             unarmed_skips: 0,
@@ -956,8 +955,6 @@ pub(super) enum AllocatorMaintenanceReason {
     ExplicitOrEmergency,
     /// #9612: the allocator purge is major-only; this cycle was a minor.
     MinorCollection,
-    /// #9612: `PERRY_GC_MALLOC_PURGE=0`.
-    Disabled,
 }
 
 impl AllocatorMaintenanceReason {
@@ -969,7 +966,6 @@ impl AllocatorMaintenanceReason {
             Self::NotSupported => "not_supported",
             Self::ExplicitOrEmergency => "explicit_or_emergency",
             Self::MinorCollection => "minor_collection",
-            Self::Disabled => "disabled",
         }
     }
 }
@@ -1376,7 +1372,6 @@ impl GcCycleTrace {
             "remembered_set_insert_attempts": self.write_barrier.remembered_set_insert_attempts,
             "new_inserts": self.write_barrier.new_inserts,
             "dirty_page_mark_attempts": self.write_barrier.dirty_page_mark_attempts,
-            "dirty_page_cache_hits": self.write_barrier.dirty_page_cache_hits,
             "new_dirty_pages": self.write_barrier.new_dirty_pages,
             "conservative_parent_span_marks": self.write_barrier.conservative_parent_span_marks,
             "unarmed_skips": self.write_barrier.unarmed_skips,

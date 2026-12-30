@@ -63,17 +63,22 @@ mod macos_libs;
 mod mobile_system_libs;
 mod native_features;
 mod pkg_config;
+mod platform;
 mod platform_cmd;
+#[cfg(feature = "target-wasi")]
+mod primitive_program;
 mod sanitizer;
 mod staticlib;
 #[cfg(feature = "target-wasi")]
 pub(super) mod wasi;
+#[cfg(feature = "target-wasi")]
+mod wasm_symbols;
 mod watchos_frameworks;
 mod windows_link;
 mod winui_assets;
 
 use archive_cache::{PreparedArchiveInputs, prepare_well_known_archives};
-pub(super) use build_and_run::build_and_run_link;
+pub(super) use build_and_run::{LinkInvocation, build_and_run_link};
 pub(super) use elf_linker::debug_build_linker;
 use link_cache::prepare_link_cache_status;
 pub(super) use link_cache::{
@@ -81,6 +86,7 @@ pub(super) use link_cache::{
 };
 pub(super) use link_inputs::{LinkInputState, LinkInputs};
 pub(super) use linux_dylib_libs::push_unix_dylib_output;
+pub(crate) use platform::LinkPlatform;
 pub use platform_cmd::select_linker_command;
 pub(super) use staticlib::staticlib_link_args;
 #[cfg(test)]
@@ -562,10 +568,10 @@ fn find_project_root_for(input: &Path) -> Option<PathBuf> {
 /// (the wrapper's `#if canImport(...)` fallback keeps the link valid).
 fn resolve_optional_framework_dir(env_name: &str, args_input: &Path) -> Option<PathBuf> {
     // 1. Explicit env var wins (today's behavior).
-    if let Some(dir) = std::env::var_os(env_name) {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
+    if let Some(dir) = std::env::var_os(env_name)
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
     }
     // 2. Project-relative `perry.toml [google_auth].framework_dir`.
     let project_root = find_project_root_for(args_input)?;

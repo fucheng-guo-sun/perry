@@ -13,6 +13,7 @@
 //! after that expression. Reads out of the heap return no tracked value, which
 //! is sound because every value stored into the heap already reached a sink.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use perry_hir::fx::{FxHashMap, FxHashSet};
@@ -277,6 +278,11 @@ enum Resolved {
     Namespace(usize),
 }
 
+mod declared;
+
+/// Export name to the module and function that answer it.
+type ExportFns = FxHashMap<String, Option<(usize, u32)>>;
+
 struct Build<'a> {
     modules: &'a [(String, &'a Module)],
     /// Per module: import/re-export specifier -> the linked module's index.
@@ -298,6 +304,10 @@ struct Build<'a> {
     sigs: FxHashMap<(usize, u32), Sig>,
     static_sigs: FxHashMap<(usize, String, String), u32>,
     fn_names: Vec<FxHashMap<&'a str, u32>>,
+    /// Per module: export name -> what [`Build::export_function`] answers an
+    /// importer. The answer rests on declarations only, which are all in place
+    /// before the first question.
+    export_fns: RefCell<Vec<ExportFns>>,
     class_names: Vec<FxHashMap<&'a str, u32>>,
     global_names: Vec<FxHashMap<&'a str, u32>>,
     global_ids: Vec<FxHashSet<u32>>,
@@ -311,6 +321,10 @@ struct Build<'a> {
     unresolved_export_modules: BTreeSet<usize>,
     relabel: FxHashMap<Ent, &'static str>,
 }
+
+/// The depth of the first [`Build::export_function`] an import asks. The limit
+/// on the depth is part of the answer, so only this one is remembered.
+const IMPORTER: usize = 1;
 
 const CALL_PROPS: [&str; 3] = ["call", "apply", "bind"];
 
@@ -438,11 +452,10 @@ impl<'a> Build<'a> {
                         None => Resolved::Namespace(target),
                     });
                 }
-                if exported.is_none() {
-                    if let Some(member) = name.strip_prefix(local).and_then(|s| s.strip_prefix('.'))
-                    {
-                        return Some(Resolved::Node(self.export_node(target, member)));
-                    }
+                if exported.is_none()
+                    && let Some(member) = name.strip_prefix(local).and_then(|s| s.strip_prefix('.'))
+                {
+                    return Some(Resolved::Node(self.export_node(target, member)));
                 }
             }
         }
@@ -451,6 +464,20 @@ impl<'a> Build<'a> {
 
     /// The function an exported binding finally names, through re-exports.
     fn export_function(&self, mi: usize, name: &str, depth: usize) -> Option<(usize, u32)> {
+        // Every call site of an import asks this, and a barrel of `export *`
+        // is a search through all of its sources: one search per name.
+        if depth != IMPORTER {
+            return self.find_export_function(mi, name, depth);
+        }
+        if let Some(&found) = self.export_fns.borrow()[mi].get(name) {
+            return found;
+        }
+        let found = self.find_export_function(mi, name, depth);
+        self.export_fns.borrow_mut()[mi].insert(name.to_owned(), found);
+        found
+    }
+
+    fn find_export_function(&self, mi: usize, name: &str, depth: usize) -> Option<(usize, u32)> {
         if depth > 32 {
             return None;
         }
@@ -479,15 +506,13 @@ impl<'a> Build<'a> {
             }
         }
         for e in &m.exports {
-            if let perry_hir::Export::ExportAll { source } = e {
-                if name != "default" {
-                    if let Some(found) = self
-                        .target(mi, source)
-                        .and_then(|t| self.export_function(t, name, depth + 1))
-                    {
-                        return Some(found);
-                    }
-                }
+            if let perry_hir::Export::ExportAll { source } = e
+                && name != "default"
+                && let Some(found) = self
+                    .target(mi, source)
+                    .and_then(|t| self.export_function(t, name, depth + 1))
+            {
+                return Some(found);
             }
         }
         None
@@ -556,19 +581,18 @@ impl<'a> Build<'a> {
                 if let Some(e) = init {
                     // The CommonJS wrapper (cjs_wrap): the factory's text is
                     // the whole module; label it for the report.
-                    if name == "__perry_cjs_factory" {
-                        if let Expr::Closure { func_id, .. } = e {
-                            self.relabel
-                                .insert(Ent::Func(cx.mi, *func_id), "cjs-factory");
-                        }
+                    if name == "__perry_cjs_factory"
+                        && let Expr::Closure { func_id, .. } = e
+                    {
+                        self.relabel
+                            .insert(Ent::Func(cx.mi, *func_id), "cjs-factory");
                     }
-                    if name == "_cjs" {
-                        if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e {
-                            if let Expr::Closure { func_id, .. } = callee.as_ref() {
-                                self.relabel
-                                    .insert(Ent::Func(cx.mi, *func_id), "cjs-wrapper");
-                            }
-                        }
+                    if name == "_cjs"
+                        && let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e
+                        && let Expr::Closure { func_id, .. } = callee.as_ref()
+                    {
+                        self.relabel
+                            .insert(Ent::Func(cx.mi, *func_id), "cjs-wrapper");
                     }
                     let v = self.expr(cx, e);
                     let l = self.local(cx.mi, *id);
@@ -794,11 +818,11 @@ impl<'a> Build<'a> {
                     }
                     return vec![];
                 }
-                if let Some((tm, fid)) = self.import_function(cx.mi, name, 0) {
-                    if let Some(sig) = self.sigs.get(&(tm, fid)).cloned() {
-                        self.direct_args(cx, tm, &sig, args);
-                        return vec![self.node(Key::Ret(tm, fid))];
-                    }
+                if let Some((tm, fid)) = self.import_function(cx.mi, name, 0)
+                    && let Some(sig) = self.sigs.get(&(tm, fid)).cloned()
+                {
+                    self.direct_args(cx, tm, &sig, args);
+                    return vec![self.node(Key::Ret(tm, fid))];
                 }
                 // A namespace callee (`ns()`) is a TypeError, not an
                 // observation; an unresolved extern is untracked code.
@@ -1309,12 +1333,14 @@ impl<'a> Build<'a> {
                     let v = self.expr(cx, o);
                     self.sink_vals(&v, Reason::IndirectCallArg, "import-options");
                 }
-                if deferred_error.is_none() {
+                if deferred_error.is_none() || !paths.is_empty() {
                     let targets: Vec<Option<usize>> =
                         paths.iter().map(|p| self.target(mi, p)).collect();
                     // A bare specifier the resolver did not link (`http`,
                     // `node:fs`) names a builtin, not a compiled module.
-                    let file_like = |p: &str| p.starts_with('/') || p.starts_with('.');
+                    let file_like = |p: &str| {
+                        std::path::Path::new(p).is_absolute() || p.starts_with(['/', '.'])
+                    };
                     let unknown_file = paths
                         .iter()
                         .zip(&targets)
@@ -1530,10 +1556,10 @@ fn builtin_reason(name: &str, e: &Expr) -> Reason {
     if name == "WorkerNew" {
         return Reason::Worker;
     }
-    if let Expr::NativeMethodCall { module, .. } = e {
-        if module == "perry/thread" || module == "worker_threads" || module.contains("thread") {
-            return Reason::Worker;
-        }
+    if let Expr::NativeMethodCall { module, .. } = e
+        && (module == "perry/thread" || module == "worker_threads" || module.contains("thread"))
+    {
+        return Reason::Worker;
     }
     if name.starts_with("WithSet") {
         return Reason::With;
@@ -1608,79 +1634,7 @@ impl Need {
         library: bool,
         dynamic: &perry_hir::dynamic_code::DynamicCodeReach,
     ) -> Self {
-        let paths: FxHashMap<&str, usize> = modules
-            .iter()
-            .enumerate()
-            .map(|(i, (p, _))| (p.as_str(), i))
-            .collect();
-        let mut module_links: Vec<FxHashMap<&str, usize>> =
-            vec![FxHashMap::default(); modules.len()];
-        for ((importer, source), target) in links {
-            if let (Some(&mi), Some(&ti)) =
-                (paths.get(importer.as_str()), paths.get(target.as_str()))
-            {
-                module_links[mi].insert(source.as_str(), ti);
-            }
-        }
-        let mut b = Build {
-            modules,
-            links: module_links,
-            paths,
-            keys: FxHashMap::default(),
-            edges: Vec::new(),
-            sinks: Vec::new(),
-            sink_ids: vec![FxHashMap::default(); REASONS.len()],
-            export_names: Vec::new(),
-            export_ids: vec![FxHashMap::default(); modules.len()],
-            module_exports: vec![Vec::new(); modules.len()],
-            entities: Vec::new(),
-            ent_index: FxHashMap::default(),
-            valued: FxHashSet::default(),
-            sigs: FxHashMap::default(),
-            static_sigs: FxHashMap::default(),
-            fn_names: vec![FxHashMap::default(); modules.len()],
-            class_names: vec![FxHashMap::default(); modules.len()],
-            global_names: vec![FxHashMap::default(); modules.len()],
-            global_ids: vec![FxHashSet::default(); modules.len()],
-            init_locals: vec![FxHashMap::default(); modules.len()],
-            namespaces_materialized: BTreeSet::new(),
-            user_call_props: modules.iter().any(|(_, m)| defines_call_props(m)),
-            has_instance_hook: modules.iter().any(|(_, m)| module_has_instance_hook(m)),
-            edge_count: 0,
-            notes: BTreeMap::new(),
-            samples: Vec::new(),
-            unresolved_export_modules: BTreeSet::new(),
-            relabel: FxHashMap::default(),
-        };
-        // Pre-pass: names, signatures and entities of declarations.
-        for (mi, (_, m)) in modules.iter().enumerate() {
-            for f in &m.functions {
-                b.fn_names[mi].insert(f.name.as_str(), f.id);
-                b.sigs.insert((mi, f.id), Build::sig_of(&f.params));
-                b.entity(Ent::Func(mi, f.id), f.name.clone(), "function");
-            }
-            for c in &m.classes {
-                b.class_names[mi].insert(c.name.as_str(), c.id);
-                for a in &c.aliases {
-                    b.class_names[mi].insert(a.as_str(), c.id);
-                }
-                b.entity(Ent::Class(mi, c.id), format!("class {}", c.name), "class");
-                for f in &c.static_methods {
-                    b.sigs.insert((mi, f.id), Build::sig_of(&f.params));
-                    b.static_sigs
-                        .insert((mi, c.name.clone(), f.name.clone()), f.id);
-                }
-            }
-            for g in &m.globals {
-                b.global_names[mi].insert(g.name.as_str(), g.id);
-                b.global_ids[mi].insert(g.id);
-            }
-            for s in &m.init {
-                if let Stmt::Let { id, name, .. } = s {
-                    b.init_locals[mi].insert(name.as_str(), *id);
-                }
-            }
-        }
+        let mut b = Build::declared(modules, links);
         // Bodies.
         for (mi, (path, m)) in modules.iter().enumerate() {
             let cx = Cx {
@@ -1809,21 +1763,21 @@ impl Need {
             let before = b.export_names.len();
             for (mi, (_, m)) in modules.iter().enumerate() {
                 for e in &m.exports {
-                    if let perry_hir::Export::ExportAll { source } = e {
-                        if let Some(t) = b.target(mi, source) {
-                            let names: Vec<String> = b.module_exports[t]
-                                .iter()
-                                .map(|&id| &b.export_names[id as usize].1)
-                                .filter(|n| *n != "default")
-                                .cloned()
-                                .collect();
-                            for n in names {
-                                let explicit = b.export_ids[mi].contains_key(n.as_str());
-                                let from = b.export_node(t, &n);
-                                let x = b.export_node(mi, &n);
-                                if !explicit {
-                                    b.edge(from, x);
-                                }
+                    if let perry_hir::Export::ExportAll { source } = e
+                        && let Some(t) = b.target(mi, source)
+                    {
+                        let names: Vec<String> = b.module_exports[t]
+                            .iter()
+                            .map(|&id| &b.export_names[id as usize].1)
+                            .filter(|n| *n != "default")
+                            .cloned()
+                            .collect();
+                        for n in names {
+                            let explicit = b.export_ids[mi].contains_key(n.as_str());
+                            let from = b.export_node(t, &n);
+                            let x = b.export_node(mi, &n);
+                            if !explicit {
+                                b.edge(from, x);
                             }
                         }
                     }

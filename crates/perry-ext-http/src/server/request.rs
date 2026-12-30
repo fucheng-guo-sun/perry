@@ -780,21 +780,23 @@ pub extern "C" fn js_node_http_im_resume_self(handle: i64) -> i64 {
     handle
 }
 
-/// `message.destroy([error])`: destroy a request handle, or the transport
-/// behind an accepted socket. Returns the message.
+/// `message.destroy([error[, callback]])`: destroy a request handle, or the
+/// transport behind an accepted socket. Returns the message.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_node_http_im_destroy(handle: i64, error: f64) -> f64 {
-    if let Some(message) = crate::server::request_payload::call(handle, b"destroy", &[error]) {
+pub extern "C" fn js_node_http_im_destroy(handle: i64, error: f64, callback: f64) -> f64 {
+    let args = [error, callback];
+    if let Some(message) = crate::server::request_payload::call(handle, b"destroy", &args) {
         return message;
     }
     if crate::client_surface::js_http_is_incoming_message(handle) != 0 {
         let error = perry_ffi::JsValue::from_bits(error.to_bits());
         let error = (!error.is_undefined() && !error.is_null()).then(|| error.to_abi());
         // SAFETY: `handle` is a live client IncomingMessage (checked above).
-        return unsafe { crate::client_incoming_read::destroy(handle, error) };
+        return unsafe { crate::client_incoming_read::destroy(handle, error, callback) };
     }
     if message(handle).is_some_and(|im| im.http2_compat) {
-        destroy_compat(handle, None);
+        let error = Some(error).filter(|error| super::http2_server::server_stream::truthy(*error));
+        destroy_compat(handle, error, callback);
         return handle_to_pointer_f64(handle);
     }
     let message = handle_to_pointer_f64(handle);
@@ -1280,10 +1282,10 @@ fn read(handle: i64, size: f64) -> f64 {
             next_tick(handle, arrive);
         }
         // Its `'data'` listener starts the stream.
-        if let Some(source) = source_of(im) {
-            if message(source).is_some_and(|im| im.flowing != Some(false)) {
-                js_node_http_im_resume(source);
-            }
+        if let Some(source) = source_of(im)
+            && message(source).is_some_and(|im| im.flowing != Some(false))
+        {
+            js_node_http_im_resume(source);
         }
     }
     if size != 0.0 {
@@ -1363,8 +1365,12 @@ fn draw(handle: i64) {
     let source = message(handle).filter(short).and_then(source_of);
     let stopped = |source: &i64| message(*source).is_some_and(|im| im.flowing == Some(false));
     if let Some(source) = source.filter(stopped) {
-        next_tick(source, |source| js_node_http_im_resume(source));
+        next_tick(source, resume_source);
     }
+}
+
+fn resume_source(source: i64) {
+    js_node_http_im_resume(source);
 }
 
 /// What an iterator reads next. The body is here as a whole, so this cuts it
@@ -1389,12 +1395,14 @@ pub(crate) fn read_to_end(handle: i64) -> bool {
 }
 
 /// Node's `Readable.destroy()` of a compat request. Its stream goes on.
-pub(crate) fn destroy_compat(handle: i64, error: Option<f64>) {
+pub(crate) fn destroy_compat(handle: i64, error: Option<f64>, callback: f64) {
+    let given = error.unwrap_or(f64::from_bits(crate::server::types::TAG_UNDEFINED));
     let Some(im) = message_mut(handle).filter(|im| !im.destroyed) else {
-        return;
+        return perry_ffi::call_destroy_callback(callback, true, given);
     };
     im.destroyed = true;
     im.error = error.unwrap_or(im.error);
+    perry_ffi::call_destroy_callback(callback, false, given);
     next_tick(handle, |handle| {
         let Some(im) = message_mut(handle) else {
             return;
@@ -1529,12 +1537,13 @@ pub(crate) fn catch_up(copy: i64, request: i64) {
         return;
     };
     let (came, taken, ended) = (im.waiting.clone(), im.arrived, im.ended);
-    if came.is_empty() && taken {
-        if let Some(copy) = message_mut(copy) {
-            copy.body_bytes = Vec::new();
-            copy.arrived = true;
-            (copy.ended, copy.end_emitted, copy.complete) = (ended, ended, ended);
-        }
+    if came.is_empty()
+        && taken
+        && let Some(copy) = message_mut(copy)
+    {
+        copy.body_bytes = Vec::new();
+        copy.arrived = true;
+        (copy.ended, copy.end_emitted, copy.complete) = (ended, ended, ended);
     }
     for arrive in came {
         next_tick(copy, arrive);
@@ -2197,9 +2206,9 @@ mod add_header_line_tests {
         standalone_fixture();
         let undefined = f64::from_bits(crate::server::types::TAG_UNDEFINED);
         let handle = js_node_http_incoming_message_standalone_new(undefined);
-        js_node_http_im_destroy(handle, undefined);
+        js_node_http_im_destroy(handle, undefined, undefined);
         assert_eq!(js_node_http_im_destroyed(handle), 1);
-        js_node_http_im_destroy(handle, undefined);
+        js_node_http_im_destroy(handle, undefined, undefined);
         assert_eq!(js_node_http_im_destroyed(handle), 1);
     }
 }

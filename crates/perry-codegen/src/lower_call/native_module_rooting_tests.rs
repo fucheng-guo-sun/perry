@@ -78,7 +78,7 @@ fn native_module_first_argument_is_rooted_across_allocating_second_argument() {
         Expr::Object(vec![("handler".to_string(), Expr::Number(1.0))]),
     ]);
     let ir = build_function_ir(&module_ir);
-    let options_raw = first_call_result(&ir, "js_object_alloc_with_shape")
+    let options_raw = first_call_result(ir, "js_object_alloc_with_shape")
         .unwrap_or_else(|| panic!("the options argument must allocate:\n{ir}"));
     let options = ir
         .lines()
@@ -91,7 +91,7 @@ fn native_module_first_argument_is_rooted_across_allocating_second_argument() {
         .unwrap_or_else(|| panic!("the options allocation must be NaN-boxed:\n{ir}"));
 
     assert_rooted_across(
-        &ir,
+        ir,
         &options,
         "js_node_https_create_server",
         "native-module options argument",
@@ -105,6 +105,8 @@ fn native_module_first_argument_is_rooted_across_allocating_second_argument() {
 fn a_zero_argument_call_of_a_member_never_read_here_invokes_it() {
     for (module, class, method) in [
         ("buffer", Some("Blob"), "text"),
+        ("buffer", Some("Blob"), "arrayBuffer"),
+        ("buffer", Some("File"), "text"),
         ("buffer", None, "text"),
         ("better-sqlite3", Some("Statement"), "pluck"),
         ("crypto", Some("X509Certificate"), "toLegacyObject"),

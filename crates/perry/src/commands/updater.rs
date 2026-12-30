@@ -1,4 +1,4 @@
-//! `perry updater` subcommands — sign-side tooling for `@perry/updater`.
+//! `perry updater` subcommands — sign-side tooling for `perry/updater`.
 //!
 //! Closes the loop on issue #229 (v0.5.391 shipped the verify-side
 //! `perry_updater_verify_signature_v2`; this is the matching sign-side
@@ -20,18 +20,14 @@
 //! baked into your app at build time via `bundledPublicKey` on
 //! `UpdaterOptions`.
 //!
-//! v1 (digest-only) signing is intentionally not exposed here. Existing
-//! v1 manifests stay valid for verify-side compatibility, but new
-//! deployments should use v2 from day one — the verify-side at
-//! `crates/perry-updater/src/core.rs::perry_updater_verify_signature_v2`
-//! rejects empty version strings up-front to keep the v1/v2 payload
-//! spaces fully disjoint, so a v2-aware client can't be tricked into
-//! accepting a v1 signature even when an attacker controls the manifest.
+//! `checkForUpdate` accepts only manifests of version 2, so nothing here signs
+//! for version 1. `perry_updater_verify_signature_v2` rejects an empty version,
+//! which would make both signatures the same.
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use ed25519_dalek::{SECRET_KEY_LENGTH, Signer as _, SigningKey, VerifyingKey};
-use perry_base64::Engine as _;
+use perry_codec::base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -44,142 +40,117 @@ pub struct UpdaterArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum UpdaterCommand {
-    /// Generate a fresh Ed25519 keypair for signing release manifests.
-    ///
-    /// Output: JSON with base64-encoded `public_key` and `secret_key`.
-    /// Save the secret key to a file with mode 0600 (or equivalent) and
-    /// never commit it. The public key gets baked into your app via
-    /// `UpdaterOptions.bundledPublicKey`.
+    /// Create a pair of signing keys
     Keygen(KeygenArgs),
 
-    /// Sign a binary for a v2 manifest entry.
-    ///
-    /// Computes `Ed25519(sha256(binary) || version_utf8)` and emits a JSON
-    /// object containing the manifest fields you need: `sha256`,
-    /// `signature`, `size`. Pipe through `jq` to compose the final
-    /// manifest.
+    /// Sign a program for an update
     Sign(SignArgs),
 
-    /// Verify a v2 signature against a binary + version (sanity check).
-    ///
-    /// Same logic the runtime `perry_updater_verify_signature_v2` runs.
-    /// Use this in CI before uploading the manifest to catch
-    /// version-mismatch / wrong-key / corrupted-binary issues early.
+    /// Check the signature of a program
     Verify(VerifyArgs),
 
-    /// Sign the authenticated manifest consumed by `perry update`.
+    /// Sign a release of Perry itself
     SignCliManifest(SignCliManifestArgs),
 
-    /// Sign the authenticated manifest consumed by `perry target add` (and
-    /// the compile-time ext fetch).
-    ///
-    /// Same key as `sign-cli-manifest`, its own signing domain: the result
-    /// can never pass as a CLI update manifest.
+    /// Sign a library package of Perry itself
     SignTargetManifest(SignTargetManifestArgs),
 }
 
 #[derive(Debug, clap::Args)]
 pub struct KeygenArgs {
-    /// Optional path to write the keypair JSON. If omitted, prints to stdout.
-    #[arg(short, long)]
+    /// File for the keys (default: print them)
+    #[arg(short, long, value_name = "FILE")]
     pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct SignArgs {
-    /// Path to the binary to sign.
-    #[arg(short, long)]
+    /// Program to sign
+    #[arg(short, long, value_name = "FILE")]
     pub binary: PathBuf,
 
-    /// Version string to bind into the signature. MUST match the
-    /// `version` field of the manifest entry that will reference this
-    /// signature.
+    /// Version of the update, as written in its manifest
     #[arg(short, long)]
     pub version: String,
 
-    /// Path to the secret-key file. Reads the JSON keypair produced by
-    /// `keygen` and uses the `secret_key` field. As an alternative,
-    /// pass a base64-encoded 32-byte seed via `--secret-key-b64`.
-    #[arg(short = 'k', long)]
+    /// File that perry updater keygen wrote
+    #[arg(short = 'k', long, value_name = "FILE")]
     pub secret_key: Option<PathBuf>,
 
-    /// Inline base64-encoded 32-byte secret key seed (alternative to
-    /// `--secret-key`). Useful for CI where the secret comes from a
-    /// repository secret.
-    #[arg(long, conflicts_with = "secret_key")]
+    /// The secret key itself, as base64
+    #[arg(long, conflicts_with = "secret_key", value_name = "KEY")]
     pub secret_key_b64: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct SignCliManifestArgs {
-    /// Release archive to hash and describe.
-    #[arg(long)]
+    /// Release archive to sign
+    #[arg(long, value_name = "FILE")]
     pub artifact: PathBuf,
-    /// Exact release artifact filename (for example `perry-linux-x86_64.tar.gz`).
+    /// File name of the release archive
     #[arg(long)]
     pub platform: String,
-    /// HTTPS URL from which the artifact will be downloaded.
+    /// Address the archive is downloaded from
     #[arg(long)]
     pub url: String,
-    /// Version bound into the signed manifest.
-    #[arg(long = "release-version")]
+    /// Version of the release
+    #[arg(long = "release-version", value_name = "VERSION")]
     pub release_version: String,
-    /// Stable identifier for the trusted public key; used for key rotation.
-    #[arg(long)]
+    /// Name of the public key
+    #[arg(long, value_name = "ID")]
     pub key_id: String,
-    /// Base64-encoded 32-byte secret-key seed from protected release CI.
-    #[arg(long)]
+    /// Secret key, as base64
+    #[arg(long, value_name = "KEY")]
     pub secret_key_b64: String,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct SignTargetManifestArgs {
-    /// The package tarball (`perry-target-<triple>-<version>.tgz`, or
-    /// `perry-ext-...` with `--ext`), byte-identical to the npm tarball.
-    #[arg(long)]
+    /// Package to sign (.tgz)
+    #[arg(long, value_name = "FILE")]
     pub artifact: PathBuf,
-    /// The tarball is the triple's ext package (`@perryts/perry-ext-<triple>`).
+    /// The package holds native extensions
     #[arg(long)]
     pub ext: bool,
-    /// Sign a UI package.
+    /// The package holds UI libraries
     #[arg(long, conflicts_with_all = ["ext", "wasm_host"])]
     pub ui: bool,
-    /// Sign a WebAssembly host package.
+    /// The package holds the WebAssembly library
     #[arg(long, conflicts_with_all = ["ext", "ui"])]
     pub wasm_host: bool,
-    /// The Rust triple the package holds libraries for.
+    /// Rust target of the package
     #[arg(long)]
     pub triple: String,
-    /// HTTPS URL from which the tarball will be downloaded.
+    /// Address the package is downloaded from
     #[arg(long)]
     pub url: String,
-    /// The perry version the package belongs to.
-    #[arg(long = "release-version")]
+    /// Version of Perry the package is for
+    #[arg(long = "release-version", value_name = "VERSION")]
     pub release_version: String,
-    /// Stable identifier for the trusted public key; used for key rotation.
-    #[arg(long)]
+    /// Name of the public key
+    #[arg(long, value_name = "ID")]
     pub key_id: String,
-    /// Base64-encoded 32-byte secret-key seed from protected release CI.
-    #[arg(long)]
+    /// Secret key, as base64
+    #[arg(long, value_name = "KEY")]
     pub secret_key_b64: String,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct VerifyArgs {
-    /// Path to the binary to verify.
-    #[arg(short, long)]
+    /// Program to check
+    #[arg(short, long, value_name = "FILE")]
     pub binary: PathBuf,
 
-    /// Version string the signature was produced over.
+    /// Version that was signed
     #[arg(short, long)]
     pub version: String,
 
-    /// Base64-encoded 64-byte Ed25519 signature.
+    /// Signature, as base64
     #[arg(short, long)]
     pub signature: String,
 
-    /// Base64-encoded 32-byte Ed25519 public key.
-    #[arg(short = 'k', long)]
+    /// Public key, as base64
+    #[arg(short = 'k', long, value_name = "KEY")]
     pub pubkey: String,
 }
 
@@ -210,8 +181,10 @@ fn run_keygen(args: KeygenArgs) -> Result<()> {
     let verifying = signing.verifying_key();
 
     let kp = KeypairJson {
-        public_key: perry_base64::engine::general_purpose::STANDARD.encode(verifying.to_bytes()),
-        secret_key: perry_base64::engine::general_purpose::STANDARD.encode(signing.to_bytes()),
+        public_key: perry_codec::base64::engine::general_purpose::STANDARD
+            .encode(verifying.to_bytes()),
+        secret_key: perry_codec::base64::engine::general_purpose::STANDARD
+            .encode(signing.to_bytes()),
     };
     let json = serde_json::to_string_pretty(&kp)?;
 
@@ -267,7 +240,7 @@ fn run_sign(args: SignArgs) -> Result<()> {
         (Some(_), Some(_)) => unreachable!("clap conflicts_with"),
     };
 
-    let secret_bytes = perry_base64::engine::general_purpose::STANDARD
+    let secret_bytes = perry_codec::base64::engine::general_purpose::STANDARD
         .decode(secret_b64.trim())
         .context("secret_key is not valid base64")?;
     if secret_bytes.len() != SECRET_KEY_LENGTH {
@@ -294,9 +267,9 @@ fn run_sign(args: SignArgs) -> Result<()> {
         "schemaVersion": 2,
         "version": args.version,
         "size": size,
-        "sha256": perry_hex::encode(digest),
-        "signature": perry_base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
-        "publicKey": perry_base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes()),
+        "sha256": perry_codec::hex::encode(digest),
+        "signature": perry_codec::base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+        "publicKey": perry_codec::base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes()),
     });
     println!("{}", serde_json::to_string_pretty(&envelope)?);
     Ok(())
@@ -308,7 +281,7 @@ fn manifest_signing_inputs(
     url: &str,
     secret_key_b64: &str,
     artifact: &std::path::Path,
-) -> Result<(SigningKey, perry_update_manifest::CliUpdateArtifact)> {
+) -> Result<(SigningKey, crate::update_manifest::CliUpdateArtifact)> {
     let parsed = url::Url::parse(url).context("invalid artifact URL")?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
@@ -317,7 +290,8 @@ fn manifest_signing_inputs(
     {
         bail!("artifact URL must be an absolute HTTPS URL without credentials");
     }
-    let bytes = perry_base64::engine::general_purpose::STANDARD.decode(secret_key_b64.trim())?;
+    let bytes =
+        perry_codec::base64::engine::general_purpose::STANDARD.decode(secret_key_b64.trim())?;
     let seed: [u8; SECRET_KEY_LENGTH] = bytes.try_into().map_err(|v: Vec<u8>| {
         anyhow::anyhow!(
             "secret key must decode to {} bytes (got {})",
@@ -333,10 +307,10 @@ fn manifest_signing_inputs(
         .to_string();
     Ok((
         SigningKey::from_bytes(&seed),
-        perry_update_manifest::CliUpdateArtifact {
+        crate::update_manifest::CliUpdateArtifact {
             name,
             url: url.to_string(),
-            sha256: perry_hex::encode(digest),
+            sha256: perry_codec::hex::encode(digest),
             size,
         },
     ))
@@ -361,7 +335,7 @@ fn run_sign_target_manifest(args: SignTargetManifestArgs) -> Result<()> {
     if artifact.name != expected {
         bail!("artifact filename must be {expected} to prevent package confusion");
     }
-    let mut manifest = perry_update_manifest::TargetPackageManifest {
+    let mut manifest = crate::update_manifest::TargetPackageManifest {
         schema_version: 1,
         key_id: args.key_id,
         version: args.release_version,
@@ -369,7 +343,7 @@ fn run_sign_target_manifest(args: SignTargetManifestArgs) -> Result<()> {
         artifact,
         signature: String::new(),
     };
-    perry_update_manifest::sign_target_manifest(&mut manifest, &signing)?;
+    crate::update_manifest::sign_target_manifest(&mut manifest, &signing)?;
     println!("{}", serde_json::to_string_pretty(&manifest)?);
     Ok(())
 }
@@ -383,7 +357,7 @@ fn run_sign_cli_manifest(args: SignCliManifestArgs) -> Result<()> {
     if artifact.name != args.platform {
         bail!("artifact filename must equal --platform to prevent platform confusion");
     }
-    let mut manifest = perry_update_manifest::CliUpdateManifest {
+    let mut manifest = crate::update_manifest::CliUpdateManifest {
         schema_version: 1,
         key_id: args.key_id,
         version: args.release_version,
@@ -391,7 +365,7 @@ fn run_sign_cli_manifest(args: SignCliManifestArgs) -> Result<()> {
         artifact,
         signature: String::new(),
     };
-    perry_update_manifest::sign_cli_manifest(&mut manifest, &signing)?;
+    crate::update_manifest::sign_cli_manifest(&mut manifest, &signing)?;
     println!("{}", serde_json::to_string_pretty(&manifest)?);
     Ok(())
 }
@@ -401,7 +375,7 @@ fn run_verify(args: VerifyArgs) -> Result<()> {
         bail!("version must be non-empty");
     }
 
-    let sig_bytes = perry_base64::engine::general_purpose::STANDARD
+    let sig_bytes = perry_codec::base64::engine::general_purpose::STANDARD
         .decode(args.signature.trim())
         .context("signature is not valid base64")?;
     if sig_bytes.len() != 64 {
@@ -414,7 +388,7 @@ fn run_verify(args: VerifyArgs) -> Result<()> {
     sig_arr.copy_from_slice(&sig_bytes);
     let signature = ed25519_dalek::Signature::from_bytes(&sig_arr);
 
-    let pk_bytes = perry_base64::engine::general_purpose::STANDARD
+    let pk_bytes = perry_codec::base64::engine::general_purpose::STANDARD
         .decode(args.pubkey.trim())
         .context("pubkey is not valid base64")?;
     if pk_bytes.len() != 32 {
@@ -483,7 +457,7 @@ mod tests {
         let kp_raw = std::fs::read_to_string(&kp_path).unwrap();
         let kp: KeypairJson = serde_json::from_str(&kp_raw).unwrap();
         assert_eq!(
-            perry_base64::engine::general_purpose::STANDARD
+            perry_codec::base64::engine::general_purpose::STANDARD
                 .decode(&kp.secret_key)
                 .unwrap()
                 .len(),
@@ -500,7 +474,7 @@ mod tests {
         f.write_all(b"sign-me").unwrap();
         drop(f);
 
-        let secret_bytes = perry_base64::engine::general_purpose::STANDARD
+        let secret_bytes = perry_codec::base64::engine::general_purpose::STANDARD
             .decode(&kp.secret_key)
             .unwrap();
         let mut seed = [0u8; 32];
@@ -516,7 +490,8 @@ mod tests {
         run_verify(VerifyArgs {
             binary: bin_path.clone(),
             version: "1.2.3".into(),
-            signature: perry_base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+            signature: perry_codec::base64::engine::general_purpose::STANDARD
+                .encode(signature.to_bytes()),
             pubkey: kp.public_key.clone(),
         })
         .unwrap();
@@ -525,7 +500,8 @@ mod tests {
         let bad = run_verify(VerifyArgs {
             binary: bin_path.clone(),
             version: "9.9.9".into(),
-            signature: perry_base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+            signature: perry_codec::base64::engine::general_purpose::STANDARD
+                .encode(signature.to_bytes()),
             pubkey: kp.public_key.clone(),
         });
         assert!(bad.is_err());
@@ -548,7 +524,9 @@ mod tests {
             binary: bin_path,
             version: String::new(),
             secret_key: None,
-            secret_key_b64: Some(perry_base64::engine::general_purpose::STANDARD.encode([7u8; 32])),
+            secret_key_b64: Some(
+                perry_codec::base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+            ),
         });
         assert!(r.is_err());
         let _ = std::fs::remove_dir_all(&dir);

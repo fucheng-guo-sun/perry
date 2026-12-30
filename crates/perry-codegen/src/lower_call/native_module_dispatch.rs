@@ -2,6 +2,7 @@
 //! `lower_native_module_dispatch` driver that emits a call into a
 //! native-stdlib runtime symbol from a `NativeModSig` row.
 
+use crate::expr::record_value::ValueRecord;
 use anyhow::Result;
 use perry_hir::Expr;
 use perry_hir::folded_call::{NativeRowMember, NativeRowReceiver};
@@ -187,7 +188,7 @@ pub fn lower_native_module_dispatch(
             }
             let lowered = rooted_args[i].clone();
             match kind {
-                NativeArgKind::F64 => {
+                NativeArgKind::F64 | NativeArgKind::F64OrHole => {
                     llvm_args.push((DOUBLE, lowered));
                     arg_types.push(DOUBLE);
                 }
@@ -203,9 +204,16 @@ pub fn lower_native_module_dispatch(
                     arg_types.push(I64);
                 }
                 NativeArgKind::PtrI64 => {
+                    // A value of another type is passed as a missing one.
                     let blk = ctx.block();
-                    let handle = unbox_to_i64(blk, &lowered);
-                    llvm_args.push((I64, handle));
+                    let bits = blk.bitcast_double_to_i64(&lowered);
+                    let tag = blk.lshr(I64, &bits, "48");
+                    let object = blk.icmp_eq(I64, &tag, crate::nanbox::POINTER_TAG_TOP16_I64);
+                    let handle = blk.icmp_eq(I64, &tag, crate::nanbox::HANDLE_TAG_TOP16_I64);
+                    let is_reference = blk.or(crate::types::I1, &object, &handle);
+                    let address = blk.and(I64, &bits, crate::nanbox::POINTER_MASK_I64);
+                    let checked = blk.select(crate::types::I1, &is_reference, I64, &address, "0");
+                    llvm_args.push((I64, checked));
                     arg_types.push(I64);
                 }
                 NativeArgKind::JsvalI64 => {
@@ -221,13 +229,18 @@ pub fn lower_native_module_dispatch(
             i += 1;
         }
         // If fewer args than sig expects, pad with undefined / 0 / empty-array.
-        for j in i..sig.args.len() {
-            match sig.args[j] {
+        for kind in sig.args.iter().skip(i) {
+            match kind {
                 NativeArgKind::F64 => {
                     llvm_args.push((
                         DOUBLE,
                         double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)),
                     ));
+                    arg_types.push(DOUBLE);
+                }
+                NativeArgKind::F64OrHole => {
+                    let hole = double_literal(f64::from_bits(crate::nanbox::TAG_HOLE));
+                    llvm_args.push((DOUBLE, hole));
                     arg_types.push(DOUBLE);
                 }
                 NativeArgKind::StrPtr | NativeArgKind::PtrI64 => {
@@ -265,6 +278,23 @@ pub fn lower_native_module_dispatch(
             sig.runtime,
             "js_thread_spawn" | "js_thread_parallel_map" | "js_thread_parallel_filter"
         );
+        if thread_launch
+            && crate::codegen::thread_guard::enabled(
+                ctx.program_has_thread_agents,
+                ctx.target_triple,
+            )
+        {
+            use crate::codegen::thread_guard::{program_walker, walker};
+            let program = program_walker(ctx.strings.thread_literal_callback_prefix());
+            let module = walker(ctx.strings.module_prefix());
+            let address = |f: &str| format!("ptrtoint (ptr @{f} to i64)");
+            let args = [(I64, address(&program)), (I64, address(&module))];
+            for f in [program, module] {
+                ctx.pending_declares.push((f, crate::types::VOID, vec![]));
+            }
+            let args = args.each_ref().map(|(ty, value)| (*ty, value.as_str()));
+            ctx.block().call_void("js_thread_agent_slots", &args);
+        }
         let runtime = if thread_launch {
             let prepare = format!(
                 "__perry_prepare_thread_strings_{}",
@@ -337,12 +367,14 @@ pub fn lower_native_module_dispatch(
                     None,
                     "native_module.raw_handle",
                     &lowered,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec![format!("runtime={}", sig.runtime)],
+                    ValueRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        materialization_reason: None,
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec![format!("runtime={}", sig.runtime)],
+                    },
                 );
                 Ok(materialize_native_handle_to_js_value(
                     ctx,
@@ -359,12 +391,14 @@ pub fn lower_native_module_dispatch(
                     None,
                     "native_module.raw_promise",
                     &lowered,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec![format!("runtime={}", sig.runtime)],
+                    ValueRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        materialization_reason: None,
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec![format!("runtime={}", sig.runtime)],
+                    },
                 );
                 Ok(materialize_promise_boundary_to_js_value(
                     ctx,

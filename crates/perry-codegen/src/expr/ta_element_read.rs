@@ -219,7 +219,7 @@ pub(crate) fn prepare_loop_accesses(ctx: &mut FnCtx<'_>, body: &[perry_hir::Stmt
         }
         let Some(kind) = receiver_kind(ctx, &Expr::LocalGet(id)).or_else(|| {
             (!ctx.reassigned_locals.contains(&id)
-                && !ctx.receiver_descriptors.contains_buffer_view(&id)
+                && !ctx.receiver_descriptors.contains_buffer_view(id)
                 && super::u8_buffer_read::u8_inline_read_enabled()
                 && declared.get(&id).is_some_and(byte_type))
             .then_some(1)
@@ -359,12 +359,11 @@ pub(crate) fn try_lower_want(
     // R-TA-SITE-DECL: the facts prove every receiver value of this site an
     // owner of one kind: the single proven path (no hoisted twin, no owner
     // test) replaces this declaration-selected tier.
-    if super::typed_element::taken_site_kind(ctx, element_offset).is_some() {
-        if let Some(read) =
+    if super::typed_element::taken_site_kind(ctx, element_offset).is_some()
+        && let Some(read) =
             super::typed_element::try_lower_read_want(ctx, object, index, element_offset, want)?
-        {
-            return Ok(Some(read));
-        }
+    {
+        return Ok(Some(read));
     }
     let Some(kind) = receiver_kind(ctx, object) else {
         return Ok(None);
@@ -396,9 +395,11 @@ pub(crate) fn try_lower_want(
             &values[1],
             kind,
             proof.as_ref(),
-            want,
-            integer_index,
-            number_key,
+            GetMode {
+                want,
+                integer_index,
+                number_key,
+            },
         )))
     })
 }
@@ -412,7 +413,19 @@ pub(crate) fn try_lower_want(
 /// Symbol keys never reach here (the callers route them to the symbol
 /// resolver first).
 pub(crate) fn emit_get_any_key(ctx: &mut FnCtx<'_>, object: &str, key: &str, kind: u8) -> String {
-    emit_get(ctx, object, key, kind, None, Want::Value, false, false).num
+    emit_get(
+        ctx,
+        object,
+        key,
+        kind,
+        None,
+        GetMode {
+            want: Want::Value,
+            integer_index: false,
+            number_key: false,
+        },
+    )
+    .num
 }
 
 /// The blocks of one admission ([`emit_admission`]), in the order it fills
@@ -449,20 +462,29 @@ struct Misses<'a> {
     boxed_key: Option<&'a str>,
 }
 
+/// The element kind and its proof.
+#[derive(Clone, Copy)]
+pub(crate) struct AdmittedKind<'a> {
+    pub(crate) kind: u8,
+    pub(crate) proof: Option<&'a crate::collectors::ByteViewParamAccess>,
+    pub(crate) integer_index: bool,
+}
+
 /// The admission of the element read `object[key]` for a receiver of `kind`:
 /// the receiver test (the brand/owner header, or the hoisted loop proof), the
 /// Number-key range and exactness tests and the live-length bounds test.
 /// Returns the element's address; the current block is the one that loads it,
 /// with [`LaneMem::shared`]: the admission lets a fixed SharedArrayBuffer in.
-#[allow(clippy::too_many_arguments)]
 fn emit_admission(
     ctx: &mut FnCtx<'_>,
     blocks: &AdmissionBlocks,
     object: &str,
     key: &str,
-    kind: u8,
-    proof: Option<&crate::collectors::ByteViewParamAccess>,
-    integer_index: bool,
+    AdmittedKind {
+        kind,
+        proof,
+        integer_index,
+    }: AdmittedKind<'_>,
     misses: &Misses<'_>,
     drop_bounds: bool,
 ) -> String {
@@ -552,7 +574,7 @@ fn emit_admission(
     let width: u32 = match kind {
         0 | 1 | 8 => 1,
         2 | 3 | 11 => 2,
-        4 | 5 | 6 => 4,
+        4..=6 => 4,
         _ => 8,
     };
     let off = ctx
@@ -562,20 +584,28 @@ fn emit_admission(
     ctx.block().inttoptr(I64, &addr)
 }
 
+/// The element kind and its key.
+#[derive(Clone, Copy)]
+pub(crate) struct AddressedKind {
+    pub(crate) kind: u8,
+    pub(crate) integer_index: bool,
+}
+
 /// R-INT-CMP-U8: the address of the element `object[key]` this tier reads
 /// for the binding `object` (`receiver_kind` named `kind`), for a consumer
 /// that has its own lowering of every miss. The tests are [`emit_get`]'s
 /// (the same admission); each one that fails goes to `miss`. `boxed` and
 /// `key` are the lowered receiver and key. `drop_bounds` is a negative
 /// control only.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_address_or_miss(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     boxed: &str,
     key: &str,
-    kind: u8,
-    integer_index: bool,
+    AddressedKind {
+        kind,
+        integer_index,
+    }: AddressedKind,
     miss: &str,
     drop_bounds: bool,
 ) -> String {
@@ -598,12 +628,22 @@ pub(crate) fn emit_address_or_miss(
         &blocks,
         boxed,
         key,
-        kind,
-        proof.as_ref(),
-        integer_index,
+        AdmittedKind {
+            kind,
+            proof: proof.as_ref(),
+            integer_index,
+        },
         &misses,
         drop_bounds,
     )
+}
+
+/// What the read wants, and what its key is.
+#[derive(Clone, Copy)]
+pub(crate) struct GetMode {
+    pub(crate) want: Want,
+    pub(crate) integer_index: bool,
+    pub(crate) number_key: bool,
 }
 
 fn emit_get(
@@ -612,9 +652,11 @@ fn emit_get(
     key: &str,
     kind: u8,
     proof: Option<&crate::collectors::ByteViewParamAccess>,
-    want: Want,
-    integer_index: bool,
-    number_key: bool,
+    GetMode {
+        want,
+        integer_index,
+        number_key,
+    }: GetMode,
 ) -> NumberRead {
     let number_context = want != Want::Value;
     let blocks = admission_blocks(ctx);
@@ -642,9 +684,11 @@ fn emit_get(
         &blocks,
         object,
         key,
-        kind,
-        proof,
-        integer_index,
+        AdmittedKind {
+            kind,
+            proof,
+            integer_index,
+        },
         &misses,
         false,
     );
@@ -783,7 +827,7 @@ pub(crate) fn emit_element(
     let ty = match kind {
         0 | 1 | 8 => I8,
         2 | 3 | 11 => I16,
-        4 | 5 | 6 => I32,
+        4..=6 => I32,
         _ => I64,
     };
     let lane = super::byte_cell::lane_load(blk, mem, ty, ptr);
@@ -930,7 +974,8 @@ mod tests {
                     .find(|l| l.contains("; bytes.hoist.roots "))
                     .expect("one owner/receiver hoist");
                 let roots = crate::testing::root_slots::bound_slots(body);
-                for field in ["receiver="] {
+                {
+                    let field = "receiver=";
                     let slot = marker
                         .split(field)
                         .nth(1)

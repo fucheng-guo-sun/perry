@@ -1,22 +1,31 @@
 //! Standalone WASI links against the wasm32 runtime.
 
 use super::super::*;
+use super::{LinkObjects, TailContext};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn link(
-    args: &CompileArgs,
-    compiled_features: &Vec<String>,
-    ctx: &CompilationContext,
+    cx: &TailContext<'_>,
     flavour: super::super::super::wasi_flavour::Flavour,
     web_runtime: bool,
     web_loop: bool,
-    format: OutputFormat,
-    mut obj_cleanup_paths: Vec<PathBuf>,
-    mut obj_paths: Vec<PathBuf>,
-    object_output_dir: &PathBuf,
+    objects: LinkObjects,
     seed_path: Option<PathBuf>,
-    verbose: u8,
 ) -> Result<CompileResult> {
+    let TailContext {
+        args,
+        compiled_features,
+        ctx,
+        format,
+        object_output_dir,
+        verbose,
+        ..
+    } = *cx;
+    let LinkObjects {
+        cleanup_paths: mut obj_cleanup_paths,
+        paths: mut obj_paths,
+        ..
+    } = objects;
+
     use super::super::super::wasi_flavour::Flavour;
     if args.output_type == "dylib" {
         return Err(anyhow!(
@@ -45,20 +54,22 @@ pub(super) fn link(
         let runtime_lib = find_runtime_library(Some(flavour.target()))?;
         let installer = super::super::super::link::wasi::feature_installer(
             flavour,
-            &ctx,
-            &compiled_features,
-            &object_output_dir,
+            ctx,
+            compiled_features,
+            &obj_paths,
+            web_loop,
+            object_output_dir,
             verbose,
         )?;
         obj_cleanup_paths.push(installer.clone());
         obj_paths.push(installer);
         for input in super::super::super::link::wasi::addon_link_inputs(
             flavour,
-            &ctx,
-            &object_output_dir,
+            ctx,
+            object_output_dir,
             verbose,
         )? {
-            if input.starts_with(&object_output_dir) {
+            if input.starts_with(object_output_dir) {
                 obj_cleanup_paths.push(input.clone());
             }
             obj_paths.push(input);
@@ -101,11 +112,10 @@ pub(super) fn link(
             );
         }
     }
-    return Ok(CompileResult {
+    Ok(CompileResult {
         output_path: exe_path,
         target: flavour.target().to_string(),
         bundle_id: None,
-        is_dylib: is_staticlib,
         codegen_cache_stats: None,
-    });
+    })
 }

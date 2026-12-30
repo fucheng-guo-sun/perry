@@ -39,12 +39,7 @@ use perry_hir::folded_call::{SITE_ARRAY_MEMBER, SITE_TYPED_ARRAY, Site};
 /// `PERRY_FACTS_TYPED_ARRAY_SITES=0` (`off`, `false`) keeps the typed-array
 /// lowering of every annotated receiver. Read per call; a compile-cache
 /// input.
-pub(crate) fn typed_array_sites_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_TYPED_ARRAY_SITES").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
+pub(crate) use perry_hir::fact_flags::typed_array_sites as typed_array_sites_enabled;
 
 /// Does the STATIC type of `object` select the typed-array flavour of the
 /// by-name Array lowering? The ten element-typed kinds `is_array_expr`
@@ -204,12 +199,7 @@ fn witness_typed_array(ctx: &mut FnCtx<'_>, object: &Expr, name: &str) -> anyhow
 /// `PERRY_FACTS_ARRAY_METHOD_SITES=0` (`off`, `false`) keeps the run-time
 /// guard of every by-name Array method site. Read per call; a compile-cache
 /// input.
-pub(crate) fn array_sites_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_ARRAY_METHOD_SITES").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
+pub(crate) use perry_hir::fact_flags::array_method_sites as array_sites_enabled;
 
 fn diag_on() -> bool {
     std::env::var("PERRY_METHOD_SITE_DIAG").as_deref() == Ok("1")
@@ -281,10 +271,7 @@ pub(crate) fn census_inline_tier(ctx: &FnCtx<'_>, site: Option<Site>, name: &str
 /// the header below address 2 and died with SIGSEGV). Read per call; a
 /// compile-cache input. It exists to measure the test's cost on one build.
 pub(crate) fn annotation_receiver_tests_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_ANNOTATION_RECEIVER_TESTS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_ANNOTATION_RECEIVER_TESTS")
 }
 
 /// Must an inline Array tier (`Expr::ArrayPush`, ...) whose receiver is the
@@ -333,11 +320,25 @@ pub(crate) fn inline_tier_needs_pointer_test(
 /// record, and in check mode the dropped test on the receiver value `recv`
 /// (an Array that resolves `name` to the built-in), "method site".
 pub(crate) fn witness_array_member(ctx: &mut FnCtx<'_>, recv: &str, name: &str) {
+    witness_member(ctx, recv, name, "js_array_member_witness", "an Array");
+}
+
+/// [`witness_array_member`] for a receiver that is a typed array.
+pub(crate) fn witness_typed_array_member(ctx: &mut FnCtx<'_>, recv: &str, name: &str) {
+    let witness = "js_typed_array_member_witness";
+    witness_member(ctx, recv, name, witness, "a typed array");
+}
+
+fn witness_member(ctx: &mut FnCtx<'_>, recv: &str, name: &str, witness: &str, kind: &str) {
     use crate::types::{DOUBLE, I32};
+    let receiver = match kind {
+        "an Array" => "array member",
+        _ => "typed array member",
+    };
     crate::facts_consumed::used();
     crate::verify_facts::covered(
         crate::verify_facts::Fact::MethodSite,
-        || serde_json::json!({ "key": name, "receiver": "array member" }),
+        || serde_json::json!({ "key": name, "receiver": receiver }),
     );
     if !crate::verify_facts::enabled() {
         return;
@@ -346,11 +347,7 @@ pub(crate) fn witness_array_member(ctx: &mut FnCtx<'_>, recv: &str, name: &str) 
     let key_handle = format!("@{}", ctx.strings.entry(idx).handle_global);
     let blk = ctx.block();
     let key = blk.load(DOUBLE, &key_handle);
-    let member = blk.call(
-        I32,
-        "js_array_member_witness",
-        &[(DOUBLE, recv), (DOUBLE, &key)],
-    );
+    let member = blk.call(I32, witness, &[(DOUBLE, recv), (DOUBLE, &key)]);
     let holds = blk.icmp_ne(I32, &member, "0");
     let miss = ctx.new_cold_block("methodsite.verify_miss");
     let next = ctx.new_block("methodsite.admitted");
@@ -358,7 +355,7 @@ pub(crate) fn witness_array_member(ctx: &mut FnCtx<'_>, recv: &str, name: &str) 
     crate::verify_facts::tick(ctx);
     ctx.block().cond_br(&holds, &next_l, &miss_l);
     ctx.current_block = miss;
-    let what = format!("the receiver of .{name}() is an Array whose {name} is the built-in");
+    let what = format!("the receiver of .{name}() is {kind} whose {name} is the built-in");
     let site =
         crate::verify_facts::site_arg(ctx, &what, crate::verify_facts::Fact::MethodSite, &[]);
     let _ = crate::verify_facts::check(

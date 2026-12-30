@@ -42,65 +42,61 @@ pub struct TargetArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum TargetCommand {
-    /// Install a cross target's libraries, or one host kind selected with
-    /// --ui, --wasm-host or --ext, into ~/.perry. A compile fetches missing
-    /// packages automatically unless PERRY_NO_AUTO_FETCH=1.
-    ///
-    /// Downloads this perry version's package from its GitHub release and
-    /// verifies the signed manifest and every archive before installation.
+    /// Install the libraries of a platform
     Add(AddArgs),
-    /// List the installed library packages (npm and ~/.perry) and their status.
+    /// List the installed libraries
     List(ListArgs),
-    /// Remove a library package from ~/.perry (never from node_modules).
+    /// Remove the libraries of a platform
     Remove(RemoveArgs),
 }
 
 #[derive(Args, Debug)]
+#[command(after_help = "\
+Example:
+  perry target add android")]
 pub struct AddArgs {
-    /// A perry `--target` name (android, ios-simulator, wasi, ...) or a Rust
-    /// triple. With --ui, --wasm-host or --ext it defaults to this perry's own platform.
+    /// Platform, such as android, ios-simulator or wasi
     #[arg(required_unless_present_any = ["ext", "ui", "wasm_host"])]
     pub target: Option<String>,
-    /// Install native extensions (node:http, ws, zlib, ...) instead of target libraries.
+    /// Install the native extensions (node:http, ws, zlib and others) instead
     #[arg(long)]
     pub ext: bool,
-    /// Select this host's UI libraries.
+    /// Install the UI libraries of this computer instead
     #[arg(long, conflicts_with_all = ["ext", "wasm_host"])]
     pub ui: bool,
-    /// Select this host's WebAssembly host library.
+    /// Install the WebAssembly library of this computer instead
     #[arg(long, conflicts_with_all = ["ext", "ui"])]
     pub wasm_host: bool,
-    /// Install this tarball instead of downloading it (offline).
+    /// Install this file instead of downloading it
     #[arg(long, requires = "manifest", value_name = "TGZ")]
     pub from: Option<PathBuf>,
-    /// The signed `.update.json` manifest of the `--from` tarball.
+    /// Signed manifest of the --from file
     #[arg(long, requires = "from", value_name = "JSON")]
     pub manifest: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
 pub struct ListArgs {
-    /// Re-hash every archive against its target.json.
+    /// Also check that no file has changed
     #[arg(long)]
     pub verify: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct RemoveArgs {
-    /// A perry `--target` name or a Rust triple. With --ui, --wasm-host or --ext it defaults to
-    /// this perry's own platform.
+    /// Platform, such as android, ios-simulator or wasi
     #[arg(required_unless_present_any = ["ext", "ui", "wasm_host"])]
     pub target: Option<String>,
-    /// Remove native extensions instead of target libraries.
+    /// Remove the native extensions (node:http, ws, zlib and others) instead
     #[arg(long)]
     pub ext: bool,
-    /// Select this host's UI libraries.
+    /// Remove the UI libraries of this computer instead
     #[arg(long, conflicts_with_all = ["ext", "wasm_host"])]
     pub ui: bool,
-    /// Select this host's WebAssembly host library.
+    /// Remove the WebAssembly library of this computer instead
     #[arg(long, conflicts_with_all = ["ext", "ui"])]
     pub wasm_host: bool,
-    /// Remove the package for every perry version, not only this one.
+    /// Remove them for every version of Perry
     #[arg(long)]
     pub all_versions: bool,
 }
@@ -508,7 +504,7 @@ fn download_release_asset(
     // The tarball URL comes from the manifest (from the mirror, its file
     // name), which install_verified checks against the signature before
     // anything is unpacked.
-    let parsed: perry_update_manifest::TargetPackageManifest =
+    let parsed: crate::update_manifest::TargetPackageManifest =
         serde_json::from_slice(&manifest).context("package manifest is malformed")?;
     if parsed.artifact.name != asset {
         bail!("{manifest_url} names {}, not {asset}", parsed.artifact.name);
@@ -597,11 +593,9 @@ impl Progress {
             return None;
         }
         self.last_draw = Some(now);
-        let percent = if self.total == 0 {
-            0
-        } else {
-            (self.done.min(self.total) * 100 / self.total) as u32
-        };
+        let percent = (self.done.min(self.total) * 100)
+            .checked_div(self.total)
+            .unwrap_or(0) as u32;
         Some(format!(
             "\r  {} / {}  {percent}%",
             megabytes(self.done).trim_end_matches(" MB"),
@@ -659,9 +653,9 @@ pub(crate) fn install_verified(
     trusted_keys: &[(&str, &str)],
     version_dir: &Path,
 ) -> Result<PathBuf> {
-    let manifest: perry_update_manifest::TargetPackageManifest =
+    let manifest: crate::update_manifest::TargetPackageManifest =
         serde_json::from_slice(manifest).context("package manifest is malformed")?;
-    perry_update_manifest::verify_target_manifest(&manifest, triple, me.version, trusted_keys)
+    crate::update_manifest::verify_target_manifest(&manifest, triple, me.version, trusted_keys)
         .context("refusing unauthenticated package manifest")?;
     // The signed asset name binds the kind: an ext tarball never installs
     // as a target package or the reverse.
@@ -672,7 +666,7 @@ pub(crate) fn install_verified(
             manifest.artifact.name
         );
     }
-    perry_update_manifest::verify_cli_artifact(tarball, &manifest.artifact)
+    crate::update_manifest::verify_cli_artifact(tarball, &manifest.artifact)
         .context("refusing package tarball")?;
 
     fs::create_dir_all(version_dir)?;
@@ -882,8 +876,7 @@ fn run_remove(
     Ok(())
 }
 
-// The fixtures sign with ed25519-dalek, a direct dependency only with updater-cli.
 // Beside this file, not in `target/`: the repo's .gitignore claims `target/`.
-#[cfg(all(test, feature = "updater-cli"))]
+#[cfg(test)]
 #[path = "target_tests.rs"]
 mod target_tests;

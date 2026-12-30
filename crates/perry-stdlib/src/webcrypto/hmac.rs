@@ -17,7 +17,7 @@ unsafe fn signature_member(algo_bits: u64, algo_upper: &str) -> Vec<u8> {
 /// CryptoKey's stored material; ECDSA expects a private key produced by
 /// `generateKey` or `importKey`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_webcrypto_sign(
+pub(crate) unsafe extern "C" fn js_webcrypto_sign(
     algo_bits: f64,
     key_bits: f64,
     data_bits: f64,
@@ -246,7 +246,7 @@ unsafe fn sign(algo_bits: f64, key_bits: f64, data_bits: f64) -> *mut Promise {
 
 /// `crypto.subtle.verify(algorithm, key, signature, data)` → Promise<boolean>
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_webcrypto_verify(
+pub(crate) unsafe extern "C" fn js_webcrypto_verify(
     algo_bits: f64,
     key_bits: f64,
     sig_bits: f64,
@@ -587,10 +587,7 @@ pub(super) unsafe fn ecdh_shared_secret_bytes(
     let arguments = perry_runtime::gc::RuntimeHandleScope::new();
     let algo_bits = arguments.root_nanbox_u64(algo_bits);
     let base_key_bits = arguments.root_nanbox_u64(base_key_bits);
-    let algo_name = match extract_algo_name(algo_bits.get_nanbox_u64()) {
-        Some(name) => name,
-        None => return None,
-    };
+    let algo_name = extract_algo_name(algo_bits.get_nanbox_u64())?;
     let algo_upper = algo_name.to_ascii_uppercase();
     if algo_upper != "ECDH" && algo_upper != "X25519" && algo_upper != "X448" {
         return None;
@@ -661,7 +658,7 @@ pub(super) unsafe fn ecdh_public_private_curve_mismatch(
         Some(name) => name,
         None => return false,
     };
-    if algo_name.to_ascii_uppercase() != "ECDH" {
+    if !algo_name.eq_ignore_ascii_case("ECDH") {
         return false;
     }
     let public_bits = match object_field_bits(algo_bits.get_nanbox_u64(), b"public") {

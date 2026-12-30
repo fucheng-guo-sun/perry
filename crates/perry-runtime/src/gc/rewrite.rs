@@ -203,10 +203,10 @@ pub(super) fn rewrite_mutable_root_slots_with_sources(
         {
             slot.write(new_bits);
             record_mutable_slot_rewrite_source(slot, &mut root_sources);
-            if matches!(slot.kind, MutableRootSlotKind::ShadowStack) {
-                if let Some(stats) = shadow_stats.as_mut() {
-                    stats.record_rewrite();
-                }
+            if matches!(slot.kind, MutableRootSlotKind::ShadowStack)
+                && let Some(stats) = shadow_stats.as_mut()
+            {
+                stats.record_rewrite();
             }
         }
     });
@@ -265,7 +265,10 @@ pub(super) fn rewrite_forwarded_references<const DIAGNOSTICS: bool>(
         }
     }
     rewrite_remembered_dirty_ranges::<DIAGNOSTICS>(valid_ptrs);
-    super::image_cells::rewrite_image_roots(valid_ptrs);
+    if let Some(rewrite) = crate::object_value_doors::object_door!(in crate::gc::object_support, IMAGE_REWRITE, super::image_cells::rewrite_image_roots)
+    {
+        rewrite(valid_ptrs);
+    }
     rewrite_heap_objects::<DIAGNOSTICS>(valid_ptrs);
 }
 

@@ -65,11 +65,10 @@ fn fold_module_consts(module: &mut Module) {
             init: Some(init),
             ..
         } = stmt
+            && is_foldable_literal(init)
         {
-            if is_foldable_literal(init) {
-                consts.insert(*id, init.clone());
-                decl_index.insert(*id, index);
-            }
+            consts.insert(*id, init.clone());
+            decl_index.insert(*id, index);
         }
     }
     if consts.is_empty() {
@@ -257,21 +256,6 @@ fn number_literal(value: f64) -> Expr {
 fn known_number(expr: &Expr, known: &HashMap<LocalId, f64>) -> Option<f64> {
     use perry_hir::{BinaryOp, UnaryOp};
     match expr {
-        Expr::Integer(n) => {
-            let value = *n as f64;
-            (value as i64 == *n).then_some(value)
-        }
-        Expr::Number(n) => Some(*n),
-        Expr::LocalGet(id) => known.get(id).copied(),
-        // A TDZ-checked read of a binding declared earlier: the check passes.
-        Expr::Sequence(parts)
-            if parts.len() == 2
-                && perry_hir::tdz_check::checked_binding(&parts[0]).is_some()
-                && matches!(&parts[1], Expr::LocalGet(id)
-                    if perry_hir::tdz_check::checked_binding(&parts[0]) == Some(*id)) =>
-        {
-            known_number(&parts[1], known)
-        }
         Expr::Unary { op, operand, .. } => {
             let value = known_number(operand, known)?;
             match op {
@@ -300,6 +284,26 @@ fn known_number(expr: &Expr, known: &HashMap<LocalId, f64>) -> Option<f64> {
                 BinaryOp::UShr => f64::from((to_int32(l) as u32) >> count),
                 _ => return None,
             })
+        }
+        leaf => number_leaf(leaf, known),
+    }
+}
+
+fn number_leaf(expr: &Expr, known: &HashMap<LocalId, f64>) -> Option<f64> {
+    match expr {
+        Expr::Integer(n) => {
+            let value = *n as f64;
+            (value as i64 == *n).then_some(value)
+        }
+        Expr::Number(n) => Some(*n),
+        Expr::LocalGet(id) => known.get(id).copied(),
+        // A TDZ-checked read of a binding declared earlier: the check passes.
+        Expr::Sequence(parts) if parts.len() == 2 => {
+            let id = perry_hir::tdz_check::checked_binding(&parts[0])?;
+            if !matches!(&parts[1],Expr::LocalGet(read) if *read==id) {
+                return None;
+            }
+            known.get(&id).copied()
         }
         _ => None,
     }
@@ -374,7 +378,7 @@ fn walk_stmt_exprs(stmt: &Stmt, f: &mut dyn FnMut(&Expr)) {
     });
 }
 
-fn fold_stmts(stmts: &mut Vec<Stmt>, consts: &HashMap<LocalId, Expr>) {
+fn fold_stmts(stmts: &mut [Stmt], consts: &HashMap<LocalId, Expr>) {
     for stmt in stmts.iter_mut() {
         fold_stmt(stmt, consts);
     }
@@ -394,11 +398,11 @@ fn fold_expr(expr: &mut Expr, consts: &HashMap<LocalId, Expr>) {
     if perry_hir::tdz_check::for_each_check_value_mut(expr, &mut |value| fold_expr(value, consts)) {
         return;
     }
-    if let Expr::LocalGet(id) = expr {
-        if let Some(lit) = consts.get(id) {
-            *expr = lit.clone();
-            return;
-        }
+    if let Expr::LocalGet(id) = expr
+        && let Some(lit) = consts.get(id)
+    {
+        *expr = lit.clone();
+        return;
     }
     if let Expr::Closure {
         body,
@@ -616,10 +620,10 @@ fn rewrite_stmts(
     let mut visible = visible.clone();
     for stmt in stmts.iter_mut() {
         rewrite_stmt(stmt, consts, &visible);
-        if let Stmt::Let { id, .. } = stmt {
-            if consts.contains_key(id) {
-                visible.insert(*id);
-            }
+        if let Stmt::Let { id, .. } = stmt
+            && consts.contains_key(id)
+        {
+            visible.insert(*id);
         }
     }
 }
@@ -671,15 +675,15 @@ fn rewrite_expr(expr: &mut Expr, consts: &HashMap<LocalId, String>, visible: &Ha
     // (`lower::expr_assign`). The key read has no effect and cannot throw, so
     // only the key operand changes; an index-like literal keeps the indexed
     // path, as its source spelling does.
-    if let Expr::PutValueSet { key, .. } = expr {
-        if let Expr::LocalGet(id) = key.as_ref() {
-            let name = consts
-                .get(id)
-                .filter(|name| visible.contains(id) && !is_numeric_index_string(name))
-                .cloned();
-            if let Some(name) = name {
-                **key = Expr::String(name);
-            }
+    if let Expr::PutValueSet { key, .. } = expr
+        && let Expr::LocalGet(id) = key.as_ref()
+    {
+        let name = consts
+            .get(id)
+            .filter(|name| visible.contains(id) && !is_numeric_index_string(name))
+            .cloned();
+        if let Some(name) = name {
+            **key = Expr::String(name);
         }
     }
     // `walk_expr_children_mut` does not descend into a closure's STATEMENT

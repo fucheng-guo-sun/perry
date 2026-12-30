@@ -238,14 +238,13 @@ fn move_check_to_call_sites(ctx: &mut FnCtx<'_>, site: &GuardSite, safe: &dyn Fn
         let from = if b == site.block { site.inst } else { 0 };
         let mut calls = false;
         for inst in &blk.insts()[from.min(blk.insts().len())..] {
-            if let crate::inst::LlInst::Raw(text) = inst {
-                if text.contains("invoke")
+            if let crate::inst::LlInst::Raw(text) = inst
+                && (text.contains("invoke")
                     || text.contains("landingpad")
                     || text.contains("catchswitch")
-                    || text.contains("cleanuppad")
-                {
-                    return;
-                }
+                    || text.contains("cleanuppad"))
+            {
+                return;
             }
             calls |= inst_may_reenter(inst, safe);
         }
@@ -301,10 +300,7 @@ fn move_check_to_call_sites(ctx: &mut FnCtx<'_>, site: &GuardSite, safe: &dyn Fn
 /// leads to. `PERRY_STACK_GUARD_REGIONS=0`: none, so a body with a region
 /// keeps its entry check.
 fn region_misses(ctx: &FnCtx<'_>) -> Vec<(usize, std::ops::Range<usize>)> {
-    if matches!(
-        std::env::var("PERRY_STACK_GUARD_REGIONS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    ) {
+    if !perry_hir::fact_flags::switch_on("PERRY_STACK_GUARD_REGIONS") {
         return Vec::new();
     }
     let all = &ctx.func.region_miss_paths;
@@ -546,10 +542,11 @@ fn inst_may_reenter(inst: &crate::inst::LlInst, safe: &dyn Fn(&str) -> bool) -> 
 /// The check before a direct call from one `preserve_nonecc` recursion clone
 /// to another (`callee`), standing in for the entry check the callee skips.
 pub(crate) fn emit_stack_guard_before_clone_call(ctx: &mut FnCtx<'_>, callee: &str) {
-    if ctx.func.is_preserve_none() && ctx.func.reg_counter().callee_preserve_none(callee) {
-        if emit_check(ctx, Arm::RejoinsTheCall).is_some() {
-            keep_frames(ctx);
-        }
+    if ctx.func.is_preserve_none()
+        && ctx.func.reg_counter().callee_preserve_none(callee)
+        && emit_check(ctx, Arm::RejoinsTheCall).is_some()
+    {
+        keep_frames(ctx);
     }
 }
 
@@ -581,11 +578,7 @@ fn emit_check(ctx: &mut FnCtx<'_>, arm: Arm) -> Option<()> {
     let ok_idx;
     let limit = match agent_ptr_access(ctx) {
         AgentPtrAccess::Call => return None,
-        // The runtime publishes no stack limit on Windows (`stack_bounds` is
-        // `None` there), so the slot stays 0 and a check could never fire:
-        // emit none, as before the block was reachable inline on Windows.
-        AgentPtrAccess::WindowsTeb => return None,
-        access @ AgentPtrAccess::ExecutableTls => {
+        access @ (AgentPtrAccess::ExecutableTls | AgentPtrAccess::WindowsTeb) => {
             ok_idx = ctx.new_block("stack_guard.ok");
             let at = super::agent_ptr::emit_slot_addr(ctx, access, &slot_off);
             ctx.block().load(PTR, &at)

@@ -156,6 +156,10 @@ fn pid_is_live(pid: u32) -> bool {
         fn CloseHandle(hObject: isize) -> i32;
     }
 
+    // The table lists the idle process as 0; no process of ours has that id.
+    if pid == 0 {
+        return false;
+    }
     let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
     entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -239,14 +243,13 @@ pub(super) fn find_nightly_llvm_tool(tool: &str) -> Option<PathBuf> {
     }
     // `<dir>/.cargo/bin/cargo` on PATH implies the rustup home is `<dir>/.rustup`.
     for tool_name in ["rustup", "cargo"] {
-        if let Some(bin) = find_path_tool(tool_name) {
-            if let Some(cargo_root) = bin
+        if let Some(bin) = find_path_tool(tool_name)
+            && let Some(cargo_root) = bin
                 .parent()
                 .and_then(|p| p.parent())
                 .and_then(|p| p.parent())
-            {
-                rustup_homes.push(cargo_root.join(".rustup"));
-            }
+        {
+            rustup_homes.push(cargo_root.join(".rustup"));
         }
     }
     for fixed in ["/root/.rustup", "/usr/local/rustup", "/opt/rust/rustup"] {
@@ -786,14 +789,13 @@ pub(super) fn strip_duplicate_objects_from_lib_with_evidence(
             // provided elsewhere. Members with no defined symbols (e.g.
             // marker TUs, inline-only headers) are kept defensively.
             if nm_works {
-                if let Some(member_syms) = staticlib_member_symbols.get(m.as_str()) {
-                    if !member_syms.is_empty()
+                if let Some(member_syms) = staticlib_member_symbols.get(m.as_str())
+                    && !member_syms.is_empty()
                         && member_syms.iter().all(|s| provided_symbols.contains(s))
                     {
                         excluded_by_subset += 1;
                         return false;
                     }
-                }
                 // COFF: the UI staticlib's bundled perry-runtime CGU is never a
                 // symbol subset of the stdlib/runtime archives (their thin-LTO
                 // build internalizes the runtime's own generic instances), so
@@ -832,18 +834,15 @@ pub(super) fn strip_duplicate_objects_from_lib_with_evidence(
             if exclude_members.contains(m.as_str()) {
                 // Counted only — not excluded. Same reasoning as #181.
             }
-            if has_rlib {
-                if let Some(prefix) = rlib_objects
+            if has_rlib
+                && let Some(prefix) = rlib_objects
                     .first()
                     .and_then(|o| o.split('.').next())
                     .and_then(|s| s.split('-').next())
-                {
-                    if m.starts_with(&format!("{}-", prefix)) {
+                    && m.starts_with(&format!("{}-", prefix)) {
                         excluded_by_pattern += 1;
                         return false;
                     }
-                }
-            }
             true
         })
         .collect();
@@ -1153,9 +1152,9 @@ pub(super) fn strip_duplicate_objects_from_well_known_lib(lib_path: &PathBuf) ->
 ///  2. every symbol it defines that a *sibling* member references is also
 ///     defined by the stdlib archive (a sibling referencing one of the copy's
 ///     LTO-promoted `.llvm.` internals would go undefined — keep the member).
-/// Anything the user object needs beyond stdlib's copy is provided by the
-/// standalone `libperry_runtime.a` gap-filler linked after stdlib (the
-/// long-standing DCE-fallback contract in `build_and_run_link`).
+///     Anything the user object needs beyond stdlib's copy is provided by the
+///     standalone `libperry_runtime.a` gap-filler linked after stdlib (the
+///     long-standing DCE-fallback contract in `build_and_run_link`).
 ///
 /// Non-fatal by construction: any nm/ar failure or rule miss returns the
 /// original archive unchanged.
@@ -1762,7 +1761,7 @@ use stub_symbols::strip_members_present_in_reference;
 /// `ld64.lld: duplicate symbol`. Localize those shims in the stdlib copy.
 /// No-op (clone) on every other target; a strip failure is non-fatal and
 /// falls back to the original archive.
-pub(super) fn dedup_stdlib_for_tier3(_target: Option<&str>, stdlib: &PathBuf) -> PathBuf {
+pub(super) fn dedup_stdlib_for_tier3(_target: Option<&str>, stdlib: &Path) -> PathBuf {
     // perry-stdlib is kept WHOLE on tier-3 and is the authoritative provider of
     // std/core/alloc + the allocator/panic shims. It is earliest on the link
     // line, so its std symbols win first-definition and stop ld64 from pulling
@@ -1773,7 +1772,7 @@ pub(super) fn dedup_stdlib_for_tier3(_target: Option<&str>, stdlib: &PathBuf) ->
     // [`dedup_native_lib_for_tier3`] localizes the native lib's allocator shims.
     // (Localizing the allocator *here* would leave no global allocator once the
     // runtime copy is stripped, producing undefined-symbol errors.)
-    stdlib.clone()
+    stdlib.to_path_buf()
 }
 
 /// Tier-3 (tvOS/watchOS) dedup for perry-runtime against perry-stdlib.

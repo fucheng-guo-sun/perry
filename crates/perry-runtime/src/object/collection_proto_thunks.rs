@@ -115,7 +115,7 @@ pub(crate) mod set_methods;
 /// than inline in `global_this::populate_builtin_prototype_methods` to keep
 /// that file under the 2000-line size gate. #3662.
 #[optimize(size)]
-pub(super) fn install_collection_proto_methods(
+pub(crate) fn install_collection_proto_methods(
     builtin_name: &str,
     proto_obj: *mut ObjectHeader,
 ) -> bool {
@@ -553,23 +553,21 @@ pub(crate) fn render_incompatible_receiver(bits: u64) -> String {
                 if own.is_some_and(|value| overrides(value.bits())) {
                     return "[object Object]".to_string();
                 }
-                let cid = unsafe { (*obj).class_id };
-                if cid != 0 {
-                    if let Some(name) = crate::object::class_name_for_id(cid) {
-                        if !name.is_empty() {
-                            let mut classes = std::iter::successors(Some(cid), |&id| {
-                                get_parent_class_id(id)
-                                    .filter(|&parent| parent != 0 && parent != id)
-                            });
-                            let inherited = classes.find_map(|id| {
-                                super::native_module::class_own_data_value(id, b"toString")
-                            });
-                            if own.is_none() && inherited.is_some_and(overrides) {
-                                return "[object Object]".to_string();
-                            }
-                            return format!("#<{name}>");
-                        }
+                // The name of the class, for its prototype object as well.
+                let cid = crate::object::object_member_class_id(obj);
+                if cid != 0
+                    && let Some(name) = crate::object::class_name_for_id(cid)
+                    && !name.is_empty()
+                {
+                    let mut classes = std::iter::successors(Some(cid), |&id| {
+                        get_parent_class_id(id).filter(|&parent| parent != 0 && parent != id)
+                    });
+                    let inherited = classes
+                        .find_map(|id| super::native_module::class_own_data_value(id, b"toString"));
+                    if own.is_none() && inherited.is_some_and(overrides) {
+                        return "[object Object]".to_string();
                     }
+                    return format!("#<{name}>");
                 }
                 return "#<Object>".to_string();
             }

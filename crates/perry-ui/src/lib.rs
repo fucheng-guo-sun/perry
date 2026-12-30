@@ -1,4 +1,3 @@
-pub mod ad_banner;
 pub mod assets;
 pub mod binding;
 pub mod bottom_nav;
@@ -36,6 +35,7 @@ pub mod slots;
 pub mod sound_level;
 pub mod state;
 pub mod storage;
+pub mod style;
 pub mod styling_matrix;
 pub mod test_mode;
 pub mod toast;
@@ -54,7 +54,7 @@ use perry_ffi::{
 };
 
 pub use keys::{KEY_TABLE, KeyCode};
-pub use perry_ui_model::{control_size::ControlSize, scroll_end};
+pub use perry_dispatch::ui_model::{control_size::ControlSize, scroll_end};
 pub use state::StateId;
 pub use widget::{WidgetHandle, WidgetKind};
 

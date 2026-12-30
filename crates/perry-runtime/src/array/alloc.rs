@@ -163,7 +163,7 @@ pub extern "C" fn js_array_alloc(capacity: u32) -> *mut ArrayHeader {
         // HOLE-initialize the whole capacity so the unused [length, capacity)
         // slack never holds stale arena bits that the whole-heap from-space
         // scan misreads as live from-space pointers.
-        let elements_ptr = crate::array::array_elements_ptr(ptr as *const ArrayHeader) as *mut u64;
+        let elements_ptr = crate::array::array_elements_ptr(ptr as *const ArrayHeader);
         for i in 0..actual_capacity as usize {
             // GC_STORE_AUDIT(INIT): initialization of a just-allocated array
             // that is not yet reachable from any root, and TAG_HOLE is a
@@ -267,7 +267,7 @@ pub(crate) fn js_array_try_alloc_tag_scanned_unfilled(capacity: u32) -> *mut Arr
 /// `ptr` is a fresh array nothing else references yet.
 #[inline(always)]
 pub(crate) unsafe fn fill_capacity_with_holes_from(ptr: *mut ArrayHeader, from: u32) {
-    let elements = crate::array::array_elements_ptr(ptr as *const ArrayHeader) as *mut u64;
+    let elements = crate::array::array_elements_ptr(ptr as *const ArrayHeader);
     for i in from as usize..(*ptr).capacity as usize {
         // GC_STORE_AUDIT(INIT): a just-allocated array nothing references yet,
         // written with a non-pointer sentinel: no old value, no edge, no barrier.
@@ -393,7 +393,7 @@ pub fn realm_string_array(items: &[&str], longlived: bool) -> f64 {
 /// # Safety
 /// `ptr` is a just-allocated, unpublished GC_TYPE_ARRAY whose `capacity` is set.
 unsafe fn fill_fresh_capacity_with_holes(ptr: *mut ArrayHeader) {
-    let elements = crate::array::array_elements_ptr(ptr as *const ArrayHeader) as *mut u64;
+    let elements = crate::array::array_elements_ptr(ptr as *const ArrayHeader);
     for i in 0..(*ptr).capacity as usize {
         // GC_STORE_AUDIT(INIT): a just-allocated array nothing references yet,
         // written with a non-pointer sentinel: no old value, no edge, no barrier.
@@ -501,7 +501,7 @@ pub extern "C" fn js_array_alloc_with_length(capacity: u32) -> *mut ArrayHeader 
         (*ptr).named = std::ptr::null_mut();
         (*ptr).ek_prefix = 0;
         (*ptr).ek_kind = 0;
-        let elements_ptr = crate::array::array_elements_ptr(ptr as *const ArrayHeader) as *mut u64;
+        let elements_ptr = crate::array::array_elements_ptr(ptr as *const ArrayHeader);
         // The whole capacity: `[length, capacity)` is hole-filled on every
         // array (`array_truncate_length`).
         for i in 0..actual_capacity as usize {
@@ -534,7 +534,7 @@ pub(crate) fn js_array_alloc_with_length_exact(capacity: u32) -> *mut ArrayHeade
         (*ptr).named = std::ptr::null_mut();
         (*ptr).ek_prefix = 0;
         (*ptr).ek_kind = 0;
-        let elements_ptr = crate::array::array_elements_ptr(ptr as *const ArrayHeader) as *mut u64;
+        let elements_ptr = crate::array::array_elements_ptr(ptr as *const ArrayHeader);
         for i in 0..capacity as usize {
             // GC_STORE_AUDIT(POINTER_FREE): TAG_HOLE is a non-pointer sentinel for fresh array slots.
             std::ptr::write(elements_ptr.add(i), crate::value::TAG_HOLE);
@@ -704,13 +704,23 @@ unsafe fn js_array_from_arraylike_with_missing(
     if obj.is_null() {
         return js_array_alloc(0);
     }
-    let length_key = crate::string::js_string_from_bytes(b"length".as_ptr(), 6);
-    let length_val = crate::object::js_object_get_field_by_name_f64(obj, length_key);
+    // Every read below can run a getter, so the receiver and the result are
+    // read back from their roots.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let obj_h = scope.root_raw_const_ptr(obj);
+    let length_val = obj_h.with_const_ptr(|obj| {
+        crate::object::js_object_get_field_by_name_f64(
+            obj,
+            crate::string::static_key_atom(b"length"),
+        )
+    });
     // 7.1.20 ToLength( 7.1.4 ToNumber( length ) ): an object `length` runs its
-    // `@@toPrimitive` / `valueOf` / `toString` (the receiver stays rooted).
-    let (length_val, obj) =
-        super::splice_slice::length_operand_across(obj as *const ArrayHeader, length_val);
-    let obj = obj as *const crate::object::ObjectHeader;
+    // `@@toPrimitive` / `valueOf` / `toString`.
+    let length_val = if (length_val.to_bits() & 0x7FFF_0000_0000_0000) < 0x7FF9_0000_0000_0000 {
+        length_val
+    } else {
+        crate::builtins::js_number_coerce(length_val)
+    };
     let length_bits = length_val.to_bits();
     // ToLength coercion: NaN / undefined / non-finite / negative → 0.
     let len = if length_val.is_nan()
@@ -726,37 +736,49 @@ unsafe fn js_array_from_arraylike_with_missing(
     (*arr).length = len;
     clear_array_numeric_layout(arr);
     let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut f64;
+    let missing = missing_value.to_bits();
+    for i in 0..len as usize {
+        // GC_STORE_AUDIT(POINTER_FREE): `missing` is the undefined / hole sentinel.
+        ptr::write(elements.add(i) as *mut u64, missing);
+    }
     // `length` was read above and may have run user code, so the proof that no
     // index can be found is taken now. When it holds, `HasProperty(obj, i)` is
     // false for every `i` and no per-index lookup can observe anything.
-    if arraylike_has_no_indexed_properties(obj) {
-        let missing = missing_value.to_bits();
-        for i in 0..len as usize {
-            // GC_STORE_AUDIT(POINTER_FREE): `missing` is the undefined / hole sentinel.
-            ptr::write(elements.add(i) as *mut u64, missing);
-        }
+    if obj_h.with_const_ptr(|obj| arraylike_has_no_indexed_properties(obj)) {
         rebuild_array_layout_exact(arr);
         return arr;
     }
+    let arr_h = scope.root_raw_mut_ptr(arr);
+    let key_h = scope.root_nanbox_f64(missing_value);
+    let receiver = || {
+        obj_h.with_const_ptr(|obj: *const crate::object::ObjectHeader| {
+            crate::value::js_nanbox_pointer(obj as i64)
+        })
+    };
     for i in 0..len {
         let key_str = i.to_string();
         let key = crate::string::js_string_from_bytes(key_str.as_ptr(), key_str.len() as u32);
-        let key_value = f64::from_bits(crate::value::JSValue::string_ptr(key).bits());
-        let obj_value = f64::from_bits(crate::value::JSValue::pointer(obj as *const u8).bits());
+        key_h.set_nanbox_f64(crate::value::js_nanbox_string(key as i64));
         let has_property =
-            crate::value::js_is_truthy(crate::object::js_object_has_property(obj_value, key_value))
-                != 0;
-        let v = if has_property {
-            crate::object::js_object_get_field_by_name_f64(obj, key)
-        } else {
-            missing_value
-        };
-        // GC_STORE_AUDIT(BARRIERED): arraylike element write is immediately recorded via note_array_slot.
-        *elements.add(i as usize) = v;
-        note_array_slot(arr, i as usize, v.to_bits());
+            crate::object::js_object_has_property(receiver(), key_h.get_nanbox_f64());
+        if crate::value::js_is_truthy(has_property) == 0 {
+            continue;
+        }
+        let v = obj_h.with_const_ptr(|obj| {
+            let key = crate::value::js_nanbox_get_pointer(key_h.get_nanbox_f64());
+            crate::object::js_object_get_field_by_name_f64(obj, key as *const crate::StringHeader)
+        });
+        arr_h.with_mut_ptr(|arr: *mut ArrayHeader| {
+            let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut f64;
+            // GC_STORE_AUDIT(BARRIERED): arraylike element write is immediately recorded via note_array_slot.
+            *elements.add(i as usize) = v;
+            note_array_slot(arr, i as usize, v.to_bits());
+        });
     }
-    refresh_array_numeric_layout(arr);
-    arr
+    arr_h.with_mut_ptr(|arr: *mut ArrayHeader| {
+        refresh_array_numeric_layout(arr);
+        arr
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -976,28 +998,33 @@ pub extern "C" fn js_array_alloc_literal(capacity: u32) -> *mut ArrayHeader {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_from_values(values: *const f64, n: u32) -> *mut ArrayHeader {
     let arr = js_array_alloc_literal(n);
-    if values.is_null() || n == 0 {
-        return arr;
+    if !values.is_null() && n != 0 {
+        unsafe { fill_newborn_array(arr, values, n) };
     }
-    let elems = unsafe { crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut f64 };
+    arr
+}
+
+/// Write the elements of `arr`, a newborn from [`js_array_alloc_literal`] of
+/// length `n`, and publish them.
+///
+/// # Safety
+/// `values` holds `n` values, and no collection ran since the birth of `arr`.
+pub(crate) unsafe fn fill_newborn_array(arr: *mut ArrayHeader, values: *const f64, n: u32) {
+    let elems = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut f64;
     // The birth row of EK §3.1: P = the leading run of non-hole values.
     let mut run = n;
     for i in 0..n as usize {
-        let v = unsafe { *values.add(i) };
+        let v = *values.add(i);
         if run == n && v.to_bits() == crate::value::TAG_HOLE {
             run = i as u32;
         }
-        let slot = unsafe { elems.add(i) };
         // GC_STORE_AUDIT(BARRIERED): newborn element stores, published below
         // by `publish_newborn_elements` (one layout decision and the newborn
         // barrier) before anything can allocate.
-        unsafe { core::ptr::write(slot, v) };
+        core::ptr::write(elems.add(i), v);
     }
-    unsafe {
-        publish_newborn_elements(arr, n as usize);
-        super::ek_set_prefix(arr, (*arr).ek_prefix, run)
-    };
-    arr
+    publish_newborn_elements(arr, n as usize);
+    super::ek_set_prefix(arr, (*arr).ek_prefix, run);
 }
 
 /// The layout and barrier of elements `0..n` of `arr`, a newborn from

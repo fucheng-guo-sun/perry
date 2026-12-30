@@ -143,22 +143,21 @@ pub(crate) fn track_decl_aliases(
     if matches!(init, Some(Expr::ProxyNew { .. })) {
         ctx.register_proxy_local(id);
     }
+    ctx.note_new_map_local(id, decl.init.as_deref());
     if let Some(Expr::NativeMethodCall { module, method, .. }) =
         init.as_ref().map(crate::tdz_check::without_checks)
+        && module == "fetch"
+        && matches!(
+            method.as_str(),
+            "static_json" | "static_redirect" | "static_error"
+        )
     {
-        if module == "fetch"
-            && matches!(
-                method.as_str(),
-                "static_json" | "static_redirect" | "static_error"
-            )
-        {
-            ctx.register_native_instance(
-                name.to_string(),
-                "fetch".to_string(),
-                "Response".to_string(),
-            );
-            ctx.uses_fetch = true;
-        }
+        ctx.register_native_instance(
+            name.to_string(),
+            "fetch".to_string(),
+            "Response".to_string(),
+        );
+        ctx.uses_fetch = true;
     }
 
     // Issue #740: track `let/const/var <name> = ClassRef(...)` so
@@ -298,10 +297,8 @@ pub(crate) fn track_decl_aliases(
                     // recogniser later emits
                     // `RegisterFunctionPrototypeMethod { func:
                     // LocalGet(M_id), … }`.
-                    Expr::LocalGet(src_local) => {
-                        if ctx.function_valued_locals.contains(src_local) {
-                            ctx.prototype_function_locals.insert(id, *src_local);
-                        }
+                    Expr::LocalGet(src_local) if ctx.function_valued_locals.contains(src_local) => {
+                        ctx.prototype_function_locals.insert(id, *src_local);
                     }
                     _ => {}
                 }

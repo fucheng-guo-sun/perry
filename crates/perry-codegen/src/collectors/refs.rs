@@ -119,15 +119,11 @@ fn refs_stmts<const FREE: bool>(stmts: &[perry_hir::Stmt], out: &mut HashSet<u32
     for s in stmts {
         match s {
             perry_hir::Stmt::Expr(e) | perry_hir::Stmt::Throw(e) => refs_expr::<FREE>(e, out),
-            perry_hir::Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    refs_expr::<FREE>(e, out);
-                }
+            perry_hir::Stmt::Return(Some(e), _) => {
+                refs_expr::<FREE>(e, out);
             }
-            perry_hir::Stmt::Let { init, .. } => {
-                if let Some(e) = init {
-                    refs_expr::<FREE>(e, out);
-                }
+            perry_hir::Stmt::Let { init: Some(e), .. } => {
+                refs_expr::<FREE>(e, out);
             }
             perry_hir::Stmt::If {
                 condition,
@@ -1062,10 +1058,10 @@ fn refs_expr<const FREE: bool>(e: &perry_hir::Expr, out: &mut HashSet<u32>) {
 /// with a rhs that's typically not int32-producing, so mutably-captured
 /// locals naturally fall out. Read-only captures remain qualified.
 pub fn is_clamp_call(e: &perry_hir::Expr, clamp_fn_ids: &HashSet<u32>) -> bool {
-    if let perry_hir::Expr::Call { callee, .. } | perry_hir::Expr::RegionCall { callee, .. } = e {
-        if let perry_hir::Expr::FuncRef(fid) = callee.as_ref() {
-            return clamp_fn_ids.contains(fid);
-        }
+    if let perry_hir::Expr::Call { callee, .. } | perry_hir::Expr::RegionCall { callee, .. } = e
+        && let perry_hir::Expr::FuncRef(fid) = callee.as_ref()
+    {
+        return clamp_fn_ids.contains(fid);
     }
     false
 }

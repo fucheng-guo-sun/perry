@@ -147,6 +147,14 @@ fn class_fields_cover(
     !fields.is_empty() && field_reads.is_subset(&fields)
 }
 
+/// One argument of a method call.
+pub(crate) struct ArgRoute<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) param_index: usize,
+    pub(crate) arg: &'a Expr,
+    pub(crate) call_args: &'a [Expr],
+}
+
 /// Check the caller-side provenance and alias terms for one guarded route.
 ///
 /// A route may only be admitted when the clone preserves containment for the
@@ -158,17 +166,18 @@ fn class_fields_cover(
 /// happen before the publication"), which a per-local map cannot express, so
 /// the only sound reading of a publishing clone is that no caller-side
 /// containment fact survives it at all.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn route_preserves_argument_containment(
     module_dispatch: &ModuleDispatchFacts,
     candidates: &HashMap<u32, String>,
     roots: &HashMap<u32, u32>,
     receiver_root: Option<u32>,
     owner_class: Option<&str>,
-    method: &str,
-    param_index: usize,
-    arg: &Expr,
-    call_args: &[Expr],
+    ArgRoute {
+        method,
+        param_index,
+        arg,
+        call_args,
+    }: ArgRoute<'_>,
 ) -> bool {
     let Expr::LocalGet(id) = arg else {
         return false;

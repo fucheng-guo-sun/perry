@@ -11,6 +11,7 @@
 //! arguments. Calls whose arguments cannot observe the order keep the
 //! caller's fused lowering byte for byte.
 
+use crate::expr::method_site::CallExits;
 use anyhow::Result;
 use perry_hir::{CallArg, Expr};
 
@@ -270,7 +271,6 @@ fn same_reference(read: &Expr, callee: &Expr) -> bool {
 /// `callee == null ? undefined : callee(args)`, the optional-chain lowering of
 /// `callee?.(args)` on a member: the call, and the rest of the chain it is
 /// bound for. Its guard's read is the call's own method read, not a second one.
-#[allow(clippy::type_complexity)]
 pub(crate) fn optional_member_call<'e>(
     condition: &Expr,
     then_expr: &Expr,
@@ -412,8 +412,10 @@ fn emit_read_value_call(ctx: &mut FnCtx<'_>, value: &str, recv: &str, args: &[St
             recv,
             args,
             &[],
-            &other_l,
-            &merge_l,
+            CallExits {
+                decline_l: &other_l,
+                merge_l: &merge_l,
+            },
             &mut results,
         );
         ctx.current_block = other_idx;

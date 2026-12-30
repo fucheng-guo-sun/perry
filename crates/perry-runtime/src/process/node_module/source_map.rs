@@ -1,6 +1,6 @@
 use super::*;
 use crate::closure::{ClosureHeader, js_closure_alloc};
-use perry_base64::Engine as _;
+use perry_codec::base64::Engine as _;
 use std::cell::{Cell, RefCell};
 
 const SOURCE_MAP_CLASS_ID: u32 = 0xFFFF_04D0;
@@ -588,8 +588,8 @@ fn source_map_origin_object(
         );
     }
     let null = f64::from_bits(crate::value::TAG_NULL);
-    module_set_field_rooted(&obj, "lineNumber", line.map_or(null, |n| n));
-    module_set_field_rooted(&obj, "columnNumber", col.map_or(null, |n| n));
+    module_set_field_rooted(&obj, "lineNumber", line.unwrap_or(null));
+    module_set_field_rooted(&obj, "columnNumber", col.unwrap_or(null));
     obj.with_mut_ptr(|obj: *mut crate::object::ObjectHeader| module_object_value(obj))
 }
 
@@ -719,7 +719,7 @@ fn source_map_normalize_inline_sources(payload: f64, generated_file: &std::path:
         // The source file need not exist, so canonicalize can legitimately
         // fail. Components still removes lexical `.` segments in that case.
         let normalized: std::path::PathBuf = path.components().collect();
-        let path = std::fs::canonicalize(&path).unwrap_or(normalized);
+        let path = crate::fs::real_path(&path).unwrap_or(normalized);
         let url = crate::module_require::file_url_text::path_to_file_url_string(
             &path.to_string_lossy(),
             cfg!(windows),
@@ -740,7 +740,7 @@ pub extern "C" fn js_module_find_source_map(filename: f64) -> f64 {
     let Some(filename) = module_value_to_string(filename) else {
         return module_undefined();
     };
-    let filename = std::fs::canonicalize(&filename)
+    let filename = crate::fs::real_path(&filename)
         .unwrap_or_else(|_| std::path::PathBuf::from(&filename))
         .to_string_lossy()
         .into_owned();
@@ -766,10 +766,10 @@ pub extern "C" fn js_module_find_source_map(filename: f64) -> f64 {
         .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
         .next()
         .unwrap_or("");
-    let engine = perry_base64::engine::general_purpose::GeneralPurpose::new(
-        &perry_base64::alphabet::STANDARD,
-        perry_base64::engine::general_purpose::GeneralPurposeConfig::new()
-            .with_decode_padding_mode(perry_base64::engine::DecodePaddingMode::Indifferent),
+    let engine = perry_codec::base64::engine::general_purpose::GeneralPurpose::new(
+        &perry_codec::base64::alphabet::STANDARD,
+        perry_codec::base64::engine::general_purpose::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(perry_codec::base64::engine::DecodePaddingMode::Indifferent),
     );
     let Ok(decoded) = engine.decode(encoded) else {
         return module_undefined();

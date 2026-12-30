@@ -255,13 +255,13 @@ pub(crate) unsafe extern "C" fn object_assign_thunk(
     let validated =
         scope.root_nanbox_f64(unsafe { super::super::js_object_assign_validate_target(target) });
     for source in roots.iter().skip(1) {
-        let holder = if interp {
-            unsafe {
+        let holder = interp.map_or(0, |mode| {
+            // SAFETY: a rooted operand of the live call.
+            let holder = unsafe {
                 crate::object::builtin_proto::interp_protected_holder(validated.get_nanbox_f64())
-            }
-        } else {
-            0
-        };
+            };
+            crate::dyn_eval_hooks::holder_in_mode(holder, mode)
+        });
         crate::dyn_eval_hooks::interp_write_scope(holder, || unsafe {
             super::super::js_object_assign_one(validated.get_nanbox_f64(), source.get_nanbox_f64())
         });
@@ -331,7 +331,7 @@ pub(crate) extern "C" fn array_from_async_thunk(
     map_fn: f64,
     this_arg: f64,
 ) -> f64 {
-    crate::promise::async_step::array_from_async_full(this.as_f64(), input, map_fn, this_arg)
+    crate::promise::api_hooks::array_from_async()(this.as_f64(), input, map_fn, this_arg)
 }
 
 pub(crate) extern "C" fn number_is_nan_thunk(
@@ -396,10 +396,9 @@ fn bigint_to_bigint_arg(value: f64) -> f64 {
         }
         if let crate::value::OrdinaryToPrimitiveOutcome::Primitive(p) =
             unsafe { crate::value::ordinary_to_primitive_number_for_add(value) }
+            && p.to_bits() != value.to_bits()
         {
-            if p.to_bits() != value.to_bits() {
-                return bigint_to_bigint_arg(p);
-            }
+            return bigint_to_bigint_arg(p);
         }
     }
     crate::bigint_coerce::to_bigint(value)
@@ -428,7 +427,7 @@ pub(crate) fn bigint_as_n_dispatch(bits_arg: f64, value_arg: f64, signed: bool) 
     let value_bigint = bigint_to_bigint_arg(value_arg);
     let jv = JSValue::from_bits(value_bigint.to_bits());
     let bits = bits_int as u32;
-    let ptr = jv.as_bigint_ptr() as *const crate::bigint::BigIntHeader;
+    let ptr = jv.as_bigint_ptr();
     let r = if signed {
         crate::bigint_hooks::js_bigint_as_int_n(bits, ptr)
     } else {
@@ -584,15 +583,20 @@ pub(crate) extern "C" fn reflect_set_thunk(
     rest: f64,
 ) -> f64 {
     let receiver = rest_first(rest).unwrap_or(target);
-    // R-INTERP-NS: called by interpreted code, it writes for that code.
-    crate::dyn_eval_hooks::interp_write_scope(
-        crate::object::builtin_proto::interp_target(closure, target),
-        || {
-            let [target, key, value, receiver] =
-                crate::builtin_write_guard::checked_reflect_set([target, key, value, receiver]);
-            crate::proxy::js_reflect_set(target, key, value, receiver)
-        },
-    )
+    // R-INTERP-NS: called by interpreted code, it writes for that code; a
+    // receiver beside the target is written indirectly.
+    let mode = if receiver.to_bits() == target.to_bits() {
+        0
+    } else {
+        crate::dyn_eval_hooks::ADDS_ONLY
+    };
+    let holder = crate::object::builtin_proto::interp_target(closure, receiver);
+    let holder = crate::dyn_eval_hooks::holder_in_mode(holder, mode);
+    crate::dyn_eval_hooks::interp_write_scope(holder, || {
+        let [target, key, value, receiver] =
+            crate::builtin_write_guard::checked_reflect_set([target, key, value, receiver]);
+        crate::proxy::js_reflect_set(target, key, value, receiver)
+    })
 }
 
 pub(crate) extern "C" fn reflect_has_thunk(
@@ -1106,6 +1110,15 @@ pub(crate) fn promise_static_function_info(
         "try" => (fn_info!(#[realm(Promise.try)] export crate::object::global_this::bigint_promise::promise_try_static, 2; with_rest(1)), 1),
         _ => return None,
     })
+}
+
+/// Whether `Promise.<name>` is one of the eight statics. Names no thunk, so
+/// that a property read does not link them.
+pub(crate) fn is_promise_static_function(name: &str) -> bool {
+    matches!(
+        name,
+        "resolve" | "reject" | "all" | "race" | "allSettled" | "any" | "withResolvers" | "try"
+    )
 }
 
 pub(crate) fn promise_static_function_spec(name: &str) -> Option<(*const u8, u32, u32, bool)> {

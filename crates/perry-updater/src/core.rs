@@ -7,7 +7,7 @@
 use perry_runtime::buffer::BufferHeader;
 use perry_runtime::{StringHeader, js_string_from_bytes};
 
-use perry_base64::Engine as _;
+use perry_codec::base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 /// Verify an Ed25519 signature over `payload` in-crate via `ed25519-dalek`
@@ -118,7 +118,7 @@ pub extern "C" fn perry_updater_verify_hash(file_path_val: i64, expected_hex_val
     if actual == expected { 1 } else { 0 }
 }
 
-fn compute_sha256_hex(path: &str) -> Option<String> {
+pub(crate) fn compute_sha256_hex(path: &str) -> Option<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
@@ -130,7 +130,7 @@ fn compute_sha256_hex(path: &str) -> Option<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Some(perry_hex::encode(hasher.finalize()))
+    Some(perry_codec::hex::encode(hasher.finalize()))
 }
 
 /// Like `verify_hash`, but returns the actual hex digest of the file (or empty
@@ -193,14 +193,16 @@ pub extern "C" fn perry_updater_verify_signature(
         None => return 0,
     };
 
-    let sig_bytes = match perry_base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) {
-        Ok(b) => b,
-        Err(_) => return 0,
-    };
-    let pk_bytes = match perry_base64::engine::general_purpose::STANDARD.decode(pubkey_b64.trim()) {
-        Ok(b) => b,
-        Err(_) => return 0,
-    };
+    let sig_bytes =
+        match perry_codec::base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) {
+            Ok(b) => b,
+            Err(_) => return 0,
+        };
+    let pk_bytes =
+        match perry_codec::base64::engine::general_purpose::STANDARD.decode(pubkey_b64.trim()) {
+            Ok(b) => b,
+            Err(_) => return 0,
+        };
 
     if sig_bytes.len() != 64 || pk_bytes.len() != 32 {
         return 0;
@@ -251,10 +253,9 @@ pub extern "C" fn perry_updater_verify_signature(
 /// and runs the same verification — any tampering with either the
 /// version string or the binary causes the signature to fail.
 ///
-/// Manifest schemaVersion 2+ uses this path. v1 manifests stay on
-/// `perry_updater_verify_signature` (digest-only) for backwards
-/// compatibility; the @perry/updater TS wrapper dispatches based on
-/// schemaVersion.
+/// `checkForUpdate` accepts only manifests of schemaVersion 2, which use this
+/// one. `perry_updater_verify_signature` (digest-only) stays for programs that
+/// call it themselves, such as copies of `@perry/updater`.
 ///
 /// `sig_b64`: base64-encoded 64-byte Ed25519 signature.
 /// `pubkey_b64`: base64-encoded 32-byte Ed25519 public key.
@@ -291,14 +292,16 @@ pub extern "C" fn perry_updater_verify_signature_v2(
         return 0;
     }
 
-    let sig_bytes = match perry_base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) {
-        Ok(b) => b,
-        Err(_) => return 0,
-    };
-    let pk_bytes = match perry_base64::engine::general_purpose::STANDARD.decode(pubkey_b64.trim()) {
-        Ok(b) => b,
-        Err(_) => return 0,
-    };
+    let sig_bytes =
+        match perry_codec::base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) {
+            Ok(b) => b,
+            Err(_) => return 0,
+        };
+    let pk_bytes =
+        match perry_codec::base64::engine::general_purpose::STANDARD.decode(pubkey_b64.trim()) {
+            Ok(b) => b,
+            Err(_) => return 0,
+        };
 
     if sig_bytes.len() != 64 || pk_bytes.len() != 32 {
         return 0;
@@ -342,11 +345,11 @@ pub extern "C" fn perry_updater_verify_signature_v2(
 // ============================================================================
 
 /// Write a sentinel JSON payload to a path. Caller passes the full JSON string;
-/// schema is owned by the TS layer (`@perry/updater`). Returns 1 on
+/// schema is owned by the TypeScript half of `perry/updater`. Returns 1 on
 /// success, 0 on any IO failure.
 ///
 /// Creates the parent directory if missing. The write is atomic: writes to
-/// `<path>.tmp` then renames over `<path>`.
+/// `<path>.<pid>.tmp` then renames over `<path>`.
 #[unsafe(no_mangle)]
 pub extern "C" fn perry_updater_write_sentinel(
     sentinel_path_val: i64,
@@ -361,13 +364,13 @@ pub extern "C" fn perry_updater_write_sentinel(
         None => return 0,
     };
 
-    if let Some(parent) = std::path::Path::new(&path).parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+    if let Some(parent) = std::path::Path::new(&path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
     }
 
-    let tmp = format!("{}.tmp", path);
+    let tmp = format!("{}.{}.tmp", path, std::process::id());
     if std::fs::write(&tmp, payload.as_bytes()).is_err() {
         return 0;
     }
@@ -505,7 +508,7 @@ mod tests {
 
         let mut hasher = Sha256::new();
         hasher.update(b"hello, perry");
-        let expected = perry_hex::encode(hasher.finalize());
+        let expected = perry_codec::hex::encode(hasher.finalize());
 
         let path_str = file.to_string_lossy().to_string();
         assert_eq!(
@@ -548,8 +551,9 @@ mod tests {
         let digest = h.finalize();
         let sig = signing.sign(&digest);
 
-        let sig_b64 = perry_base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
-        let pk_b64 = perry_base64::engine::general_purpose::STANDARD.encode(verifying.to_bytes());
+        let sig_b64 = perry_codec::base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        let pk_b64 =
+            perry_codec::base64::engine::general_purpose::STANDARD.encode(verifying.to_bytes());
 
         let path_str = file.to_string_lossy().to_string();
         assert_eq!(
@@ -614,9 +618,11 @@ mod tests {
         v2_payload.extend_from_slice(&digest);
         v2_payload.extend_from_slice(version.as_bytes());
         let v2_sig = signing.sign(&v2_payload);
-        let v2_sig_b64 = perry_base64::engine::general_purpose::STANDARD.encode(v2_sig.to_bytes());
+        let v2_sig_b64 =
+            perry_codec::base64::engine::general_purpose::STANDARD.encode(v2_sig.to_bytes());
 
-        let pk_b64 = perry_base64::engine::general_purpose::STANDARD.encode(verifying.to_bytes());
+        let pk_b64 =
+            perry_codec::base64::engine::general_purpose::STANDARD.encode(verifying.to_bytes());
         let path_str = file.to_string_lossy().to_string();
 
         // (1) Happy path: v2 sig + matching version.
@@ -635,7 +641,8 @@ mod tests {
         // no version bound in) must FAIL v2 verify, even when the
         // version label happens to match.
         let v1_sig = signing.sign(&digest);
-        let v1_sig_b64 = perry_base64::engine::general_purpose::STANDARD.encode(v1_sig.to_bytes());
+        let v1_sig_b64 =
+            perry_codec::base64::engine::general_purpose::STANDARD.encode(v1_sig.to_bytes());
         assert_eq!(
             perry_updater_verify_signature_v2(
                 make_str(&path_str),

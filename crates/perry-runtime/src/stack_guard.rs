@@ -35,8 +35,9 @@ struct Published {
     /// [`js_stack_overflow`] builds its error; 0 while unknown.
     limit: usize,
     relaxed: usize,
-    /// `[low, top)` of the stack: the top is 0 while unknown, the low 0 where
-    /// only the top is known. See [`on_live_native_stack`].
+    /// `[low, top)` of the stack, both 0 while unknown. See
+    /// [`on_live_native_stack`].
+    #[cfg(any(test, debug_assertions))]
     low: usize,
     top: usize,
 }
@@ -45,7 +46,13 @@ struct Published {
 // the hot-TLS fill, which that macro's accessor would re-enter.
 thread_local! {
     static LIMITS: Cell<Published> = const {
-        Cell::new(Published { limit: 0, relaxed: 0, low: 0, top: 0 })
+        Cell::new(Published {
+            limit: 0,
+            relaxed: 0,
+            #[cfg(any(test, debug_assertions))]
+            low: 0,
+            top: 0,
+        })
     };
 }
 
@@ -76,7 +83,24 @@ fn stack_bounds() -> Option<(usize, usize)> {
     (top != 0 && size != 0 && top > size).then(|| (top - size, size))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+/// `(lowest usable address, size)` of the calling thread's stack: the whole
+/// reservation, which the system commits page by page as frames reach it.
+#[cfg(windows)]
+fn stack_bounds() -> Option<(usize, usize)> {
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: a query about the calling thread that fills both words.
+    unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
+    }
+    (low != 0 && high > low).then(|| (low, high - low))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
 fn stack_bounds() -> Option<(usize, usize)> {
     None
 }
@@ -107,14 +131,8 @@ pub(crate) fn runs_on_published_stack() -> bool {
     top == 0 || (low <= here && here < top)
 }
 
-/// `(low, exclusive top)` of the stack `bounds` describes. Windows has no
-/// stack overflow limit (`stack_bounds` is `None` there), but its frames
-/// still need [`on_live_native_stack`]: its top is the TEB's stack base.
+/// `(low, exclusive top)` of the stack `bounds` describes.
 fn stack_range_of(bounds: Option<(usize, usize)>) -> (usize, usize) {
-    #[cfg(target_os = "windows")]
-    if bounds.is_none() {
-        return (0, crate::gc::get_stack_bottom());
-    }
     bounds.map_or((0, 0), |(low, size)| (low, low.saturating_add(size)))
 }
 
@@ -125,7 +143,8 @@ pub(crate) fn publish_stack_limit() {
         return;
     }
     let bounds = stack_bounds();
-    let (range_low, top) = stack_range_of(bounds);
+    let range = stack_range_of(bounds);
+    let top = range.1;
     let (limit, relaxed) = bounds.map_or((0, 0), |(low, size)| {
         (low + reserve(size), low + reserve(size) / 2)
     });
@@ -133,7 +152,8 @@ pub(crate) fn publish_stack_limit() {
         l.set(Published {
             limit,
             relaxed,
-            low: range_low,
+            #[cfg(any(test, debug_assertions))]
+            low: range.0,
             top,
         })
     });
@@ -266,7 +286,12 @@ mod tests {
         assert_eq!(super::reserve(8 << 20), 1 << 20);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    ))]
     #[test]
     fn published_limit_is_below_the_current_frame() {
         std::thread::spawn(|| {

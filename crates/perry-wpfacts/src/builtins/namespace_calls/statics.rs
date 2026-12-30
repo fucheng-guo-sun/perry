@@ -95,6 +95,7 @@ fn promise_capability_this(
             site: c.site,
             region: m.calls[call as usize].region,
             fwd_of: None,
+            own_to: None,
         },
     ) {
         m.promise_cap_calls.insert(mc);
@@ -299,7 +300,7 @@ pub(crate) fn process_emitter_call(m: &mut Model, name: &str, call: CallId) -> b
         process_capture_registered(m, call);
         return false;
     }
-    if m.unit_mode || members::realm_entry(&format!("process.{name}")).is_none() {
+    if members::realm_entry(&format!("process.{name}")).is_none() {
         return false;
     }
     process_emitter(m, name, call)
@@ -309,10 +310,10 @@ pub(crate) fn process_emitter_call(m: &mut Model, name: &str, call: CallId) -> b
 /// method that takes one is ToString'd (os_process_emitter.rs
 /// `coerce_event_name`), the listeners run with `this` undefined.
 fn process_emitter(m: &mut Model, name: &str, call: CallId) -> bool {
-    if !matches!(name, "setMaxListeners" | "getMaxListeners" | "eventNames") {
-        if let Some(&e) = m.calls[call as usize].arg(0) {
-            string_methods::to_prim(m, e, "process event name");
-        }
+    if !matches!(name, "setMaxListeners" | "getMaxListeners" | "eventNames")
+        && let Some(&e) = m.calls[call as usize].arg(0)
+    {
+        string_methods::to_prim(m, e, "process event name");
     }
     let event_may_be_error = native_protocol::emit_event_may_be_error(m, call);
     let p = m.tok(TokKind::Builtin(BuiltinNs::Process));
@@ -336,9 +337,6 @@ fn process_declared(
     m: &Model,
     name: &str,
 ) -> Option<&'static perry_hir::realm_manifest::RealmEntry> {
-    if m.unit_mode {
-        return None;
-    }
     let identity = m.namespace_property(BuiltinNs::Process, name)?.native?;
     effects::declared_member(identity)
 }
@@ -355,17 +353,17 @@ pub(in crate::builtins) fn ns_method_inner(
     }
     // HOSTSURF: a global a provider declares is called as the provider's
     // member (`host::effects::global_call`), not by perry's model of it.
-    if let (BuiltinNs::Other | BuiltinNs::GlobalThis, Some(n)) = (ns, name) {
-        if crate::host::effects::global_call(m, n, call) {
-            return;
-        }
+    if let (BuiltinNs::Other | BuiltinNs::GlobalThis, Some(n)) = (ns, name)
+        && crate::host::effects::global_call(m, n, call)
+    {
+        return;
     }
     // A provider's `console` (it replaces perry's): `console.log(x)`, lowered
     // as `log` on the global sentinel, calls the provider's member.
-    if let (BuiltinNs::Other, Some(n)) = (ns, name) {
-        if crate::host::effects::console_call(m, n, call) {
-            return;
-        }
+    if let (BuiltinNs::Other, Some(n)) = (ns, name)
+        && crate::host::effects::console_call(m, n, call)
+    {
+        return;
     }
     // The step driver of an async function (perry-transform
     // generator/lower/async_step.rs, resume.rs) settles its promise with
@@ -376,18 +374,17 @@ pub(in crate::builtins) fn ns_method_inner(
     // the global object, so no store replaces it. That is %Promise%.reject /
     // .resolve with this = %Promise% (ECMA-262 27.2.4.6, 27.2.4.7): a fresh
     // promise settled by the argument; no program code runs at the call.
-    if ns == BuiltinNs::Other {
-        if let Some(n @ ("resolve" | "reject")) = name {
-            m.diagnostic_builtin(call, |_| format!("Promise.{n}"));
-            return promise_resolve_reject(m, n, call);
-        }
+    if ns == BuiltinNs::Other
+        && let Some(n @ ("resolve" | "reject")) = name
+    {
+        m.diagnostic_builtin(call, |_| format!("Promise.{n}"));
+        return promise_resolve_reject(m, n, call);
     }
-    if let Some(name) = name {
-        if matches!(members::ns_member(ns, name), Some(Some(Mem::Fn)))
-            || ns == BuiltinNs::Other && (identified || global_function(m, name))
-        {
-            m.diagnostic_builtin(call, |_| format!("{ns:?}.{name}"));
-        }
+    if let Some(name) = name
+        && (matches!(members::ns_member(ns, name), Some(Some(Mem::Fn)))
+            || ns == BuiltinNs::Other && (identified || global_function(m, name)))
+    {
+        m.diagnostic_builtin(call, |_| format!("{ns:?}.{name}"));
     }
     // A solved call through the `node:vm` module object (`const vm =
     // require("vm"); (0, vm.runInNewContext)(src, ctx)`): its functions
@@ -457,8 +454,10 @@ pub(in crate::builtins) fn ns_method_inner(
             let b = m.atom("console");
             opaque_written(m, g, b, NativeMiss::Call(g, call))
         };
+        // Rule R-HOLDER-WRITTEN: or its interface prototype's member
+        // (`Performance.prototype.now`), where the object inherits it.
         let replaced =
-            !builtin_function(m, t) && opaque_written(m, t, a, NativeMiss::Call(t, call));
+            !builtin_function(m, t) && holder_written(m, t, a, NativeMiss::Call(t, call));
         if rebound || replaced {
             let prev = m.cur_this.replace(t);
             unknown_method(
@@ -480,22 +479,24 @@ pub(in crate::builtins) fn ns_method_inner(
     {
         return;
     }
-    if identified && ns == BuiltinNs::Process && name == "getBuiltinModule" {
-        if let Some(atom) = m.call_lit.get(&call).copied() {
-            let specifier = m.atoms[atom as usize].clone();
-            let ret = m.calls[call as usize].ret;
-            if builtin_resolver_result(m, &specifier, ret) {
-                return;
-            }
-            // Any other supported builtin: process.rs builtin_module_value
-            // gives cjs_default.rs native_module_get_builtin_module_value,
-            // the module's namespace object (`builtin_module_tok`, as a
-            // `require` of the literal names it).
-            let name = perry_realm_table::supported_builtin_module_name(&specifier);
-            if let Some(t) = name.and_then(|n| builtin_module_tok(m, n)) {
-                m.add_tok(ret, t);
-                return;
-            }
+    if identified
+        && ns == BuiltinNs::Process
+        && name == "getBuiltinModule"
+        && let Some(atom) = m.call_lit.get(&call).copied()
+    {
+        let specifier = m.atoms[atom as usize].clone();
+        let ret = m.calls[call as usize].ret;
+        if builtin_resolver_result(m, &specifier, ret) {
+            return;
+        }
+        // Any other supported builtin: process.rs builtin_module_value
+        // gives cjs_default.rs native_module_get_builtin_module_value,
+        // the module's namespace object (`builtin_module_tok`, as a
+        // `require` of the literal names it).
+        let name = perry_realm_table::supported_builtin_module_name(&specifier);
+        if let Some(t) = name.and_then(|n| builtin_module_tok(m, n)) {
+            m.add_tok(ret, t);
+            return;
         }
     }
     if ns == BuiltinNs::Process && process_emitter_call(m, name, call) {
@@ -560,9 +561,7 @@ pub(in crate::builtins) fn ns_method_inner(
                 BuiltinNs::Stderr => "stderr",
                 _ => "stdin",
             };
-            let declared = (!m.unit_mode)
-                .then(|| effects::declared_static(&format!("process.{stream}.{n}")))
-                .flatten();
+            let declared = effects::declared_static(&format!("process.{stream}.{n}"));
             host_call(m, ns, n, n, call, |m| match declared {
                 Some(e) => effects::run_function(m, e, call),
                 None => unknown_ns_method(m, call, &format!("argument of host {ns:?}.{n}"), ns),
@@ -635,8 +634,7 @@ pub(in crate::builtins) fn ns_method_inner(
         // (ECMA-262 13.3.6.1 EvaluateCall, 9.1.1.4.6 GetBindingValue), as
         // the bare call of a module no Worker runs does (gen_call.rs S8).
         (BuiltinNs::Other, "postMessage")
-            if !m.unit_mode
-                && native_protocol::sentinel_user_global(m, "postMessage")
+            if native_protocol::sentinel_user_global(m, "postMessage")
                 && m.calls[call as usize].spread.is_empty() =>
         {
             let g = m.tok(TokKind::Builtin(BuiltinNs::GlobalThis));
@@ -660,7 +658,7 @@ pub(in crate::builtins) fn ns_method_inner(
         // A global function the realm declares (`fetch`), while the global
         // holds it: what its declaration says. A write under the name (now,
         // or later in the solve: the replay) is the unknown call again.
-        (BuiltinNs::Other, n) if !m.unit_mode && effects::declared_function(n).is_some() => {
+        (BuiltinNs::Other, n) if effects::declared_function(n).is_some() => {
             let e = effects::declared_function(n).expect("the guard found it");
             let g = m.tok(TokKind::Builtin(BuiltinNs::GlobalThis));
             let a = m.atom(n);
@@ -944,7 +942,7 @@ pub(in crate::builtins) fn ns_method_inner(
             let ret = m.calls[call as usize].ret;
             match m.call_lit.get(&call).copied() {
                 Some(a) => {
-                    let name = format!("{}{}", crate::model::SF_PREFIX, &m.atoms[a as usize]);
+                    let name = format!("{}{}", crate::model::SF_PREFIX, m.atoms[a as usize]);
                     let sy = m.atom(&name);
                     let syms = m.str_set(&[sy]);
                     m.add_sy(ret, &[], prim::SYMBOL, STRS_NONE, syms);
@@ -1164,7 +1162,7 @@ pub(in crate::builtins) fn ns_method_inner(
         // (`loads::tok_load`, REALMVAL: a key it lacks reads `undefined`, or
         // what a write stored). A call of the member's own value
         // (`identified`) is that value's call, not a lookup.
-        (_, n) if !identified && declaration_answers_keys(m, ns) => {
+        (_, n) if !identified && declaration_answers_keys(ns) => {
             let t = m.tok(TokKind::Builtin(ns));
             let a = m.atom(n);
             m.call_read_member(t, Key::Named(a), call)
@@ -1241,13 +1239,12 @@ fn stdio_layout_call(m: &mut Model, ns: BuiltinNs, n: &str, has: members::StdioH
             V::Undefined | V::Null | V::Boolean | V::Number | V::String | V::Symbol => {}
             // A method of the TTY chain (`node:stream.Readable.prototype.pause`)
             // runs its prototype declaration where the runtime makes one.
-            V::Reference(r) => match (!m.unit_mode)
-                .then(|| effects::declared_static(r).or_else(|| effects::declared_proto_method(r)))
-                .flatten()
-            {
-                Some(e) => effects::run_function(m, e, call),
-                None => unknown_ns_method(m, call, &why, ns),
-            },
+            V::Reference(r) => {
+                match effects::declared_static(r).or_else(|| effects::declared_proto_method(r)) {
+                    Some(e) => effects::run_function(m, e, call),
+                    None => unknown_ns_method(m, call, &why, ns),
+                }
+            }
             _ => unknown_ns_method(m, call, &why, ns),
         },
         _ => unknown_ns_method(m, call, &why, ns),

@@ -339,13 +339,13 @@ fn eval_unary(ctx: &Ctx, u: &ast::UnaryExpr, env_idx: usize) -> f64 {
     match u.op {
         TypeOf => {
             // `typeof missingIdent` must not throw.
-            if let ast::Expr::Ident(i) = u.arg.as_ref() {
-                if !env::is_bound(root_get(env_idx), &i.sym) && !global_has_own(ctx, &i.sym) {
-                    let special =
-                        matches!(&*i.sym, "undefined" | "NaN" | "Infinity" | "globalThis");
-                    if !special {
-                        return bridge::make_string("undefined");
-                    }
+            if let ast::Expr::Ident(i) = u.arg.as_ref()
+                && !env::is_bound(root_get(env_idx), &i.sym)
+                && !global_has_own(ctx, &i.sym)
+            {
+                let special = matches!(&*i.sym, "undefined" | "NaN" | "Infinity" | "globalThis");
+                if !special {
+                    return bridge::make_string("undefined");
                 }
             }
             let v = eval_expr(ctx, &u.arg, env_idx);
@@ -527,7 +527,9 @@ fn eval_opt_chain(ctx: &Ctx, o: &ast::OptChainExpr, env_idx: usize) -> f64 {
             }
             let callee_idx = root_push(callee);
             let this_idx = root_push(this);
+            let by_name = calls_by_name(ctx, &call.callee, env_idx);
             let args = eval_args(ctx, &call.args, env_idx);
+            mark_by_name(by_name, root_get(callee_idx), &args);
             let result = call_with_args(root_get(callee_idx), root_get(this_idx), &args);
             roots_truncate(callee_idx);
             result
@@ -713,6 +715,21 @@ fn is_string_codegen_callee(ctx: &Ctx, callee: f64) -> bool {
     })
 }
 
+/// Is this a call by the name `Function` in a text that runs? It may run what a
+/// marked call may (`crate::text_rule`). Asked before the arguments are
+/// evaluated: they are no roots, and the scope chain can call hooks.
+fn calls_by_name(ctx: &Ctx, callee: &ast::Expr, env_idx: usize) -> bool {
+    crate::text_rule::is_set()
+        && matches!(callee, ast::Expr::Ident(name) if name.sym == "Function")
+        && env::is_global(root_get(env_idx), "Function", root_get(ctx.global_idx))
+}
+
+fn mark_by_name(by_name: bool, callee: f64, args: &[f64]) {
+    if by_name && let Some(text) = args.last() {
+        crate::text_rule::js_text_mark(callee, *text);
+    }
+}
+
 fn is_wasm_namespace(ctx: &Ctx, value: f64) -> bool {
     let scope = crate::gc::RuntimeHandleScope::new();
     let value = scope.root_nanbox_f64(value);
@@ -765,37 +782,42 @@ fn eval_call(ctx: &Ctx, c: &ast::CallExpr, env_idx: usize) -> f64 {
         ast::Callee::Super(_) => throw_unsupported("super(…) call"),
         ast::Callee::Import(_) => throw_unsupported("dynamic import in interpreted code"),
     };
-    if let ast::Expr::Ident(ident) = callee.as_ref() {
-        if ident.sym.as_ref() == "eval" {
-            let resolved = eval_ident(ctx, "eval", env_idx);
-            let resolved_idx = root_push(resolved);
-            let intrinsic_eval = bridge::get_member(root_get(ctx.intrinsics_idx), "eval");
-            if root_get(resolved_idx).to_bits() != intrinsic_eval.to_bits() {
+    if let ast::Expr::Ident(ident) = callee.as_ref()
+        && ident.sym.as_ref() == "eval"
+    {
+        let resolved = eval_ident(ctx, "eval", env_idx);
+        let resolved_idx = root_push(resolved);
+        let intrinsic_eval = bridge::get_member(root_get(ctx.intrinsics_idx), "eval");
+        if root_get(resolved_idx).to_bits() != intrinsic_eval.to_bits() {
+            roots_truncate(resolved_idx);
+        } else {
+            let args = eval_args(ctx, &c.args, env_idx);
+            let source = args.first().copied().unwrap_or_else(bridge::undefined);
+            let Some(source) = bridge::read_string(source) else {
                 roots_truncate(resolved_idx);
-            } else {
-                let args = eval_args(ctx, &c.args, env_idx);
-                let source = args.first().copied().unwrap_or_else(bridge::undefined);
-                let Some(source) = bridge::read_string(source) else {
-                    roots_truncate(resolved_idx);
-                    return source;
-                };
-                if !ctx.strings_allowed {
-                    bridge::throw_eval_error(
-                        "Code generation from strings disallowed for this context",
-                    );
-                }
-                let result = super::eval_direct_in(
-                    &source,
-                    root_get(ctx.global_idx),
-                    root_get(ctx.intrinsics_idx),
-                    root_get(env_idx),
-                    root_get(ctx.variable_env_idx),
-                    ctx.strings_allowed,
-                    ctx.wasm_allowed,
+                return source;
+            };
+            if !ctx.strings_allowed {
+                bridge::throw_eval_error(
+                    "Code generation from strings disallowed for this context",
                 );
-                roots_truncate(resolved_idx);
-                return result;
             }
+            if crate::text_rule::is_set()
+                && !env::is_global(root_get(env_idx), "eval", root_get(ctx.global_idx))
+            {
+                crate::text_rule::enter().check_eval(&source);
+            }
+            let result = super::eval_direct_in(
+                &source,
+                root_get(ctx.global_idx),
+                root_get(ctx.intrinsics_idx),
+                root_get(env_idx),
+                root_get(ctx.variable_env_idx),
+                ctx.strings_allowed,
+                ctx.wasm_allowed,
+            );
+            roots_truncate(resolved_idx);
+            return result;
         }
     }
     match callee.as_ref() {
@@ -920,12 +942,14 @@ fn eval_call(ctx: &Ctx, c: &ast::CallExpr, env_idx: usize) -> f64 {
             let this_idx = root_push(this);
             let codegen_blocked =
                 !ctx.strings_allowed && is_string_codegen_callee(ctx, root_get(callee_idx));
+            let by_name = calls_by_name(ctx, other, env_idx);
             let args = eval_args(ctx, &c.args, env_idx);
             if codegen_blocked {
                 bridge::throw_eval_error(
                     "Code generation from strings disallowed for this context",
                 );
             }
+            mark_by_name(by_name, root_get(callee_idx), &args);
             let result = call_with_args(root_get(callee_idx), root_get(this_idx), &args);
             roots_truncate(callee_idx);
             result
@@ -1033,6 +1057,7 @@ fn eval_new(ctx: &Ctx, n: &ast::NewExpr, env_idx: usize) -> f64 {
         !ctx.strings_allowed && is_string_codegen_callee(ctx, root_get(callee_idx));
     let wasm_codegen_blocked =
         !ctx.wasm_allowed && is_wasm_module_constructor(ctx, root_get(callee_idx));
+    let by_name = calls_by_name(ctx, &n.callee, env_idx);
     let args = eval_args(ctx, args_ast, env_idx);
     if codegen_blocked {
         bridge::throw_eval_error("Code generation from strings disallowed for this context");
@@ -1040,6 +1065,7 @@ fn eval_new(ctx: &Ctx, n: &ast::NewExpr, env_idx: usize) -> f64 {
     if wasm_codegen_blocked {
         bridge::throw_wasm_codegen_error("WebAssembly.Module");
     }
+    mark_by_name(by_name, root_get(callee_idx), &args);
     let result = bridge::construct(root_get(callee_idx), &args);
     let result_idx = root_push(result);
     let result = [

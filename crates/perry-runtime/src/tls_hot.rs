@@ -52,9 +52,9 @@
 //! declaration generates its own storage, its own resolver and its own typed
 //! key, so the cross-cast hazard above cannot be expressed — and it installs a
 //! teardown guard exactly when the value has a destructor, which the named
-//! fields do not have at all. `scripts/check_thread_locals.py` makes a new raw
+//! fields do not have at all. `scripts/check/check_thread_locals.py` makes a new raw
 //! `thread_local!` a build error unless it is recorded as deliberately cold,
-//! and `scripts/tls_budget_gate.sh` measures the outcome on two programs whose
+//! and `scripts/test/tls_budget_gate.sh` measures the outcome on two programs whose
 //! paths are deliberately *not* among these seventeen.
 //!
 //! # Lifetime
@@ -103,6 +103,14 @@ pub use std::thread::AccessError;
 
 use std::cell::{Cell, UnsafeCell};
 
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+mod single_thread;
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+pub use single_thread::{HotRef, LazyStatic, LocalKey, StaticCell};
+/// The key type `thread_local!` declares in this crate.
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+pub use std::thread::LocalKey;
+
 /// How many generic [`HotKey`] slots one thread's cache can hold.
 ///
 /// One `*mut u8` each, in `__thread_bss`, so the cost is address space rather
@@ -112,7 +120,7 @@ use std::cell::{Cell, UnsafeCell};
 /// Overflow is *correct* — a declaration that cannot get a slot simply falls
 /// back to the plain `thread_local!` path forever — but it is **silent**, which
 /// is precisely the failure mode this file exists to abolish. So two things
-/// watch it: `scripts/check_thread_locals.py` fails the build when the
+/// watch it: `scripts/check/check_thread_locals.py` fails the build when the
 /// declaration count approaches this ceiling, and `claimed_slots` lets the
 /// runtime budget gate reject a run that reached it.
 pub const HOT_SLOT_CAPACITY: usize = 768;
@@ -201,6 +209,8 @@ pub(crate) struct HotTls {
     pub(crate) agent_commit: *mut u8,
     pub(crate) agent_layout_image: *mut u8,
     pub(crate) agent_word_dir: *mut u8,
+    pub(crate) typed_array_prototypes: *mut u8,
+    pub(crate) builtin_prototype_nodes: *mut u8,
 }
 
 /// Byte offsets generated code hard-codes into its inline hot-cache access
@@ -267,6 +277,8 @@ impl HotTls {
         agent_commit: std::ptr::null_mut(),
         agent_layout_image: std::ptr::null_mut(),
         agent_word_dir: std::ptr::null_mut(),
+        typed_array_prototypes: std::ptr::null_mut(),
+        builtin_prototype_nodes: std::ptr::null_mut(),
     };
 }
 
@@ -319,6 +331,8 @@ fn fill(slots: *mut HotTls) {
         (*slots).agent_commit = crate::object::shapes::agent_commit_hot_addr();
         (*slots).agent_layout_image = crate::object::class_image::agent_layout_image_hot_addr();
         (*slots).agent_word_dir = crate::object::shapes::agent_word_dir_hot_addr();
+        (*slots).typed_array_prototypes = crate::object::typed_array_chain::cells::hot_addr();
+        (*slots).builtin_prototype_nodes = crate::object::layout_probe::nodes_hot_addr();
         // Last, and the field `hot()` tests: every other slot is already
         // written by the time this one is non-null, so a re-entrant call from
         // inside one of the providers above cannot observe a half-filled cache
@@ -843,7 +857,7 @@ fn linked_ordinal(addr: usize) -> Option<usize> {
     let lo = entries.as_ptr() as usize;
     let off = addr.checked_sub(lo)?;
     let size = std::mem::size_of::<SlotId>();
-    (off < entries.len() * size && off % size == 0).then(|| off / size)
+    (off < std::mem::size_of_val(entries) && off % size == 0).then(|| off / size)
 }
 
 /// The first index handed out by name: just past this image's link-time ones.
@@ -1126,6 +1140,8 @@ pub trait HotResolve: 'static {
     /// Resolve this thread's storage the ordinary way, arm its teardown guard
     /// with `idx` (drop-free storage has none) and return the address of its
     /// *value*. Cold path only: never called once the slot is populated.
+    /// Single-threaded wasm has no slots, so there it is every access
+    /// ([`single_thread`]).
     fn resolve(idx: u32) -> Result<*mut u8, AccessError>;
 }
 
@@ -1150,6 +1166,7 @@ unsafe impl<T: 'static, R: HotResolve> Sync for HotKey<T, R> {}
 
 /// This thread's cached value address for `slot`, or null when the slot is
 /// unclaimed, past the cache or not yet published on this thread.
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 #[inline(always)]
 fn cached(slot: &SlotId) -> *mut u8 {
     let idx = slot.raw();
@@ -1178,6 +1195,7 @@ unsafe fn value_of<T: 'static>(value: *mut u8) -> &'static T {
 
 /// Claim the shared declaration slot, reuse any published storage, or resolve
 /// through the real `thread_local!` and publish it for this thread.
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 #[cold]
 #[inline(never)]
 fn resolve_and_cache<R: HotResolve>(slot: &'static SlotId) -> Result<*mut u8, AccessError> {
@@ -1204,6 +1222,7 @@ fn resolve_and_cache<R: HotResolve>(slot: &'static SlotId) -> Result<*mut u8, Ac
     Ok(value)
 }
 
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 #[cold]
 #[inline(never)]
 fn expect_live<T: 'static>(cell: Result<*mut u8, AccessError>) -> &'static T {
@@ -1222,6 +1241,17 @@ impl<T: 'static, R: HotResolve> HotKey<T, R> {
         }
     }
 
+    /// This declaration's claimed slot index, or a sentinel
+    /// `>= HOT_SLOT_CAPACITY` if it has none. Liveness instrumentation: a test
+    /// that does not check this passes identically when the cache is inert.
+    #[doc(hidden)]
+    pub fn slot_index(&'static self) -> u32 {
+        self.slot.raw()
+    }
+}
+
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+impl<T: 'static, R: HotResolve> HotKey<T, R> {
     /// Borrow this thread's value.
     ///
     /// The fast path is: one load of the declaration's index, the [`hot`]
@@ -1271,14 +1301,6 @@ impl<T: 'static, R: HotResolve> HotKey<T, R> {
         expect_live(resolve_and_cache::<R>(&self.slot))
     }
 
-    /// This declaration's claimed slot index, or a sentinel
-    /// `>= HOT_SLOT_CAPACITY` if it has none. Liveness instrumentation: a test
-    /// that does not check this passes identically when the cache is inert.
-    #[doc(hidden)]
-    pub fn slot_index(&'static self) -> u32 {
-        self.slot.raw()
-    }
-
     /// A handle to this key that does not name its resolver type, for holders
     /// that pick one of several keys at run time. Its cold path is a call
     /// through a pointer to this key's own `resolve_and_cache`.
@@ -1293,23 +1315,28 @@ impl<T: 'static, R: HotResolve> HotKey<T, R> {
 
 /// A [`HotKey`] with its resolver type erased: same fast path, but the cold
 /// path calls the key's `resolve_and_cache` through a function pointer.
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 pub struct HotRef<T: 'static> {
     slot: &'static SlotId,
     resolve: fn(&'static SlotId) -> Result<*mut u8, AccessError>,
     _not_send: std::marker::PhantomData<*const T>,
 }
 
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 impl<T: 'static> Clone for HotRef<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 impl<T: 'static> Copy for HotRef<T> {}
 
 // SAFETY: as for `HotKey`: a handle that only ever resolves the calling
 // thread's own cell.
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 unsafe impl<T: 'static> Sync for HotRef<T> {}
 
+#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 impl<T: 'static> HotRef<T> {
     /// As [`HotKey::with`].
     #[inline(always)]
@@ -1507,6 +1534,25 @@ macro_rules! __perry_linked_slot {
 #[macro_export]
 macro_rules! __perry_thread_local_resolver {
     ($name:ident, $t:ty, const $init:block) => {
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+        $crate::__perry_single_thread_resolver! { $name, $t, const $init }
+        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+        $crate::__perry_threaded_resolver! { $name, $t, const $init }
+    };
+    ($name:ident, $t:ty, expr ($init:expr_2021)) => {
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+        $crate::__perry_single_thread_resolver! { $name, $t, expr ($init) }
+        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+        $crate::__perry_threaded_resolver! { $name, $t, expr ($init) }
+    };
+}
+
+/// [`__perry_thread_local_resolver`] on a target with threads: a
+/// `std::thread_local!` whose address the cache holds.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __perry_threaded_resolver {
+    ($name:ident, $t:ty, const $init:block) => {
         type Storage = $crate::tls_hot::HotCell<$t, { ::core::mem::needs_drop::<$t>() as usize }>;
         $crate::__perry_thread_local_storage!(Storage, const $init);
         impl $crate::tls_hot::HotResolve for $name {
@@ -1598,6 +1644,23 @@ macro_rules! __perry_thread_local_storage {
 
 #[cfg(test)]
 mod provider_tests;
+
+/// The claimed names from claim index `from` on, in index order (image run
+/// capture and its replay check).
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+pub(crate) fn claims_in_order(from: u32) -> Vec<(Vec<u8>, u32)> {
+    let m = CLAIM_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut v: Vec<(Vec<u8>, u32)> = m
+        .iter()
+        .filter(|&(_, &i)| i >= from)
+        .map(|(k, &i)| (k.clone(), i))
+        .collect();
+    crate::cold_sort::sort_by_key(&mut v, |e| e.1);
+    v
+}
 
 #[cfg(test)]
 mod tests {
@@ -1699,6 +1762,16 @@ mod tests {
             crate::object::shapes::agent_word_dir_hot_addr(),
             "agent_word_dir"
         );
+        assert_eq!(
+            hot.typed_array_prototypes,
+            crate::object::typed_array_chain::cells::hot_addr(),
+            "typed_array_prototypes"
+        );
+        assert_eq!(
+            hot.builtin_prototype_nodes,
+            crate::object::layout_probe::nodes_hot_addr(),
+            "builtin_prototype_nodes"
+        );
     }
 
     /// No slot may be null after `hot()` — a null would mean `fill` skipped a
@@ -1730,6 +1803,7 @@ mod tests {
             ("agent_commit", hot.agent_commit),
             ("agent_layout_image", hot.agent_layout_image),
             ("agent_word_dir", hot.agent_word_dir),
+            ("typed_array_prototypes", hot.typed_array_prototypes),
         ] {
             assert!(!ptr.is_null(), "{name} slot was left null by fill()");
         }
@@ -2195,21 +2269,4 @@ mod tests {
             super::HotCell<std::cell::RefCell<Vec<u64>>, 1>,
         >());
     }
-}
-
-/// The claimed names from claim index `from` on, in index order (image run
-/// capture and its replay check).
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn claims_in_order(from: u32) -> Vec<(Vec<u8>, u32)> {
-    let m = CLAIM_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut v: Vec<(Vec<u8>, u32)> = m
-        .iter()
-        .filter(|&(_, &i)| i >= from)
-        .map(|(k, &i)| (k.clone(), i))
-        .collect();
-    crate::cold_sort::sort_by_key(&mut v, |e| e.1);
-    v
 }

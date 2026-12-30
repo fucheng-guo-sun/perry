@@ -90,6 +90,15 @@ pub(crate) fn declared_symbol_member<'a>(
     member.known_symbol()
 }
 
+/// The layouts and instance cells of the declared classes.
+pub(crate) struct DeclaredCells<'a> {
+    pub(crate) layouts: &'a crate::layout_families::ProgramLayouts,
+    pub(crate) fresh: &'a std::collections::HashSet<u32>,
+    /// R-CLASS-KEY-CELL: per local class id, the seed list cell its keys
+    /// global holds, that global's field count and the birth rep.
+    pub(crate) instance_cells: &'a std::collections::HashMap<u32, (String, u32, u64)>,
+}
+
 /// The declaration constants of `local_classes` (classes this module
 /// defines, keyed by their ClassId). `info_ref` names (and requests) the
 /// `JsFunctionInfo` global of a body. A class with no instance member and no
@@ -100,16 +109,16 @@ pub(super) fn class_declaration_globals(
     strings: &StringPool,
     module_prefix: &str,
     info_ref: &mut dyn FnMut(&str) -> String,
-    layouts: &crate::layout_families::ProgramLayouts,
-    fresh: &std::collections::HashSet<u32>,
-    // R-CLASS-KEY-CELL: per local class id, the seed list cell its keys
-    // global holds, that global's field count and the birth rep.
-    instance_cells: &std::collections::HashMap<u32, (String, u32, u64)>,
+    DeclaredCells {
+        layouts,
+        fresh,
+        instance_cells,
+    }: DeclaredCells<'_>,
 ) -> Vec<ClassDeclarationGlobal> {
     let mut out = Vec::new();
     for &(cid, class) in local_classes {
         let method_symbol =
-            |name: &str| crate::symbol_names::method(&module_prefix, &class.name, &name);
+            |name: &str| crate::symbol_names::method(module_prefix, &class.name, name);
         let named = |name: &str| {
             strings.lookup(name).map(|e| {
                 let utf8 = std::str::from_utf8(&e.bytes).is_ok();
@@ -327,6 +336,11 @@ pub(super) fn class_declaration_globals(
             } else {
                 0
             }
+            | if constructs_only_super(class) {
+                perry_abi::layouts::CLASS_DECL_ONLY_SUPER
+            } else {
+                0
+            }
             | u32::from(members.iter().any(|m| m.kind != KIND_METHOD))
             | if members
                 .iter()
@@ -381,4 +395,56 @@ pub(super) fn class_declaration_globals(
         });
     }
     out
+}
+
+/// See [`perry_abi::layouts::CLASS_DECL_ONLY_SUPER`].
+fn constructs_only_super(class: &perry_hir::Class) -> bool {
+    let accessors = class.getters.iter().chain(&class.setters);
+    class.is_default_derived()
+        && class.fields.is_empty()
+        && class.decorators.is_empty()
+        && !class.methods.iter().any(|m| m.name.starts_with('#'))
+        && !accessors.map(|(name, _)| name).any(|n| n.starts_with('#'))
+        && !super::string_pool::method_entries::has_instance_captures(class)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constructs_only_super;
+    use crate::codegen::class_hierarchy::tests::class;
+
+    #[test]
+    fn only_a_derived_class_with_nothing_of_its_own_constructs_only_super() {
+        assert!(constructs_only_super(&class("C", Some("P"))));
+        assert!(!constructs_only_super(&class("C", None)));
+        let method = |name: &str| perry_hir::Function {
+            id: 0,
+            byte_offset: 0,
+            name: name.to_string(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            return_type: perry_hir::types::Type::Any,
+            body: Vec::new(),
+            is_async: false,
+            is_generator: false,
+            is_strict: true,
+            construct_only: false,
+            is_exported: false,
+            captures: Vec::new(),
+            decorators: Vec::new(),
+            was_plain_async: false,
+            was_unrolled: false,
+        };
+        let with = |change: &dyn Fn(&mut perry_hir::Class)| {
+            let mut class = class("C", Some("P"));
+            change(&mut class);
+            constructs_only_super(&class)
+        };
+        assert!(with(&|c| c.methods.push(method("open"))));
+        assert!(!with(&|c| c.methods.push(method("#hidden"))));
+        assert!(!with(&|c| c
+            .getters
+            .push(("#hidden".to_string(), method("get")))));
+        assert!(!with(&|c| c.constructor = Some(method("constructor"))));
+    }
 }

@@ -25,6 +25,7 @@
 //! side. A closure body reads its cells with plain loads and never asks the
 //! runtime whether the word is a cell.
 
+use crate::expr::record_value::ValueRecord;
 use std::collections::HashSet;
 
 use crate::expr::FnCtx;
@@ -38,12 +39,14 @@ fn record_control_cell(ctx: &mut FnCtx<'_>, id: u32, note: &'static str, addr: &
         Some(id),
         note,
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
 }
 
@@ -210,7 +213,7 @@ pub(crate) fn declared_cell_roots(ctx: &FnCtx<'_>, stmt: &perry_hir::Stmt) -> Ve
         perry_hir::Stmt::Let { id, .. } => vec![*id],
         perry_hir::Stmt::PreallocateBoxes(ids) | perry_hir::Stmt::PreallocateTdzBoxes(ids) => ids
             .iter()
-            .flat_map(|id| [*id, ctx.scope_map.capture_key(*id)])
+            .flat_map(|id| ctx.scope_map.with_capture_key(*id))
             .collect(),
         _ => Vec::new(),
     }

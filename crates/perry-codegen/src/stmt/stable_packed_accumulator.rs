@@ -9,18 +9,16 @@ use perry_hir::{Expr, Stmt};
 
 use crate::expr::FnCtx;
 
-/// `PERRY_PACKED_LOOP_NUMERIC_ACCUMULATOR` gate (default on): admit reduce
-/// accumulators into the fast clone's numeric proof. `=0`/`off`/`false` keeps
-/// the pre-existing lowering (dynamic `+` per element) for A/B bisection.
-pub(super) fn packed_loop_numeric_accumulators_enabled() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_PACKED_LOOP_NUMERIC_ACCUMULATOR").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+/// Which element reads of the loop are proven.
+#[derive(Clone, Copy)]
+pub(crate) struct ProvenReads {
+    pub(crate) offset_reads_inlined: bool,
+    pub(crate) masked_reads_validated: bool,
+    pub(crate) affine_reads: bool,
+    /// The tier lowers `a[outer]` with `outer` an enclosing loop's i32 counter
+    /// as a bounds-tested load that side-exits before producing a value
+    /// (`index_get::foreign_packed_loop_read`).
+    pub(crate) foreign_reads_tested: bool,
 }
 
 /// Fail-closed walk: is `expr` numeric with every leaf provable numeric
@@ -38,13 +36,12 @@ fn accumulator_rhs_is_numeric(
     expr: &Expr,
     array_ids: &std::collections::BTreeSet<u32>,
     counter_id: u32,
-    offset_reads_inlined: bool,
-    masked_reads_validated: bool,
-    affine_reads: bool,
-    // The tier lowers `a[outer]` with `outer` an enclosing loop's i32 counter
-    // as a bounds-tested load that side-exits before producing a value
-    // (`index_get::foreign_packed_loop_read`).
-    foreign_reads_tested: bool,
+    ProvenReads {
+        offset_reads_inlined,
+        masked_reads_validated,
+        affine_reads,
+        foreign_reads_tested,
+    }: ProvenReads,
     candidates: &std::collections::BTreeSet<u32>,
 ) -> bool {
     match expr {
@@ -112,20 +109,24 @@ fn accumulator_rhs_is_numeric(
                 left,
                 array_ids,
                 counter_id,
-                offset_reads_inlined,
-                masked_reads_validated,
-                affine_reads,
-                foreign_reads_tested,
+                ProvenReads {
+                    offset_reads_inlined,
+                    masked_reads_validated,
+                    affine_reads,
+                    foreign_reads_tested,
+                },
                 candidates,
             ) && accumulator_rhs_is_numeric(
                 ctx,
                 right,
                 array_ids,
                 counter_id,
-                offset_reads_inlined,
-                masked_reads_validated,
-                affine_reads,
-                foreign_reads_tested,
+                ProvenReads {
+                    offset_reads_inlined,
+                    masked_reads_validated,
+                    affine_reads,
+                    foreign_reads_tested,
+                },
                 candidates,
             )
         }
@@ -139,10 +140,12 @@ fn accumulator_rhs_is_numeric(
             left,
             array_ids,
             counter_id,
-            offset_reads_inlined,
-            masked_reads_validated,
-            affine_reads,
-            foreign_reads_tested,
+            ProvenReads {
+                offset_reads_inlined,
+                masked_reads_validated,
+                affine_reads,
+                foreign_reads_tested,
+            },
             candidates,
         ),
         Expr::NumberCoerce(operand) => accumulator_rhs_is_numeric(
@@ -150,10 +153,12 @@ fn accumulator_rhs_is_numeric(
             operand,
             array_ids,
             counter_id,
-            offset_reads_inlined,
-            masked_reads_validated,
-            affine_reads,
-            foreign_reads_tested,
+            ProvenReads {
+                offset_reads_inlined,
+                masked_reads_validated,
+                affine_reads,
+                foreign_reads_tested,
+            },
             candidates,
         ),
         Expr::Unary { op, operand } => {
@@ -165,10 +170,12 @@ fn accumulator_rhs_is_numeric(
                 operand,
                 array_ids,
                 counter_id,
-                offset_reads_inlined,
-                masked_reads_validated,
-                affine_reads,
-                foreign_reads_tested,
+                ProvenReads {
+                    offset_reads_inlined,
+                    masked_reads_validated,
+                    affine_reads,
+                    foreign_reads_tested,
+                },
                 candidates,
             )
         }
@@ -184,10 +191,12 @@ fn accumulator_rhs_is_numeric(
             v,
             array_ids,
             counter_id,
-            offset_reads_inlined,
-            masked_reads_validated,
-            affine_reads,
-            foreign_reads_tested,
+            ProvenReads {
+                offset_reads_inlined,
+                masked_reads_validated,
+                affine_reads,
+                foreign_reads_tested,
+            },
             candidates,
         ),
         Expr::MathImul(l, r) | Expr::MathPow(l, r) => {
@@ -196,20 +205,24 @@ fn accumulator_rhs_is_numeric(
                 l,
                 array_ids,
                 counter_id,
-                offset_reads_inlined,
-                masked_reads_validated,
-                affine_reads,
-                foreign_reads_tested,
+                ProvenReads {
+                    offset_reads_inlined,
+                    masked_reads_validated,
+                    affine_reads,
+                    foreign_reads_tested,
+                },
                 candidates,
             ) && accumulator_rhs_is_numeric(
                 ctx,
                 r,
                 array_ids,
                 counter_id,
-                offset_reads_inlined,
-                masked_reads_validated,
-                affine_reads,
-                foreign_reads_tested,
+                ProvenReads {
+                    offset_reads_inlined,
+                    masked_reads_validated,
+                    affine_reads,
+                    foreign_reads_tested,
+                },
                 candidates,
             )
         }
@@ -219,10 +232,12 @@ fn accumulator_rhs_is_numeric(
                 v,
                 array_ids,
                 counter_id,
-                offset_reads_inlined,
-                masked_reads_validated,
-                affine_reads,
-                foreign_reads_tested,
+                ProvenReads {
+                    offset_reads_inlined,
+                    masked_reads_validated,
+                    affine_reads,
+                    foreign_reads_tested,
+                },
                 candidates,
             )
         }),
@@ -377,25 +392,24 @@ pub(super) fn collect_numeric_accumulators(
     body: &[Stmt],
     array_ids: &std::collections::BTreeSet<u32>,
     counter_id: u32,
-    offset_reads_inlined: bool,
-    masked_reads_validated: bool,
-    // Reads with an affine index over the counter qualify as numeric leaves:
-    // inside the clone they are either window-proven raw loads or checked
-    // loads whose failure side-exits before producing a value. The predicate
-    // must match the matcher's admission exactly (the #9259 drift rule) —
-    // `affine_leaf_admissible` is shared for that reason.
-    affine_reads: bool,
-    foreign_reads_tested: bool,
+    ProvenReads {
+        offset_reads_inlined,
+        masked_reads_validated,
+        affine_reads,
+        foreign_reads_tested,
+    }: ProvenReads,
 ) -> Vec<u32> {
     collect_numeric_accumulators_over(
         ctx,
         body,
         array_ids,
         counter_id,
-        offset_reads_inlined,
-        masked_reads_validated,
-        affine_reads,
-        foreign_reads_tested,
+        ProvenReads {
+            offset_reads_inlined,
+            masked_reads_validated,
+            affine_reads,
+            foreign_reads_tested,
+        },
         &std::collections::BTreeSet::new(),
     )
 }
@@ -415,9 +429,6 @@ pub(super) fn collect_numeric_element_lets(
     counter_id: u32,
 ) -> std::collections::BTreeSet<u32> {
     let mut lets = std::collections::BTreeSet::new();
-    if !packed_loop_numeric_accumulators_enabled() {
-        return lets;
-    }
     let mut writes = std::collections::BTreeMap::new();
     collect_local_writes(body, &mut writes);
     let declared = declared_locals(body);
@@ -460,15 +471,14 @@ pub(super) fn collect_numeric_accumulators_over(
     body: &[Stmt],
     array_ids: &std::collections::BTreeSet<u32>,
     counter_id: u32,
-    offset_reads_inlined: bool,
-    masked_reads_validated: bool,
-    affine_reads: bool,
-    foreign_reads_tested: bool,
+    ProvenReads {
+        offset_reads_inlined,
+        masked_reads_validated,
+        affine_reads,
+        foreign_reads_tested,
+    }: ProvenReads,
     element_lets: &std::collections::BTreeSet<u32>,
 ) -> Vec<u32> {
-    if !packed_loop_numeric_accumulators_enabled() {
-        return Vec::new();
-    }
     let mut writes = std::collections::BTreeMap::new();
     collect_local_writes(body, &mut writes);
     let declared = declared_locals(body);
@@ -504,10 +514,12 @@ pub(super) fn collect_numeric_accumulators_over(
                         rhs,
                         array_ids,
                         counter_id,
-                        offset_reads_inlined,
-                        masked_reads_validated,
-                        affine_reads,
-                        foreign_reads_tested,
+                        ProvenReads {
+                            offset_reads_inlined,
+                            masked_reads_validated,
+                            affine_reads,
+                            foreign_reads_tested,
+                        },
                         &leaves,
                     ),
                     // `Update` (++/--): ToNumeric(Number) ± 1 is a Number.

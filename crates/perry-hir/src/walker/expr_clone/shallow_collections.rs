@@ -4,7 +4,6 @@ use super::*;
 
 /// The copy of `e` with a hole (counted in `n`) at each sub-expression, for the
 /// variants of this group; any other variant goes on to the next group.
-#[allow(clippy::clone_on_copy)]
 pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
     match e {
         Expr::FetchGetWithAuth { url, auth_header } => Expr::FetchGetWithAuth {
@@ -50,18 +49,18 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
             value,
             field_writeback,
         } => Expr::ArrayPush {
-            array_id: array_id.clone(),
+            array_id: *array_id,
             value: Shallow::shallow(value, n),
             field_writeback: field_writeback.clone(),
         },
         Expr::ArrayPushSpread { array_id, source } => Expr::ArrayPushSpread {
-            array_id: array_id.clone(),
+            array_id: *array_id,
             source: Shallow::shallow(source, n),
         },
-        Expr::ArrayPop(a0) => Expr::ArrayPop(a0.clone()),
-        Expr::ArrayShift(a0) => Expr::ArrayShift(a0.clone()),
+        Expr::ArrayPop(a0) => Expr::ArrayPop(*a0),
+        Expr::ArrayShift(a0) => Expr::ArrayShift(*a0),
         Expr::ArrayUnshift { array_id, value } => Expr::ArrayUnshift {
-            array_id: array_id.clone(),
+            array_id: *array_id,
             value: Shallow::shallow(value, n),
         },
         Expr::ArrayIndexOf {
@@ -108,7 +107,7 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
             delete_count,
             items,
         } => Expr::ArraySplice {
-            array_id: array_id.clone(),
+            array_id: *array_id,
             start: Shallow::shallow(start, n),
             delete_count: Shallow::shallow(delete_count, n),
             items: Shallow::shallow(items, n),
@@ -222,7 +221,7 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
             start,
             end,
         } => Expr::ArrayCopyWithin {
-            array_id: array_id.clone(),
+            array_id: *array_id,
             target: Shallow::shallow(target, n),
             start: Shallow::shallow(start, n),
             end: Shallow::shallow(end, n),
@@ -250,7 +249,7 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
             method: method.clone(),
             receiver: Shallow::shallow(receiver, n),
             args: Shallow::shallow(args, n),
-            source: source.clone(),
+            source: *source,
         },
         Expr::StringSplit(a0, a1) => {
             Expr::StringSplit(Shallow::shallow(a0, n), Shallow::shallow(a1, n))
@@ -299,18 +298,10 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
         Expr::MapEntries(a0) => Expr::MapEntries(Shallow::shallow(a0, n)),
         Expr::MapKeys(a0) => Expr::MapKeys(Shallow::shallow(a0, n)),
         Expr::MapValues(a0) => Expr::MapValues(Shallow::shallow(a0, n)),
-        Expr::MapEntryKeyAt { map, idx } => Expr::MapEntryKeyAt {
-            map: Shallow::shallow(map, n),
-            idx: Shallow::shallow(idx, n),
-        },
-        Expr::MapEntryValueAt { map, idx } => Expr::MapEntryValueAt {
-            map: Shallow::shallow(map, n),
-            idx: Shallow::shallow(idx, n),
-        },
         Expr::SetNew => Expr::SetNew,
         Expr::SetNewFromArray(a0) => Expr::SetNewFromArray(Shallow::shallow(a0, n)),
         Expr::SetAdd { set_id, value } => Expr::SetAdd {
-            set_id: set_id.clone(),
+            set_id: *set_id,
             value: Shallow::shallow(value, n),
         },
         Expr::SetHas { set, value } => Expr::SetHas {
@@ -324,19 +315,15 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
         Expr::SetSize(a0) => Expr::SetSize(Shallow::shallow(a0, n)),
         Expr::SetClear(a0) => Expr::SetClear(Shallow::shallow(a0, n)),
         Expr::SetValues(a0) => Expr::SetValues(Shallow::shallow(a0, n)),
-        Expr::SetValueAt { set, idx } => Expr::SetValueAt {
-            set: Shallow::shallow(set, n),
-            idx: Shallow::shallow(idx, n),
-        },
         Expr::Sequence(a0) => Expr::Sequence(Shallow::shallow(a0, n)),
         Expr::BoxedPrimitiveNew {
             kind,
             arg,
             arg_present,
         } => Expr::BoxedPrimitiveNew {
-            kind: kind.clone(),
+            kind: *kind,
             arg: Shallow::shallow(arg, n),
-            arg_present: arg_present.clone(),
+            arg_present: *arg_present,
         },
         Expr::DateNow => Expr::DateNow,
         Expr::DateNew(a0) => Expr::DateNew(Shallow::shallow(a0, n)),
@@ -447,7 +434,7 @@ pub(super) fn shallow(e: &Expr, n: &mut usize) -> Expr {
             options,
             byte_offset,
         } => Expr::ErrorNewWithOptions {
-            kind: kind.clone(),
+            kind: *kind,
             message: Shallow::shallow(message, n),
             options: Shallow::shallow(options, n),
             byte_offset: *byte_offset,

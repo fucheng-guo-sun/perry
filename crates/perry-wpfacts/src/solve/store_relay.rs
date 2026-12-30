@@ -26,7 +26,7 @@
 //! - the site is in the name, so every writer record `store_into` keeps by
 //!   site (`writers`, `class_writers`, `proto_writers`, `any_writers`,
 //!   `any_writer_objs`, `builtin_property_writes`, `native_missing`,
-//!   `arg_stores`, `rooted_store`, the birth / constructor phase, the define
+//!   the birth / constructor phase, the define
 //!   attributes) is the record of that user's own site;
 //! - the region is in the name, so what the store throws reaches the
 //!   user's region;
@@ -48,13 +48,19 @@
 //! then no clause and no inert body is being generated either: the reach
 //! mask of an edge (rule M1) is read by the summaries only.
 //!
-//! Every other object of the set (an Array, a function, a class object, a
-//! prototype, a Proxy, a builtin, a native-born or declared object, a
-//! marker) is stored into directly by every user.
+//! All other receivers are stored into directly by each user.
 //! `PERRY_FACTS_SABOTAGE=storerelay`: off, every application is direct;
 //! `storerelay-*`: `Model::store_relay_sabotage`.
 
 use super::*;
+
+/// The store that is relayed.
+pub(crate) struct RelayedStore {
+    pub(crate) key: Key,
+    pub(crate) src: NodeId,
+    pub(crate) site: SiteId,
+    pub(crate) region: NodeId,
+}
 
 impl Model {
     /// The node of a relay. The direct solve has no such node: each source's
@@ -94,8 +100,8 @@ impl Model {
     /// program object (a class instance, an object literal, an
     /// `Object.create` result). A declared object runs a declared setter per
     /// store (`declared_setter_store`), an Array records the receiver node of
-    /// each store (`len_event`), a marker hands the source to its readers by
-    /// node, a native-born object to foreign code.
+    /// each store (len_event), and a native-born object passes values to foreign
+    /// code.
     pub(super) fn relay_tok(&self, t: Tok) -> bool {
         if t == TOP {
             return false;
@@ -107,13 +113,10 @@ impl Model {
             self.tmpls[tm as usize].kind,
             TmplKind::Class { .. } | TmplKind::Lit { .. } | TmplKind::ObjCreate { .. }
         ) && !self.is_native_value(t)
-            && !self.is_marker(t)
             && !self.is_arr(t)
             && !self.is_array_like(t)
             && !self.typed_array_elements(t)
             && !builtins::global_object(self, t)
-            && !self.contract_recv.contains_key(&t)
-            && !self.param_marker.contains_key(&t)
     }
 
     /// `store_into` counted a store application (`kind` 0: a named key, 1: a
@@ -197,14 +200,15 @@ impl Model {
     /// `region`) to the new tokens `toks` of receiver node `n`, through the
     /// relays of its name. `false`: nothing was done, the caller applies it
     /// directly (always exact).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn store_relayed(
         &mut self,
         n: NodeId,
-        key: Key,
-        src: NodeId,
-        site: SiteId,
-        region: NodeId,
+        RelayedStore {
+            key,
+            src,
+            site,
+            region,
+        }: RelayedStore,
         toks: Tokens<'_>,
         pv: bool,
     ) -> bool {
@@ -215,12 +219,8 @@ impl Model {
         }
         // Before the summaries are built an edge of a body is copied into
         // its runs. An alias store and a forwarded store name another
-        // receiver, another unit's store is not this program's.
-        if (!self.sum.ready && sab != 4)
-            || self.objproto_alias
-            || self.store_recv.is_some()
-            || self.other_units_store == Some(n)
-        {
+        // receiver.
+        if (!self.sum.ready && sab != 4) || self.objproto_alias || self.store_recv.is_some() {
             return false;
         }
         // An observation node feeds observation nodes only; an escape

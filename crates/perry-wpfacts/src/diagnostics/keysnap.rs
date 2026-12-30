@@ -350,7 +350,11 @@ impl Model {
                         ..
                     } if Some(*a) == name_a => stores.push((n, *src, *site)),
                     Cons::Call { call } if Some(*call) == uc => callee.push((n, "Call".into())),
-                    Cons::New { call } | Cons::NewProgram { call } if Some(*call) == uc => {
+                    Cons::New { call }
+                    | Cons::NewViewSpecies { call, .. }
+                    | Cons::NewProgram { call }
+                        if Some(*call) == uc =>
+                    {
                         callee.push((n, "New".into()))
                     }
                     Cons::CallThis { call, this } if Some(*call) == uc => {
@@ -380,14 +384,15 @@ impl Model {
                     if k == "name" {
                         rset.insert(t);
                     }
-                    if let Some(fnode) = ka.and_then(|a| self.fields.get(&(t, a)).copied()) {
-                        if seen.insert(fnode) && seen.len() <= 24 {
-                            eprintln!(
-                                "KS2   field tok {t}:{} -> {}",
-                                self.ks2_kind(t),
-                                self.ks2_node(ks, fnode)
-                            );
-                        }
+                    if let Some(fnode) = ka.and_then(|a| self.fields.get(&(t, a)).copied())
+                        && seen.insert(fnode)
+                        && seen.len() <= 24
+                    {
+                        eprintln!(
+                            "KS2   field tok {t}:{} -> {}",
+                            self.ks2_kind(t),
+                            self.ks2_node(ks, fnode)
+                        );
                     }
                 }
                 eprintln!("KS2   fields distinct={}", seen.len());
@@ -454,7 +459,7 @@ impl Model {
                     );
                 }
                 eprintln!(
-                    "KS2   made_root={:?} keyed={:?} bound_synth={} protocol={} contract_new={} ctor={}",
+                    "KS2   made_root={:?} keyed={:?} bound_synth={} protocol={} contract_new=false ctor=false",
                     self.made_root.get(&c),
                     self.solver_keyed
                         .iter()
@@ -463,9 +468,7 @@ impl Model {
                         .take(3)
                         .collect::<Vec<_>>(),
                     self.bound_synth.contains(&c),
-                    self.protocol_calls.contains(&c),
-                    self.contract_new.contains(&c),
-                    self.ctor_calls.contains(&c)
+                    self.protocol_calls.contains(&c)
                 );
                 if let ThisArg::Node(tn) = cs.this {
                     eprintln!("KS2   this {}", self.ks2_node(ks, tn));
@@ -484,13 +487,13 @@ impl Model {
                 self.ks2_kind(x),
                 self.tok_name(x)
             );
-            if let TokKind::Obj(tm, ctx) = self.toks[x as usize] {
-                if let Some(tp) = self.tmpls.get(tm as usize) {
-                    eprintln!(
-                        "KS2 tmpl {tm} ctx={ctx} display={:?} kind={:?}",
-                        tp.display, tp.kind
-                    );
-                }
+            if let TokKind::Obj(tm, ctx) = self.toks[x as usize]
+                && let Some(tp) = self.tmpls.get(tm as usize)
+            {
+                eprintln!(
+                    "KS2 tmpl {tm} ctx={ctx} display={:?} kind={:?}",
+                    tp.display, tp.kind
+                );
             }
             for (n, how) in &callee {
                 eprintln!("KS2 callee-node {how} {}", self.ks2_node(ks, *n));
@@ -499,18 +502,19 @@ impl Model {
             let mut k = 0;
             for (n, nd) in self.nodes.iter().enumerate() {
                 for c in nd.cons.iter() {
-                    if let Cons::Load { key, dst, .. } | Cons::ExportsLoad { key, dst, .. } = c {
-                        if cn.contains(dst) && k < 8 {
-                            k += 1;
-                            let kk = match key {
-                                Key::Named(a) => self.atoms[*a as usize].to_string(),
-                                Key::Any(_) => "any".into(),
-                            };
-                            eprintln!(
-                                "KS2 callee-from n{dst} <- load .{kk} recv {}",
-                                self.ks2_node(ks, n as NodeId)
-                            );
-                        }
+                    if let Cons::Load { key, dst, .. } | Cons::ExportsLoad { key, dst, .. } = c
+                        && cn.contains(dst)
+                        && k < 8
+                    {
+                        k += 1;
+                        let kk = match key {
+                            Key::Named(a) => self.atoms[*a as usize].to_string(),
+                            Key::Any(_) => "any".into(),
+                        };
+                        eprintln!(
+                            "KS2 callee-from n{dst} <- load .{kk} recv {}",
+                            self.ks2_node(ks, n as NodeId)
+                        );
                     }
                 }
             }

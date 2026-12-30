@@ -1,8 +1,10 @@
 use super::*;
 
 /// [`perry_probe_get`] for a site that has not tested its receiver (the
-/// outlined read, `codegen::full_outline_ic_enabled`): any value bits;
-/// `TAG_HOLE` for everything but an object pointer above the handle band.
+/// outlined read, `codegen::full_outline_ic_enabled`): any value bits. A
+/// primitive answers a property its intrinsic prototype holds
+/// ([`builtin_receiver`]); `TAG_HOLE` for `undefined`, `null` and a native
+/// handle.
 ///
 /// # Safety
 /// As [`perry_probe_get`], with `obj_bits` any NaN-boxed value.
@@ -121,10 +123,8 @@ pub unsafe extern "C" fn perry_probe_get_value(
                 }
                 let mut hole = false;
                 if keys[pos as usize..].iter().any(|k| {
-                    let present = *crate::object::header::object_slot_at(
-                        obj as *mut ObjectHeader,
-                        u32::from(k.off),
-                    ) != TAG_HOLE;
+                    let present =
+                        *crate::object::header::object_slot_at(obj, u32::from(k.off)) != TAG_HOLE;
                     let after_hole = present && hole;
                     hole |= !present;
                     after_hole
@@ -454,7 +454,7 @@ pub unsafe extern "C" fn perry_probe_get_value(
             true
         }
 
-        return hole();
+        return builtin_receiver::primitive_get(dir, obj_bits, key_bits, hash);
     }
     let payload = (obj_bits & POINTER_MASK) as usize;
     if payload < perry_abi::RECEIVER_HANDLE_FLOOR {

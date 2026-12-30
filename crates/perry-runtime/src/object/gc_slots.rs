@@ -90,6 +90,10 @@ pub(crate) unsafe fn gc_field_slot_range(
     if field_count > 1_000_000 {
         return None;
     }
+    debug_assert!(
+        field_count <= super::object_physical_capacity(obj) as usize,
+        "the slot count matches the object's size"
+    );
     #[cfg(any(debug_assertions, feature = "field-rep-assert", perry_gc_instruments))]
     if super::field_rep_store::field_rep_verify_enabled() {
         super::field_rep_store::assert_field_rep_lanes(obj, record, field_count);
@@ -115,7 +119,7 @@ pub(crate) unsafe fn rebuild_array_layout_from_slots(arr: *mut ArrayHeader) {
         return;
     }
     let len = (*arr).length as usize;
-    let slots = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut u64;
+    let slots = crate::array::array_elements_ptr(arr as *const ArrayHeader);
     crate::gc::layout_rebuild_from_slots(arr as *mut u8, slots, len);
     // The GC payload kind is not the only per-array fact a direct slot write
     // invalidates. Every caller here reached this function because it set

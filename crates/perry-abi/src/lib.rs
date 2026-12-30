@@ -11,6 +11,8 @@ mod array_type;
 mod async_module;
 pub use async_module::*;
 pub mod function_metadata;
+mod function_source;
+pub use function_source::function_source;
 mod object_type;
 pub use function_metadata::*;
 mod function_definition;
@@ -34,6 +36,10 @@ pub mod builtin_records;
 pub mod facts;
 pub mod layouts;
 pub mod shape_record;
+pub mod snap_image;
+pub mod snap_image_read;
+pub mod source_path;
+pub mod spread_table;
 pub use layouts::*;
 pub mod realm_header;
 pub mod realm_phase;
@@ -228,7 +234,10 @@ pub const fn well_known_symbol_atom_hash(number: u32) -> u64 {
 }
 
 /// `agent_ptrs::PERRY_AGENT_PTRS`: the number of per-agent pointer slots.
-pub const AGENT_PTR_SLOTS: usize = 5 + INTRINSIC_FAMILIES;
+pub const AGENT_PTR_SLOTS: usize = 6 + INTRINSIC_FAMILIES;
+/// The slot after them: this agent's table of the object spreads it made
+/// (`object::spread::Spreads`), null before the first.
+pub const AGENT_PTR_SPREADS: usize = 5 + INTRINSIC_FAMILIES;
 /// Slot 1: this agent's realm global (the raw object address) once phase A
 /// of its population has bound the core names (`realm_phase`); null before.
 /// A compiled read of a declared data global of [`REALM_CORE_GLOBALS`] loads
@@ -236,7 +245,7 @@ pub const AGENT_PTR_SLOTS: usize = 5 + INTRINSIC_FAMILIES;
 /// null takes the read's ordinary path. A root the collector rewrites when
 /// the global moves (`perry-runtime` `agent_ptrs.rs`).
 pub const AGENT_PTR_GLOBAL_CORE: usize = 1;
-/// The last slot: this agent's realm global once every declared slot is bound
+/// This agent's realm global once every declared slot is bound
 /// (the realm is complete); null before. A compiled read of a
 /// [`REALM_REST_GLOBALS`] name loads its binding object from here.
 pub const AGENT_PTR_GLOBAL_WHOLE: usize = 4 + INTRINSIC_FAMILIES;
@@ -425,6 +434,9 @@ pub const fn fill_birth_layout(rest: bool) -> u16 {
 /// `gc::GC_ARRAY_CUSTOM_PROTO`: a `GC_TYPE_ARRAY`'s `_reserved` bit saying its
 /// `[[Prototype]]` was retargeted.
 pub const GC_ARRAY_CUSTOM_PROTO: u16 = 0x40;
+/// `gc::GC_ARRAY_ARGUMENTS_OBJECT`: a `GC_TYPE_ARRAY`'s `_reserved` bit saying
+/// that it is a function's `arguments`.
+pub const GC_ARRAY_ARGUMENTS_OBJECT: u16 = 0x200;
 /// The largest capacity the packed-f64 counted loop admits
 /// (`typed_feedback::packed_f64_loop_admits_live_array`).
 pub const PACKED_F64_LOOP_MAX_CAPACITY: u32 = 16_000_000;
@@ -474,6 +486,8 @@ pub const OBJ_FLAG_PLAIN_ORDINARY: u16 = 0x0200;
 // identity (`PROTO_ID_NULL`), not a header bit. The bit is free.
 /// At least one own property carries non-default descriptor attributes.
 pub const OBJ_FLAG_HAS_DESCRIPTORS: u16 = 0x800;
+/// A shaped object with keys deleted in place: its layout lists them still.
+pub const OBJ_FLAG_STABLE_TOMBSTONES: u16 = 0x400;
 /// An array has one front-reserve pointer to its key-attribute array.
 pub const GC_ARRAY_KEY_ATTRS: u16 = 0x100;
 
@@ -560,6 +574,11 @@ pub const JS_BODY_FIXED_PARAMS: usize = 2;
 pub const HANDLE_TAG: u64 = 0xFFF9_0000_0000_0000;
 
 pub const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
+
+/// What a perry/thread worker finds in a slot whose value stays with the thread
+/// that started it. A compiled read of the slot throws on it, so no other code
+/// meets the word.
+pub const TAG_OTHER_AGENT: u64 = 0x7FFC_0000_0000_0014;
 
 /// The receiver a JS body takes as its second native parameter
 /// ([`JS_BODY_THIS_PARAM`]): the NaN-boxed `this` bits, in an integer
@@ -781,8 +800,8 @@ pub struct JsFunctionInfo {
     plain_params: u16,
     /// The versioned-loop clone's boxed-capture mask. When
     /// [`FN_HAS_SOURCE`] is set and `versioned_code` is null, this otherwise
-    /// idle word instead carries `{ i32 displacement, u32 decoded offset }`:
-    /// the offset is zero for a raw source and licensed by FN_SOURCE_BLOCKS.
+    /// idle word instead carries `{ i32 displacement, i32 0 }`: of the source
+    /// text, or with FN_SOURCE_BLOCKS of its range entry.
     pub versioned_boxed_mask: u64,
     /// Slots every function object of this body carries after its captures
     /// (the family's own keys, numbered from `1 + captures`). The collector
@@ -878,7 +897,7 @@ pub const FN_COMPILED_BODY: u32 = 1 << 13;
 /// A compiler-emitted info carries retained source. When `versioned_code` is
 /// null, its otherwise idle versioned-captures fields carry byte length and
 /// signed displacement; an info that also has a versioned clone is followed
-/// by two `i32`s (four with FN_SOURCE_BLOCKS). Runtime/native infos stay
+/// by the same two `i32`s. Runtime/native infos stay
 /// [`JS_FUNCTION_INFO_SIZE`] bytes.
 pub const FN_HAS_SOURCE: u32 = 1 << 14;
 /// The retained source describes an ordinary non-strict function. Methods,
@@ -894,9 +913,10 @@ pub const FN_NAME_IMAGE: u32 = 1 << 22;
 /// An immutable constructor-layout record follows source/name tails.
 pub const FN_HAS_CONSTRUCTOR_LAYOUT: u32 = 1 << 23;
 /// With FN_HAS_SOURCE: the range names independent raw-DEFLATE frames.
-/// The idle mask contains `{ i32 block displacement, u32 decoded offset }`;
-/// versioned_captures remains the source length. A live versioned clone uses
-/// an optional `{ i32 displacement, u32 offset, u32 length, u32 reserved }` tail.
+/// The displacement leads to the range's entry, which follows the frames in
+/// the module's text constant: `{ u32 distance back to the first frame,
+/// u32 start in that frame's decoded bytes }`, little-endian, unaligned. The
+/// length stays in the info: it is the function's own.
 /// This is an immutable representation discriminator, not a validity bit.
 pub const FN_SOURCE_BLOCKS: u32 = 1 << 24;
 /// The compiled body is exactly `return <binding>` where the binding is one
@@ -949,8 +969,6 @@ pub const RETAINED_SOURCE_RAW_MAX_BYTES: usize = 512;
 pub fn function_source_tail_size(info: &JsFunctionInfo) -> usize {
     if info.flags & FN_HAS_SOURCE == 0 || info.versioned_code.is_null() {
         0
-    } else if info.flags & FN_SOURCE_BLOCKS != 0 {
-        16
     } else {
         8
     }
@@ -1184,7 +1202,7 @@ pub const JS_CLOSURE_CALL_ENTRIES: [&str; JS_CLOSURE_CALL_MAX_ARGS + 1] = [
 ];
 /// Every runtime entry point native code (emitted or Rust) calls to run a JS
 /// function. Each takes the receiver after the function, can run arbitrary JS
-/// and therefore collect: `scripts/gc_root_dominance_check.py` reads its
+/// and therefore collect: `scripts/gc/gc_root_dominance_check.py` reads its
 /// poll-capable set from THIS list.
 pub const JS_CALL_ENTRIES: [&str; 2 * (JS_CLOSURE_CALL_MAX_ARGS + 1) + 6] = [
     "js_closure_call0",
@@ -1345,6 +1363,62 @@ pub const BYTES_LENGTH_TRACKING: u16 = 1 << 7;
 pub const BYTES_RESIZABLE: u16 = 1 << 8;
 pub const BYTES_DETACHED: u16 = 1 << 14;
 pub const BYTES_ELEMENT_SHIFT: [u8; 19] = [0, 0, 0, 1, 1, 2, 2, 1, 2, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0];
+
+/// The accessor code of the `js_buffer_*_direct` entries: the byte width, the
+/// byte order, how the bytes become a Number, and the direction.
+pub const BUFFER_NUMERIC_WIDTH: i32 = 0xf;
+pub const BUFFER_NUMERIC_BIG_ENDIAN: i32 = 1 << 4;
+pub const BUFFER_NUMERIC_SIGNED: i32 = 1 << 5;
+pub const BUFFER_NUMERIC_FLOAT: i32 = 1 << 6;
+pub const BUFFER_NUMERIC_WRITE: i32 = 1 << 7;
+
+/// The class ids of the built-in iterator objects that compiled loops step in
+/// place.
+pub const ARRAY_ITERATOR_CLASS_ID: u32 = 0xFFFF_0006;
+pub const MAP_ITERATOR_CLASS_ID: u32 = 0xFFFF_0007;
+pub const SET_ITERATOR_CLASS_ID: u32 = 0xFFFF_0008;
+/// The slots of those objects: what they iterate, the next index, one of the
+/// `ITERATOR_KIND_*` and, for a `Map` or a `Set`, the compaction epoch that the
+/// index counts from.
+pub const ITERATOR_BACKING_SLOT: usize = 0;
+pub const ITERATOR_CURSOR_SLOT: usize = 1;
+pub const ITERATOR_KIND_SLOT: usize = 2;
+pub const ITERATOR_EPOCH_SLOT: usize = 3;
+pub const ITERATOR_KIND_VALUES: i32 = 0;
+pub const ITERATOR_KIND_KEYS: i32 = 1;
+pub const ITERATOR_KIND_ENTRIES: i32 = 2;
+
+/// Operand bits of `js_array_record_stack_enter`: ask for the packed-f64
+/// admission of an array, or for the kind of a built-in iterator.
+pub const RECORD_ENTER_COUNTED: u32 = 1;
+pub const RECORD_ENTER_ITERATOR_KIND: u32 = 2;
+/// Where its verdict holds the kind that [`RECORD_ENTER_ITERATOR_KIND`] asks
+/// for, plus one. Zero: the record holds no iterator that a loop may step in
+/// place.
+pub const RECORD_ITERATOR_KIND_SHIFT: u32 = 2;
+
+/// Operations of `js_array_record_stack_dispatch`: one step of the captured
+/// `next`.
+pub const RECORD_OP_STEP: u32 = 1;
+/// Close after a normal completion, or `break` or `return`.
+pub const RECORD_OP_FINISH: u32 = 2;
+/// Close and throw the pending error of the loop.
+pub const RECORD_OP_ABRUPT: u32 = 3;
+/// Close after a throw, whose error the caller throws again.
+pub const RECORD_OP_FINISH_THROW: u32 = 4;
+/// Read the element at the index.
+pub const RECORD_OP_READ: u32 = 5;
+/// The next value of an array, a collection or an iterator.
+pub const RECORD_OP_NEXT: u32 = 6;
+/// The same for a loop whose head takes a pair apart: the entry of a `Map`
+/// stays a key and a value in the record.
+pub const RECORD_OP_NEXT_UNPAIRED: u32 = 7;
+/// Make the pair of the entry that the last step left in the record.
+pub const RECORD_OP_PAIR: u32 = 8;
+/// [`RECORD_OP_NEXT`] of a loop that steps an array by index in protocol mode.
+pub const RECORD_OP_NEXT_VIEWED: u32 = 9;
+/// The same for a loop over `keys()`: the element is not read.
+pub const RECORD_OP_NEXT_VIEWED_KEY: u32 = 10;
 
 /// Whether `new TA(len)` of a byte-cell type gets a native block
 /// ([`BYTES_OUT_OF_LINE`]). Compiled code relies on it (codegen

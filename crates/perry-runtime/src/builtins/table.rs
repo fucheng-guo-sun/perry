@@ -5,6 +5,7 @@
 //! across arrays of objects/arrays/primitives, Maps, Sets, typed arrays, and
 //! single-object inputs.
 
+use super::arithmetic::ValueTypeofTag;
 #[cfg(feature = "ohos-napi")]
 use super::println;
 use super::*;
@@ -158,10 +159,10 @@ fn table_properties_from_value(value: f64) -> Option<Vec<String>> {
         let property = crate::array::js_array_get_f64(array(), i);
         let key = unsafe { crate::object::js_to_property_key(property) };
         // A symbol names no column.
-        if let Some(name) = jsvalue_string_content(key) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
+        if let Some(name) = jsvalue_string_content(key)
+            && !names.contains(&name)
+        {
+            names.push(name);
         }
     }
     Some(names)
@@ -175,7 +176,7 @@ fn own_key_names(value: f64) -> Vec<String> {
     let scope = crate::gc::RuntimeHandleScope::new();
     let keys = scope.root_raw_const_ptr(crate::object::js_object_keys_value(value));
     let key_at = |i| keys.with_const_ptr(|keys| crate::array::js_array_get_f64(keys, i));
-    (0..keys.with_const_ptr(|keys| crate::array::js_array_length(keys)))
+    (0..keys.with_const_ptr(crate::array::js_array_length))
         .filter_map(|i| jsvalue_string_content(key_at(i)))
         .collect()
 }
@@ -198,13 +199,20 @@ fn own_property(object: &crate::gc::RuntimeHandle<'_>, name: &str) -> Option<f64
         .then(|| crate::value::js_dyn_index_get(object.get_nanbox_f64(), key.get_nanbox_f64()))
 }
 
+/// `object[name]`.
+fn property(object: &crate::gc::RuntimeHandle<'_>, name: &str) -> f64 {
+    let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+    let key = crate::value::js_nanbox_string(key as i64);
+    crate::value::js_dyn_index_get(object.get_nanbox_f64(), key)
+}
+
 /// A row that has columns: any object or function, but no primitive.
 fn is_row_object(value: f64) -> bool {
     if is_key(value) {
         return true;
     }
     let value = JSValue::from_bits(value.to_bits());
-    value.is_reference() && !crate::symbol::is_registered_symbol(value.reference_payload() as usize)
+    value.is_reference() && !crate::symbol::is_registered_symbol(value.reference_payload())
 }
 
 /// Node's walk of a table of rows: one line per own key of `data`, one column
@@ -219,8 +227,7 @@ fn table_of_rows(data: &crate::gc::RuntimeHandle<'_>, properties: Option<Vec<Str
     let mut values = Vec::new();
     for (line, index) in indices.iter().enumerate() {
         let scope = crate::gc::RuntimeHandleScope::new();
-        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
-        let row = scope.root_nanbox_f64(own_property(data, index).unwrap_or(undefined));
+        let row = scope.root_nanbox_f64(property(data, index));
         let is_object = is_row_object(row.get_nanbox_f64());
         if !is_object && properties.is_none() {
             values.push((line, format_table_cell(row.get_nanbox_f64())));
@@ -298,8 +305,11 @@ pub extern "C" fn js_console_table_with_properties(value: f64, properties: f64) 
             );
         }
         let jsval = JSValue::from_bits(value.to_bits());
-        if !jsval.is_reference() && !is_key(value) {
-            // Primitives just print via the dynamic logger.
+        let kind = crate::builtins::arithmetic::classify_value_typeof(value);
+        if !jsval.is_reference() && !is_key(value)
+            || matches!(kind, ValueTypeofTag::Function | ValueTypeofTag::Symbol)
+        {
+            // Only an object has a table.
             js_console_log_dynamic(value);
             return;
         }
@@ -363,7 +373,7 @@ pub extern "C" fn js_console_table_with_properties(value: f64, properties: f64) 
             let map = raw_addr as *const crate::map::MapHeader;
             let entries: Vec<_> = (0..crate::map::js_map_size(map))
                 .map(|i| {
-                    let key = crate::map::js_map_entry_key_at(map, i);
+                    let key = crate::collection_hook_slots::js_map_entry_key_at(map, i);
                     let value = crate::map::js_map_entry_value_at(map, i);
                     scope.root_nanbox_f64_slice(&[key, value])
                 })
@@ -372,12 +382,16 @@ pub extern "C" fn js_console_table_with_properties(value: f64, properties: f64) 
         } else if crate::set::is_registered_set(raw_addr) {
             let set = raw_addr as *const crate::set::SetHeader;
             let entries: Vec<_> = (0..crate::set::js_set_size(set))
-                .map(|i| scope.root_nanbox_f64_slice(&[crate::set::js_set_value_at(set, i)]))
+                .map(|i| {
+                    scope.root_nanbox_f64_slice(&[crate::collection_hook_slots::js_set_value_at(
+                        set, i,
+                    )])
+                })
                 .collect();
             table_of_entries(&["Values"], &entries);
         } else {
-            // Unknown pointer kind — fall back to console.log
-            js_console_log_dynamic(value);
+            // A Date, a RegExp or an Error: its own keys, usually none.
+            table_of_rows(&data, only_properties);
         }
     }
 }

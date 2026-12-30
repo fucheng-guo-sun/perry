@@ -328,10 +328,10 @@ fn module_has_create_call(module: &Module, aliases: &HashSet<LocalId>) -> bool {
         if create_call_kind(e, aliases).is_some() {
             return true;
         }
-        if let Expr::Closure { body, .. } = e {
-            if body.iter().any(|s| stmt_has(s, aliases)) {
-                return true;
-            }
+        if let Expr::Closure { body, .. } = e
+            && body.iter().any(|s| stmt_has(s, aliases))
+        {
+            return true;
         }
         let mut found = false;
         walk_expr_children(e, &mut |c| {
@@ -620,13 +620,12 @@ fn cjs_crypto_aliases(module: &Module) -> HashSet<LocalId> {
         if let Stmt::Let {
             id, init: Some(e), ..
         } = s
+            && !matches!(e, Expr::Undefined)
         {
-            if !matches!(e, Expr::Undefined) {
-                let d = lets.entry(*id).or_default();
-                d.0 += 1;
-                if is_require_crypto(e) {
-                    d.1 += 1;
-                }
+            let d = lets.entry(*id).or_default();
+            d.0 += 1;
+            if is_require_crypto(e) {
+                d.1 += 1;
             }
         }
     });
@@ -648,11 +647,7 @@ fn allowed_refs(expr: &Expr, id: LocalId, discarded: bool) -> usize {
     let root_is_id = |recv: &Expr| matches!(peel_updates(recv), Expr::LocalGet(l) if *l == id);
     let chain_args_refs = |mut e: &Expr, n: &mut usize| {
         // Walk the receiver chain down to the root, counting refs in args.
-        loop {
-            let (Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. }) = e
-            else {
-                break;
-            };
+        while let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = e {
             for a in args {
                 *n += allowed_refs(a, id, false);
             }
@@ -662,21 +657,20 @@ fn allowed_refs(expr: &Expr, id: LocalId, discarded: bool) -> usize {
             }
         }
     };
-    if let Some((recv, _)) = method_call(expr, "digest") {
-        if root_is_id(recv) {
-            let mut n = 1;
-            chain_args_refs(expr, &mut n);
-            return n;
-        }
+    if let Some((recv, _)) = method_call(expr, "digest")
+        && root_is_id(recv)
+    {
+        let mut n = 1;
+        chain_args_refs(expr, &mut n);
+        return n;
     }
-    if discarded {
-        if let Some((recv, _)) = method_call(expr, "update") {
-            if root_is_id(recv) {
-                let mut n = 1;
-                chain_args_refs(expr, &mut n);
-                return n;
-            }
-        }
+    if discarded
+        && let Some((recv, _)) = method_call(expr, "update")
+        && root_is_id(recv)
+    {
+        let mut n = 1;
+        chain_args_refs(expr, &mut n);
+        return n;
     }
     match expr {
         Expr::Closure { .. } => 0,
@@ -994,7 +988,7 @@ impl Rewriter<'_> {
         }
     }
 
-    fn block(&mut self, stmts: &mut Vec<Stmt>) {
+    fn block(&mut self, stmts: &mut [Stmt]) {
         for s in stmts.iter_mut() {
             self.stmt(s);
         }

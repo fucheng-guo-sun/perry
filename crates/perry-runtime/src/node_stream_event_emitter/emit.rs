@@ -83,13 +83,11 @@ pub(crate) fn emit_stream_event_rooted(
             known_list = Some(handler);
         }
     }
-    if is_error {
-        if let Some(first) = arg_handles.with_live(|args| args.first().copied()) {
-            let first = scope.root_nanbox_f64(first);
-            let key = super::super::hidden_error_key();
-            super::super::set_hidden_value(stream_h.get_nanbox_f64(), key, first.get_nanbox_f64());
-            super::super::refresh_readable_aborted_flag(stream_h.get_nanbox_f64());
-        }
+    if is_error && let Some(first) = arg_handles.with_live(|args| args.first().copied()) {
+        let first = scope.root_nanbox_f64(first);
+        let key = super::super::hidden_error_key();
+        super::super::set_hidden_value(stream_h.get_nanbox_f64(), key, first.get_nanbox_f64());
+        super::super::refresh_readable_aborted_flag(stream_h.get_nanbox_f64());
     }
     if let Some(list) = known_list {
         return emit_to_list(scope, stream_h, event_h, arg_handles, list, false);
@@ -162,22 +160,18 @@ fn emit_to_list(
     is_error: bool,
 ) -> f64 {
     let list = scope.root_nanbox_f64(list);
-    listener_array::step_emitting(&list, true);
+    let count = listener_array::enter(&list);
     let outcome = crate::exception::catch_thrown(|| {
         let callback = scope.root_nanbox_f64(undefined_value());
-        let mut index = 0.0;
-        loop {
-            let length = listener_array::length(list.get_nanbox_f64());
-            if crate::builtins::js_rel_lt(index, length).to_bits() != crate::value::TAG_TRUE {
-                break;
-            }
-            callback.set_nanbox_f64(listener_array::item(list.get_nanbox_f64(), index));
+        let mut index = 0;
+        while let Some(listener) = listener_array::next(&list, index) {
+            callback.set_nanbox_f64(listener);
             dispatch_listener(stream_h, event_h, arg_handles, &callback, is_error);
-            index += 1.0;
+            index += 1;
         }
     })
     .map_err(|error| error.root(scope));
-    listener_array::step_emitting(&list, false);
+    listener_array::leave(&list, count);
     if let Err(error) = outcome {
         crate::exception::rethrow_caught(error.caught());
     }

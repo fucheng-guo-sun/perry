@@ -61,7 +61,7 @@ pub(super) fn candidate(ctx: &FnCtx<'_>, callee: &Expr, argc: usize) -> Option<P
     if !captures.iter().all(|r| *r == TypedParamRep::F64) {
         return None;
     }
-    let public = crate::fn_info::closure_body_symbol(&ctx.strings.module_prefix(), body.func_id);
+    let public = crate::fn_info::closure_body_symbol(ctx.strings.module_prefix(), body.func_id);
     let typed = crate::codegen::typed_f64_closure_name(&public);
     let symbol = if captures.is_empty() {
         typed
@@ -218,18 +218,15 @@ pub(super) fn scalar_loop(
                     && (n.contains(id)
                         || crate::type_analysis::is_numeric_expr(ctx, &Expr::LocalGet(*id)))
             }
-            Expr::Binary { left, right, .. }
-            | Expr::Compare { left, right, .. }
-            | Expr::Logical { left, right, .. } => expr(ctx, left, n) && expr(ctx, right, n),
-            Expr::Unary { operand, .. } | Expr::NumberCoerce(operand) | Expr::MathSqrt(operand) => {
-                expr(ctx, operand, n)
+            Expr::Binary { .. }
+            | Expr::Compare { .. }
+            | Expr::Logical { .. }
+            | Expr::Unary { .. }
+            | Expr::Conditional { .. }
+            | Expr::NumberCoerce(_)
+            | Expr::MathSqrt(_) => {
+                perry_hir::walker::all_expr_children(e, |child| expr(ctx, child, n))
             }
-            Expr::Conditional {
-                condition,
-                then_expr,
-                else_expr,
-                ..
-            } => expr(ctx, condition, n) && expr(ctx, then_expr, n) && expr(ctx, else_expr, n),
             Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } => {
                 candidate(ctx, callee, args.len()).is_some() && args.iter().all(|a| expr(ctx, a, n))
             }

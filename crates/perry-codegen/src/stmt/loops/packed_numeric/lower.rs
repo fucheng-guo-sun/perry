@@ -1,11 +1,13 @@
 //! Lowering a matched packed numeric loop to its guarded raw clone and slow path.
 
 use super::*;
+use crate::expr::record_value::FactsRecord;
 use crate::expr::{
     PackedF64LoopFact, PackedNumericLoopKind, TypedFeedbackContract, TypedFeedbackKind,
     array_kind_fact, emit_typed_feedback_register_site, raw_f64_layout_fact,
 };
 use crate::native_value::{BoundsState, BufferAccessMode, LoweredValue, MaterializationReason};
+use crate::stmt::stable_packed_accumulator::ProvenReads;
 use crate::types::{DOUBLE, I1, I32, I64};
 
 pub(in crate::stmt::loops) fn lower_packed_f64_versioned_for(
@@ -36,6 +38,11 @@ pub(in crate::stmt::loops) fn lower_packed_f64_versioned_for_with_protocol(
     else {
         return Ok(false);
     };
+
+    // Before the guard: a copy that gives up in the middle of the loop, and a
+    // refused guard, both reach the slow preheader, which reads this slot.
+    let narrowed = crate::expr::int64_local::narrow(ctx, matched.counter_id)
+        .map(|wide| (wide, ctx.i32_counter_slots[&matched.counter_id].clone()));
 
     let arr_expr = perry_hir::Expr::LocalGet(matched.array_id);
     let arr_box = lower_expr(ctx, &arr_expr)?;
@@ -146,19 +153,21 @@ pub(in crate::stmt::loops) fn lower_packed_f64_versioned_for_with_protocol(
         matched.counter_id,
         &slow_pre_label,
         loop_label,
-        // This tier publishes `window_validated: false`, so
-        // `packed_f64_loop_fact_for_index` declines a non-zero offset and the
-        // read takes the generic path — which can produce `undefined`. #9259
-        // is the work that would make an offset read inline here.
-        false,
-        // No masked windows either: this tier's guard proves the receiver and
-        // the length bound, not a hole-free window.
-        false,
-        // And no affine reads: this tier's facts publish affine_indices:false.
-        false,
-        // Its fact holds no holes and no validated window, so `a[outer]`
-        // takes the bounds-tested foreign-counter load.
-        true,
+        ProvenReads {
+            // This tier publishes `window_validated: false`, so
+            // `packed_f64_loop_fact_for_index` declines a non-zero offset and the
+            // read takes the generic path — which can produce `undefined`. #9259
+            // is the work that would make an offset read inline here.
+            offset_reads_inlined: false,
+            // No masked windows either: this tier's guard proves the receiver and
+            // the length bound, not a hole-free window.
+            masked_reads_validated: false,
+            // And no affine reads: this tier's facts publish affine_indices:false.
+            affine_reads: false,
+            // Its fact holds no holes and no validated window, so `a[outer]`
+            // takes the bounds-tested foreign-counter load.
+            foreign_reads_tested: true,
+        },
     );
     clone_body::assert_tested_as_judged(
         &acc_scope.accumulators,
@@ -235,33 +244,33 @@ pub(in crate::stmt::loops) fn lower_packed_f64_versioned_for_with_protocol(
         let destination = ctx.locals[&matched.counter_id].clone();
         crate::expr::int_or_miss::store_number(ctx, matched.counter_id, &value, &destination);
     }
-    if !ctx.block().is_terminated() {
-        if let Some((_, original_condition, _, _)) = protocol {
-            if let perry_hir::Expr::Compare { right, .. } = original_condition {
-                if let perry_hir::Expr::NativeMethodCall { args, .. } = right.as_ref() {
-                    if let perry_hir::Expr::LocalSet(state, _) = &args[4] {
-                        lower_expr(
-                            ctx,
-                            &perry_hir::Expr::Conditional {
-                                byte_offset: 0, /*HPOS*/
-                                condition: Box::new(perry_hir::Expr::Compare {
-                                    byte_offset: 0, /*HPOS*/
-                                    op: perry_hir::CompareOp::Eq,
-                                    left: Box::new(perry_hir::Expr::LocalGet(*state)),
-                                    right: Box::new(perry_hir::Expr::Number(0.0)),
-                                }),
-                                then_expr: Box::new(args[4].clone()),
-                                else_expr: Box::new(perry_hir::Expr::Number(0.0)),
-                            },
-                        )?;
-                    }
-                }
-            }
-        }
+    if !ctx.block().is_terminated()
+        && let Some((_, original_condition, _, _)) = protocol
+        && let perry_hir::Expr::Compare { right, .. } = original_condition
+        && let perry_hir::Expr::NativeMethodCall { args, .. } = right.as_ref()
+        && let perry_hir::Expr::LocalSet(state, _) = &args[4]
+    {
+        lower_expr(
+            ctx,
+            &perry_hir::Expr::Conditional {
+                byte_offset: 0, /*HPOS*/
+                condition: Box::new(perry_hir::Expr::Compare {
+                    byte_offset: 0, /*HPOS*/
+                    op: perry_hir::CompareOp::Eq,
+                    left: Box::new(perry_hir::Expr::LocalGet(*state)),
+                    right: Box::new(perry_hir::Expr::Number(0.0)),
+                }),
+                then_expr: Box::new(args[4].clone()),
+                else_expr: Box::new(perry_hir::Expr::Number(0.0)),
+            },
+        )?;
     }
     ctx.receiver_descriptors
         .dematerialize_scope(packed_scope_id);
     acc_scope.finish(ctx);
+    if let Some((wide, slot)) = &narrowed {
+        crate::expr::int64_local::widen(ctx, matched.counter_id, wide, slot);
+    }
     if !ctx.block().is_terminated() {
         ctx.block().br(&merge_label);
     }
@@ -271,6 +280,9 @@ pub(in crate::stmt::loops) fn lower_packed_f64_versioned_for_with_protocol(
         ctx.i32_counter_slots.remove(&matched.counter_id);
     }
     ctx.current_block = slow_pre_idx;
+    if let Some((wide, slot)) = &narrowed {
+        crate::expr::int64_local::widen(ctx, matched.counter_id, wide, slot);
+    }
     let slow_condition = protocol.map_or(condition, |(_, condition, _, _)| Some(condition));
     let slow_body = protocol.map_or(body, |(_, _, _, body)| body);
     lower_for_after_init(
@@ -302,32 +314,34 @@ pub(in crate::stmt::loops) fn record_packed_f64_loop_guard_artifacts(
         Some(arr_id),
         array_kind.guard_consumer(),
         &guarded_arr,
-        Some(BoundsState::Guarded {
-            guard_id: guard_id.to_string(),
-        }),
-        None,
-        Some(BufferAccessMode::CheckedNative),
-        None,
-        None,
-        None,
-        vec![
-            array_kind_fact(
-                Some(arr_id),
-                "consumed",
-                array_kind.array_kind_label(),
-                None,
-            ),
-            raw_f64_layout_fact(Some(arr_id), "consumed", guard_id, None),
-        ],
-        Vec::new(),
-        false,
-        false,
-        vec![
-            format!("loop_versioning={}", array_kind.loop_label()),
-            "index_range=nonnegative_i32".to_string(),
-            "length_range=guarded_i32".to_string(),
-            "storage_layout=raw_f64_numeric_slots".to_string(),
-        ],
+        FactsRecord {
+            bounds_state: Some(BoundsState::Guarded {
+                guard_id: guard_id.to_string(),
+            }),
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::CheckedNative),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: None,
+            extra_consumed_facts: vec![
+                array_kind_fact(
+                    Some(arr_id),
+                    "consumed",
+                    array_kind.array_kind_label(),
+                    None,
+                ),
+                raw_f64_layout_fact(Some(arr_id), "consumed", guard_id, None),
+            ],
+            extra_rejected_facts: Vec::new(),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("loop_versioning={}", array_kind.loop_label()),
+                "index_range=nonnegative_i32".to_string(),
+                "length_range=guarded_i32".to_string(),
+                "storage_layout=raw_f64_numeric_slots".to_string(),
+            ],
+        },
     );
 
     let fallback_arr = LoweredValue::js_value(arr_box.to_string());
@@ -336,38 +350,40 @@ pub(in crate::stmt::loops) fn record_packed_f64_loop_guard_artifacts(
         Some(arr_id),
         array_kind.fallback_consumer(),
         &fallback_arr,
-        Some(BoundsState::Unknown),
-        None,
-        Some(BufferAccessMode::DynamicFallback),
-        Some(MaterializationReason::RuntimeApi),
-        None,
-        None,
-        Vec::new(),
-        vec![
-            array_kind_fact(
-                Some(arr_id),
-                "rejected",
-                array_kind.array_kind_label(),
-                Some(MaterializationReason::RuntimeApi),
-            ),
-            raw_f64_layout_fact(
-                Some(arr_id),
-                "rejected",
-                guard_id,
-                Some(MaterializationReason::RuntimeApi),
-            ),
-            raw_f64_layout_fact(
-                Some(arr_id),
-                "invalidated",
-                "runtime_api",
-                Some(MaterializationReason::RuntimeApi),
-            ),
-        ],
-        false,
-        false,
-        vec![format!(
-            "loop_versioning={}_fallback",
-            array_kind.loop_label()
-        )],
+        FactsRecord {
+            bounds_state: Some(BoundsState::Unknown),
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::DynamicFallback),
+            materialization_reason: Some(MaterializationReason::RuntimeApi),
+            scalar_conversion: None,
+            buffer_access: None,
+            extra_consumed_facts: Vec::new(),
+            extra_rejected_facts: vec![
+                array_kind_fact(
+                    Some(arr_id),
+                    "rejected",
+                    array_kind.array_kind_label(),
+                    Some(MaterializationReason::RuntimeApi),
+                ),
+                raw_f64_layout_fact(
+                    Some(arr_id),
+                    "rejected",
+                    guard_id,
+                    Some(MaterializationReason::RuntimeApi),
+                ),
+                raw_f64_layout_fact(
+                    Some(arr_id),
+                    "invalidated",
+                    "runtime_api",
+                    Some(MaterializationReason::RuntimeApi),
+                ),
+            ],
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!(
+                "loop_versioning={}_fallback",
+                array_kind.loop_label()
+            )],
+        },
     );
 }

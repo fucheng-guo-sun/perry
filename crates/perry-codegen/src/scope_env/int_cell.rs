@@ -61,6 +61,7 @@
 //!
 //! `PERRY_FACTS_INT_CELLS=0` turns the rule off for A/B comparison.
 
+use crate::expr::record_value::ValueRecord;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
@@ -76,12 +77,7 @@ const INT_WORD_HIGH: &str = "2147352576"; // 0x7FFE0000
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_INT_CELLS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_FACTS_INT_CELLS"))
 }
 
 /// The module's int cells (id -> source name), decided once before any body
@@ -185,16 +181,14 @@ fn resumable_body_ids(
             is_generator,
             ..
         } = e
-        {
-            if *is_async
+            && (*is_async
                 || *is_generator
                 || step_closures.contains(func_id)
-                || generator_funcs.contains(func_id)
-            {
-                out.extend(captures.iter().copied());
-                out.extend(mutable_captures.iter().copied());
-                body_ids(params, body, &mut out);
-            }
+                || generator_funcs.contains(func_id))
+        {
+            out.extend(captures.iter().copied());
+            out.extend(mutable_captures.iter().copied());
+            body_ids(params, body, &mut out);
         }
     });
     out
@@ -538,12 +532,14 @@ pub(crate) fn lower_get(ctx: &mut FnCtx<'_>, id: u32) -> Result<LoweredValue> {
         Some(id),
         "int_cell.read_i32",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }

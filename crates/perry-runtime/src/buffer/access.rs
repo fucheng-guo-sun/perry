@@ -146,10 +146,10 @@ unsafe fn typed_array_lanes_as_bytes(
     ptr: *const crate::typedarray_hook_slots::TypedArrayHeader,
     source_len: usize,
 ) -> Vec<u8> {
-    if let Some(kind) = crate::typedarray_hook_slots::lookup_typed_array_kind(ptr as usize) {
-        if crate::typedarray_hook_slots::bigint::is_bigint_kind(kind) {
-            crate::typedarray_hook_slots::bigint::throw_bigint_number_mix();
-        }
+    if let Some(kind) = crate::typedarray_hook_slots::lookup_typed_array_kind(ptr as usize)
+        && crate::typedarray_hook_slots::bigint::is_bigint_kind(kind)
+    {
+        crate::typedarray_hook_slots::bigint::throw_bigint_number_mix();
     }
     (0..source_len as i32)
         .map(|i| to_uint8(crate::typedarray_hook_slots::js_typed_array_get(ptr, i)))
@@ -359,6 +359,13 @@ pub extern "C" fn js_buffer_set_from_value(
     }
 }
 
+/// `%TypedArray%.prototype.set` with an offset below zero or a source past the
+/// end (23.2.3.26): node's engine throws a plain RangeError, for a Buffer too
+/// (`Buffer.prototype` owns no `set`).
+fn throw_set_out_of_bounds() -> ! {
+    crate::typedarray_hook_slots::throw_range_error(b"offset is out of bounds")
+}
+
 /// [`js_buffer_set_from_value`] of a receiver the caller has classified.
 ///
 /// # Safety
@@ -376,7 +383,7 @@ pub(crate) unsafe fn set_from_value(
 
     unsafe {
         if offset < 0 {
-            super::numeric::throw_out_of_range();
+            throw_set_out_of_bounds();
         }
         let target_len = super::store::validated_length(target as usize);
         let units = match source {
@@ -393,7 +400,7 @@ pub(crate) unsafe fn set_from_value(
             .checked_add(source_len)
             .is_none_or(|end| end > target_len)
         {
-            super::numeric::throw_out_of_range();
+            throw_set_out_of_bounds();
         }
 
         if bulk_source_is_bytes(source) {
@@ -419,7 +426,7 @@ pub(crate) unsafe fn set_from_value(
             });
             match copied {
                 Ok(true) => (),
-                Ok(false) => super::numeric::throw_out_of_range(),
+                Ok(false) => throw_set_out_of_bounds(),
                 Err(super::bytes::NotBytes::Frozen) => {
                     crate::typedarray_hook_slots::throw_type_error(
                         b"Cannot modify a frozen typed array",
@@ -532,13 +539,58 @@ pub extern "C" fn js_buffer_slice(
     }
     let len = unsafe { super::store::subarray_length(buf_ptr as usize) };
     let (start, length) = slice_bounds(len as i64, start, end);
+    shared_view(buf_ptr, start, length)
+}
+
+/// A view of `length` bytes at `start` of `buf_ptr`, over the same store.
+fn shared_view(buf_ptr: *const BufferHeader, start: u32, length: u32) -> *mut BufferHeader {
     let brand = if is_uint8array_buffer(buf_ptr as usize) {
         crate::gc::GC_TYPE_BUFFER_UINT8ARRAY
     } else {
         crate::gc::GC_TYPE_BUFFER
     };
-    let result = super::store::new_view(brand, buf_ptr as usize, start, length, false);
-    result
+    let addr = buf_ptr as usize;
+    let (owner, offset) = unsafe { (super::store::owner(addr), super::store::view_offset(addr)) };
+    super::store::new_view(brand, owner, offset + start, length, false)
+}
+
+/// The length `subarray` measures its indices with, read before it converts
+/// them.
+pub(crate) fn subarray_length(buf: *const BufferHeader) -> u32 {
+    unsafe { super::store::subarray_length(buf as usize) as u32 }
+}
+
+/// [`js_buffer_slice`] whose index conversions ran program code after `len`
+/// was read. The new view must fit the buffer as it is now; one that tracks
+/// the length only needs its start inside.
+pub(crate) fn subarray_after_conversions(
+    buf: *const BufferHeader,
+    len: u32,
+    start: i32,
+    end: i32,
+    tracks_length: bool,
+) -> *mut BufferHeader {
+    let (start, length) = slice_bounds(len as i64, start, end);
+    if super::detach::is_detached_buffer(buf as usize) {
+        // The view constructor has the TypeError.
+        return shared_view(buf, start, length);
+    }
+    let (offset, available) = unsafe { super::store::view_window(buf as usize) };
+    let offset = offset + start as usize;
+    if offset > available {
+        crate::byte_cell_support::throw_range_error(
+            format!("Start offset {offset} is outside the bounds of the buffer").as_bytes(),
+        );
+    }
+    if tracks_length {
+        return shared_view(buf, start, (available - offset) as u32);
+    }
+    if length as usize > available - offset {
+        crate::byte_cell_support::throw_range_error(
+            format!("Invalid typed array length: {length}").as_bytes(),
+        );
+    }
+    shared_view(buf, start, length)
 }
 
 fn slice_bounds(len: i64, start: i32, end: i32) -> (u32, u32) {
@@ -553,14 +605,16 @@ fn slice_bounds(len: i64, start: i32, end: i32) -> (u32, u32) {
     (start as u32, (bound(end) - start).max(0) as u32)
 }
 
-/// ArrayBuffer/SharedArrayBuffer and Uint8Array `.slice()` copy their bytes.
-/// Buffer `.slice()` alone has the shared semantics of `.subarray()`.
-pub(crate) fn buffer_slice_copy(
+/// ArrayBuffer/SharedArrayBuffer and Uint8Array `.slice()` copy their bytes;
+/// Buffer `.slice()` alone has the shared semantics of `.subarray()`. The index
+/// conversions can run program code after `len` was read: the copy has the size
+/// `len` gives, and the bytes that a shrunk buffer lost are zero.
+pub(crate) fn slice_copy_after_conversions(
     buf: *const BufferHeader,
+    len: usize,
     start: i32,
     end: i32,
 ) -> *mut BufferHeader {
-    let len = unsafe { super::store::validated_length(buf as usize) };
     let (start, length) = slice_bounds(len as i64, start, end);
     copy_byte_range(buf, start, length)
 }

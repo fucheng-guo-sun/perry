@@ -380,10 +380,9 @@ pub(crate) fn external_decl_for_global(line: &str) -> Option<String> {
     }
     let (kind, rest) = if let Some(rest) = rhs.strip_prefix("constant ") {
         ("constant", rest)
-    } else if let Some(rest) = rhs.strip_prefix("global ") {
-        ("global", rest)
     } else {
-        return None;
+        let rest = rhs.strip_prefix("global ")?;
+        ("global", rest)
     };
     let rest = rest.trim_start();
     let ty_end = match rest.as_bytes().first().copied() {
@@ -409,15 +408,41 @@ pub(crate) fn external_decl_for_global(line: &str) -> Option<String> {
         }
         _ => rest.find(char::is_whitespace).unwrap_or(rest.len()),
     };
+    // Generated code never loads from the retained source text: a unit that
+    // does not own it only takes addresses in it. Its declaration therefore
+    // states no length, so an edit that makes the text longer or shorter
+    // leaves the unit's IR (its object cache key) as it was.
+    let ty = if is_retained_source_text(rest) {
+        "[0 x i8]"
+    } else {
+        &rest[..ty_end]
+    };
     let prefix: String = [preemption, visibility, tls, initialized]
         .iter()
         .filter(|keyword| !keyword.is_empty())
         .map(|keyword| format!("{keyword} "))
         .collect();
-    Some(format!(
-        "{name} = external {prefix}{kind} {}",
-        &rest[..ty_end]
-    ))
+    Some(format!("{name} = external {prefix}{kind} {ty}"))
+}
+
+/// The section of a module's retained source text.
+pub(crate) fn retained_source_section(target_triple: &str) -> &'static str {
+    if target_triple.contains("apple") {
+        "__TEXT,__perry_src"
+    } else if target_triple.contains("windows") {
+        ".rdata$perry_src"
+    } else {
+        ".perry_src"
+    }
+}
+
+/// Is this definition a module's retained source text? The section says so; it
+/// follows the last quote of the literal, whose own quotes are escaped.
+fn is_retained_source_text(definition: &str) -> bool {
+    definition
+        .rsplit_once(", section \"")
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .is_some_and(|(section, _)| section.ends_with("perry_src"))
 }
 
 /// Take one of `keywords` from the front of `s` when it is followed by
@@ -425,10 +450,10 @@ pub(crate) fn external_decl_for_global(line: &str) -> Option<String> {
 fn take_keyword<'a>(s: &'a str, keywords: &[&'static str]) -> (&'static str, &'a str) {
     let t = s.trim_start();
     for keyword in keywords {
-        if let Some(rest) = t.strip_prefix(keyword) {
-            if rest.starts_with(char::is_whitespace) {
-                return (keyword, rest.trim_start());
-            }
+        if let Some(rest) = t.strip_prefix(keyword)
+            && rest.starts_with(char::is_whitespace)
+        {
+            return (keyword, rest.trim_start());
         }
     }
     ("", t)
@@ -549,8 +574,8 @@ const READONLY_HELPERS: &[&str] = &[
 ///     across write-free regions, but must still order it against any
 ///     possibly-writing call, which keeps it correct w.r.t. the moving GC,
 ///     because every GC-capable helper stays maximally clobbering.
-///   A call LLVM may delete when unused must also be `nounwind`: `willreturn`
-///   alone keeps a may-unwind call (LLVM counts unwinding as a side effect).
+///     A call LLVM may delete when unused must also be `nounwind`: `willreturn`
+///     alone keeps a may-unwind call (LLVM counts unwinding as a side effect).
 ///
 /// SYNTAX NOTE: spelled with the LEGACY `readnone` / `readonly` function
 /// attributes, NOT the modern `memory(none)` / `memory(read)`: old LLVM asm

@@ -297,7 +297,7 @@ fn link_native_super_object(parent: f64, result: f64, receiver: f64) {
         && target.to_bits() != parent_proto.get_nanbox_u64()
     {
         crate::object::js_object_set_prototype_of(result.get_nanbox_f64(), target);
-        crate::node_stream::adopt_file_stream_overrides(result.get_nanbox_f64());
+        crate::stream_hooks::adopt_file_stream_overrides(result.get_nanbox_f64());
     }
 }
 
@@ -311,7 +311,7 @@ fn link_native_super_result(result: f64, receiver: f64) {
     if !JSValue::from_bits(result.to_bits()).is_handle() || result.to_bits() == receiver.to_bits() {
         return;
     }
-    let handle = JSValue::from_bits(result.to_bits()).as_handle() as usize;
+    let handle = JSValue::from_bits(result.to_bits()).as_handle();
     if crate::object::prototype_chain::object_static_prototype(handle).is_some() {
         return;
     }

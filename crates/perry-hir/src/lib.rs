@@ -22,6 +22,7 @@ pub use emitted_closures::{emitted_closures, shared_capture_bindings};
 pub(crate) mod enums;
 pub mod error;
 pub mod eval_classifier;
+pub mod eval_refusal;
 pub mod fn_proto;
 pub mod folded_call;
 pub mod fx;
@@ -41,6 +42,9 @@ pub mod monomorph;
 pub mod native_mode;
 pub mod native_profile;
 mod number;
+pub use lower_decl::super_arrow_this::{
+    arrow_super_cell, arrow_super_cell_read, arrow_super_cell_store, calls_super,
+};
 pub use number::js_number_to_string;
 
 /// Whether `path` is TypeScript source, whose import specifiers that name only
@@ -52,7 +56,8 @@ pub fn is_typescript_source(path: &std::path::Path) -> bool {
     )
 }
 pub mod builtin_write_flag;
-pub mod collection_walk;
+pub mod compile_settings;
+pub mod fact_flags;
 pub mod namespace_pairs;
 pub mod patched_builtins;
 pub mod private_names;
@@ -73,43 +78,46 @@ pub use analysis::{
     expr_is_shape_barrier, infer_expr_type, infer_refinable_expr_type,
 };
 pub use audit::{AuditManifest, ModuleAudit, audit_module};
-pub use capability::{CapabilityPolicy, CapabilityViolation, audit_module_capabilities};
+pub use capability::{
+    CapabilityPolicy, CapabilityViolation, audit_capabilities_of_uses, audit_module_capabilities,
+    is_limited,
+};
 pub use class_accessors::{
     ClassAccessorNames, ImportedClassAccessors, ImportedClassFields, install_imported_classes,
 };
-pub use class_ids::{ClassIds, ModuleClassIds, NamedClass, TakenClassIds};
+pub use class_ids::{CLASS_ID_END, ClassIds, ModuleClassIds, NamedClass, TakenClassIds};
 pub use deferral::{DeferredRefusal, arm_deferral_sink, disarm_deferral_sink, try_defer_refusal};
 pub use dynamic_import::{
     DYNAMIC_IMPORT_PATH_CAP, ExportBindings, FlatExport, Resolution, WorkerUrl,
     collect_dynamic_import_local_candidate_literals, collect_dynamic_import_param_literals,
     collect_module_const_locals, detect_top_level_await, dynamic_import_glob_pattern,
     flatten_exports, for_each_dynamic_import, for_each_dynamic_import_mut, for_each_module_expr,
-    for_each_worker_new, for_each_worker_new_mut, module_uses_worker_threads, resolve_import_path,
-    resolve_import_path_with_consts, resolve_import_path_with_consts_and_params,
-    resolve_import_path_with_context, resolve_worker_eval_source, resolve_worker_path,
-    worker_url_literals,
+    for_each_worker_new, for_each_worker_new_mut, import_url_address, local_definitions,
+    module_uses_worker_threads, resolve_import_path, resolve_import_path_with_consts,
+    resolve_import_path_with_consts_and_params, resolve_import_path_with_context,
+    resolve_worker_eval_source, resolve_worker_path, worker_url_literals,
 };
-pub use egress::{EgressRefusalReason, EgressViolation, audit_module_egress};
+pub use egress::{EgressRefusalReason, EgressViolation, audit_egress_of_uses, audit_module_egress};
 pub use enums::fix_imported_enums;
 pub use eval_classifier::{
     DeferredEvalSite, EvalBucket, EvalClassification, EvalDecision, EvalSurface,
-    UNIMPLEMENTED_API_KIND, UnimplementedDecision, check_unimplemented_api,
-    classify as classify_eval_surface, has_deferred_dynamic_code_sites, interpreted_source_sites,
-    location_string, note_dynamic_function_reachable, record_deferred_aot_site,
-    set_eval_strict_mode, set_unimplemented_strict_mode, take_deferred_eval_sites,
+    UNIMPLEMENTED_API_KIND, URL_IMPORT_KIND, UnimplementedDecision, check_unimplemented_api,
+    classify as classify_eval_surface, defer_url_imports_of, has_deferred_dynamic_code_sites,
+    interpreted_source_sites, location_string, note_dynamic_function_reachable,
+    record_deferred_aot_site, record_url_import, set_eval_strict_mode,
+    set_unimplemented_strict_mode, take_deferred_eval_sites,
 };
 pub use ir::*;
 pub use js_transform::{
     ExportedNativeInstance, fix_cross_module_native_instances, fix_local_native_instances,
     transform_js_imports,
 };
-pub use lockdown::{LockdownViolation, audit_module_lockdown};
+pub use lockdown::{LockdownViolation, audit_lockdown_of_uses, audit_module_lockdown};
 pub use lower::{
-    installs_reflect_metadata, lower_module, lower_module_full,
-    lower_module_full_with_browser_context, lower_module_full_with_class_ids,
-    lower_module_full_with_platform_globals, lower_module_with_class_id,
+    LowerOptions, installs_reflect_metadata, lower_module, lower_module_full,
+    lower_module_full_with_class_ids, lower_module_with_class_id,
     lower_module_with_class_id_and_types, lower_module_with_class_id_types_and_seed,
-    lower_module_with_class_id_types_seed_and_entry, prepend_reflect_metadata_install,
+    prepend_reflect_metadata_install,
 };
 pub use module_map::ModuleMap;
 pub use monomorph::{monomorphize_module, monomorphize_modules, monomorphize_program};
@@ -125,17 +133,19 @@ pub use patched_builtins::{
 };
 pub use type_alias_resolve::{AliasDef, AliasTable, resolve_type_aliases_in_module};
 
+pub mod collection_items;
 mod iterator_record;
+mod statement_lists;
 
 pub mod dynamic_code;
 pub mod method_call;
 pub mod realm_reach;
 pub mod static_dynamic_code;
 pub mod stdio_reach;
+pub mod stdlib_reach;
+pub mod text_marks;
 
-// Build-time schema shared with codegen; the runtime producer stays dependency-free.
-#[path = "../../perry-runtime-manifest/src/realm.rs"]
-pub mod realm_manifest;
+pub use perry_runtime_manifest::realm as realm_manifest;
 /// Browser compilation reads realm globals through the native host.
 pub const NATIVE_FRONTEND_HOST: bool = cfg!(feature = "native-frontend-host");
 pub use lower::native_frontend_host_constructor_name;

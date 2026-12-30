@@ -29,10 +29,11 @@ pub fn initialize_tdz_lets_in_stmts(
     }
     for stmt in stmts.iter_mut() {
         walk_hoisting_scope_mut(stmt, &mut |stmt| {
-            if let Stmt::Let { id, init, .. } = stmt {
-                if init.is_none() && tdz_ids.contains(id) {
-                    *init = Some(Expr::Undefined);
-                }
+            if let Stmt::Let { id, init, .. } = stmt
+                && init.is_none()
+                && tdz_ids.contains(id)
+            {
+                *init = Some(Expr::Undefined);
             }
         });
     }
@@ -114,11 +115,10 @@ pub fn rewrite_hoisted_lets_in_stmt(
         init: Some(init_expr),
         ..
     } = stmt
+        && hoisted_ids.contains(id)
     {
-        if hoisted_ids.contains(id) {
-            *stmt = Stmt::Expr(Expr::LocalSet(*id, Box::new(init_expr.clone())));
-            return;
-        }
+        *stmt = Stmt::Expr(Expr::LocalSet(*id, Box::new(init_expr.clone())));
+        return;
     }
     match stmt {
         Stmt::If {
@@ -209,7 +209,7 @@ pub fn wrap_in_promise_resolve(value: Expr, byte_offset: u32) -> Expr {
 /// bodies so nested returns inside the state-machine's if-chain are
 /// all covered. Used on `.next()` / `.return()` / `.throw()` closure
 /// bodies of async generators.
-pub fn wrap_returns_in_promise(stmts: &mut Vec<Stmt>) {
+pub fn wrap_returns_in_promise(stmts: &mut [Stmt]) {
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::Return(Some(expr), ret_offset) => {

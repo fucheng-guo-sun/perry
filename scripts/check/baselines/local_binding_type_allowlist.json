@@ -1,0 +1,869 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "path": "crates/perry-codegen/src/codegen/arguments.rs",
+      "function": "slot_is_argument_count",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The hint only recognizes the compiler-private synthetic arguments-length marker type; that binding exists solely in direct-call-only clones whose caller materialized the boxed actual-argument count, and the public method retains ordinary Arguments semantics."
+    },
+    {
+      "path": "crates/perry-codegen/src/codegen/closure.rs",
+      "function": "compile_closure",
+      "access": "raw:local_types",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "This entry operation merges source-type metadata for closure receivers; raw representation consumers require separate runtime proof or a live guard."
+    },
+    {
+      "path": "crates/perry-codegen/src/codegen/closure.rs",
+      "function": "compile_closure",
+      "access": "raw:module_receiver_types",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "The module map is copied into the closure's source-type metadata; representation consumers use the separate runtime-proof map or emit a live-value guard."
+    },
+    {
+      "path": "crates/perry-codegen/src/codegen/helpers.rs",
+      "function": "emit_callee_binding_resolutions",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declared function type only narrows which loop-called bindings are ATTEMPTED for entry resolution; it licenses no call. The resolution itself goes through js_closure_resolve_plain_direct_call(handle, arity), which validates the value is a directly callable closure of that arity at runtime, so a wrong or stale declared type yields a failed resolution and the ordinary dynamic call, never a wrong callee. Async and generator function types are excluded at this read."
+    },
+    {
+      "path": "crates/perry-codegen/src/codegen/mod.rs",
+      "function": "lower_module",
+      "access": "raw:module_local_types",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "This iteration derives the typed-ABI metadata oracle while filtering globals; typed entry paths independently guard live argument and capture values."
+    },
+    {
+      "path": "crates/perry-codegen/src/codegen/static_constfn.rs",
+      "function": "static_method_lanes",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The class hint only selects which completed ConstFn shapes a method site compares; the emitted full receiver-word compare (class id and ShapeId) is the proof that the slot holds the named body, and every other receiver takes the learned memo or the generic dispatch."
+    },
+    {
+      "path": "crates/perry-codegen/src/codegen/typed_abi.rs",
+      "function": "typed_arg_is_guard_candidate",
+      "access": "local_type_hint",
+      "count": 2,
+      "classification": "runtime-validated",
+      "reason": "Binding and array-element hints only nominate typed routes; every consumer checks or coerces the live JSValue with the selected representation contract and keeps the generic body or semantic runtime helper on failure."
+    },
+    {
+      "path": "crates/perry-codegen/src/codegen/typed_abi.rs",
+      "function": "typed_closure_capture_reps",
+      "access": "raw:module_local_types",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The annotation selects only a candidate capture rep; both the public trampoline and direct-call path guard every current capture slot and use the generic body on failure."
+    },
+    {
+      "path": "crates/perry-codegen/src/collectors/byte_read_key.rs",
+      "function": "is_numeric",
+      "access": "raw:binding_types",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "This collector inventories declared numeric key candidates; the map contains source metadata and is not itself runtime-value evidence."
+    },
+    {
+      "path": "crates/perry-codegen/src/collectors/hir_facts.rs",
+      "function": "seed_module_bindings",
+      "access": "raw:binding_types",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "Declared array kinds only seed packed-loop candidates; the loop entry guard validates the actual array kind and window."
+    },
+    {
+      "path": "crates/perry-codegen/src/collectors/pointer_locals.rs",
+      "function": "collect_facts",
+      "access": "raw:local_types",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The membership check prunes the complete-write fixpoint to frame-owned locals; it cannot remove a required root and unknown values remain conservatively pointer-capable."
+    },
+    {
+      "path": "crates/perry-codegen/src/collectors/typed_locals.rs",
+      "function": "seed_local_types",
+      "access": "raw:local_types",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The seed fills only Any/Unknown slots of the entry oracle with a String/Array fact of the body's one outer seed set (typed_locals::outer_proofs: 5d capture proofs met with collectors::definite_init facts), each holding at every read in the body; a declared or inferred type is never overwritten."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/array_methods.rs",
+      "function": "lower",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "Array.isArray constant-folding uses only runtime-derived initializer evidence and rejects every binding written in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/array_push.rs",
+      "function": "guarded_numeric_add_push_candidate",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The hint admits a numeric-push candidate; raw-layout arrays keep the runtime number guard and generic inline stores inspect live bits to invalidate numeric layout on every non-number."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/binary.rs",
+      "function": "lower",
+      "access": "local_type_hint",
+      "count": 2,
+      "classification": "runtime-validated",
+      "reason": "A real string operand fixes + as concatenation; the numeric hint selects a JSValue-taking concat helper that converts the current other operand at runtime."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/compare.rs",
+      "function": "is_plain_number_or_undefined",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "An immutable ordinary-double local with an established Number-or-undefined scalar proof uses raw double/undefined storage. Checked byte results establish this proof after their initializer; no declared type, reassigned binding, boxed variable, or pointer shadow slot can justify removing compact-integer decoding."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/compare.rs",
+      "function": "is_proven_symbol_expr",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "Strict Symbol identity lowering accepts only constructor-derived runtime proof; the proof API rejects every binding written in the region, and fresh or registered Symbol storage is non-moving, so raw NaN-boxed pointer equality is the representation contract."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/i32_fast_path.rs",
+      "function": "declared_typed_array_class_i32",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declared typed-array class is an OPTIMISTIC hint for the checked element load, whose emitted runtime guard re-derives the truth: a receiver of another kind misses PERRY_TA_KIND_CACHE and defers to the memory-safe helper, so a wrong hint costs a missed speedup, never a wrong answer. Reassigned bindings are excluded (#6906). Needed because proven_local_types is empty for a PARAMETER, which left bcryptjs's `S: Int32Array` reads on a per-element runtime call (#9363/#5525)."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/index_get.rs",
+      "function": "is_width_tracked_typed_array_receiver",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The hint selects a typed-array helper that checks the runtime GC kind, or a buffer-view fact invalidated by every write."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/index_set.rs",
+      "function": "is_bigint_typed_array_receiver",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The erased BigInt typed-array hint only nominates lower_inline_dyn_typed_array_set for an unproven key. That emitter guards the live receiver kind and index and uses js_dyn_index_set_strict on a miss; the hint licenses no unchecked store."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/index_set.rs",
+      "function": "is_width_tracked_typed_array_receiver",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The hint selects a typed-array store helper that checks the runtime GC kind, or a write-invalidated buffer-view fact."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/literals_vars.rs",
+      "function": "string_read_marks_held",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The hint limits demotion to bindings eligible for in-place append; js_string_addref_if_heap_string validates the current value's live tag before touching string ownership."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/literals_vars.rs",
+      "function": "lower",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "String self-append tag-dispatches the current destination and falls back to ordinary dynamic JavaScript addition."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/mod.rs",
+      "function": "is_plain_f64_local",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/mod.rs",
+      "function": "is_plain_i1_local",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/native_memory.rs",
+      "function": "proven_view",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "buffer_view_slots supplies the independent view proof and every local write invalidates its pointer state before this access."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/new_dynamic.rs",
+      "function": "lower_construct",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/property_get.rs",
+      "function": "lower",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/property_get/helpers.rs",
+      "function": "guarded_declared_class_get_candidate",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The class hint selects only the guarded plain-field IC; its live class-id and keys-token checks dominate raw access, while accessors and method binding require proven receiver provenance."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/property_set.rs",
+      "function": "guarded_declared_class_store_candidate",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The class hint selects the plain-field store guard; the live class id, keys token, descriptor state, field bounds, and value representation are checked before a raw slot store, while accessors stay dynamic."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/proxy_reflect.rs",
+      "function": "guarded_declared_class_property_candidate",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The class hint only routes a strict static-name PutValue through PropertySet; its live class/shape/descriptor guard dominates the raw slot access and every miss retains ordinary runtime assignment."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/shadow_slot.rs",
+      "function": "expr_is_known_non_pointer_shadow_value",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/ta_element_read.rs",
+      "function": "byte_read_number_key",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "Reject nullable numeric-looking index locals before publishing a byte-result proof: undefined is an observable expando property key. Only actual Number keys qualify (literals, non-nullable Number locals, and + - * or bitwise arithmetic over such keys); byte_read_is_numeric additionally requires a separate construction/dominating B4 receiver proof."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/ta_element_read.rs",
+      "function": "byte_receiver_is_proven",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "Numeric byte-result evidence requires a stable construction or a dominating B4 byte-brand admission; erased annotations cannot establish this fact."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/ta_element_read.rs",
+      "function": "receiver_kind",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The annotation selects a checked element emitter. B4 admission validates the live receiver and the generic boxed property fallback handles every miss."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/atomics_inline.rs",
+      "function": "declared_kind",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declaration only selects the element width of the inline Atomics arm. The arm runs behind the receiver's header test (an integer typed array of that kind, or a fixed-length view of it), the index, bounds, operand and alignment tests; every miss calls the runtime entry, which validates the receiver itself."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/dataview_intrinsic.rs",
+      "function": "declared_data_view",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "A DataView (or DataView | null | undefined) annotation selects the checked inline accessor. Every access admits the live value by its cell header (DataView brand, plain attached owner), its bag and the %DataView.prototype% shadow bit; every miss calls the complete runtime accessor."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/ta_param_f64_read.rs",
+      "function": "declared_typed_array_class_f64",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declared typed-array class is an OPTIMISTIC hint for the checked element load, whose emitted runtime guard re-derives the truth: a receiver of another kind misses PERRY_TA_KIND_CACHE and defers to the memory-safe helper, so a wrong hint costs a missed speedup, never a wrong answer. Reassigned bindings are excluded (#6906). Needed because proven_local_types is empty for a PARAMETER, which left bcryptjs's `S: Int32Array` reads on a per-element runtime call (#9363/#5525)."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/typed_element.rs",
+      "function": "selected_kind",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The annotation only routes the receiver away from this wpfacts tier: a declared typed-array local is owned by the declaration-selected tier, which validates the live receiver. A wrong hint declines this path and costs a missed speedup, never a wrong answer; the hint is never consumed as a type fact here."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/typed_array_rmw.rs",
+      "function": "receiver_is_uint32_candidate",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The Uint32Array hint only nominates a receiver for the direct RMW route; the emitted code proves it at run time with a POINTER_TAG check, the inline-storage view guard, a cached-address match and a UINT32 kind match, and re-checks the view/kind/bounds guard after the RHS so a receiver mutated by the RHS falls back to the generic path."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/u8_buffer_read.rs",
+      "function": "u8_buffer_receiver_eligible",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declared typed-array class is an OPTIMISTIC hint for the checked element load, whose emitted runtime guard re-derives the truth: a receiver of another kind misses PERRY_U8_INLINE_CACHE and defers to the memory-safe helper, so a wrong hint costs a missed speedup, never a wrong answer. Reassigned bindings are excluded (#6906). Needed because proven_local_types is empty for a PARAMETER, which left bcryptjs's `S: Int32Array` reads on a per-element runtime call (#9363/#5525)."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/closure_analysis.rs",
+      "function": "hazardous_module_global_ids",
+      "access": "raw:proven_types",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The map contains only structural module-initializer kinds and omits every binding with a module-wide write."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/console_promise/util_types.rs",
+      "function": "util_types_arg_is_async_function_static",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/early_branches.rs",
+      "function": "try_lower_closure_typed_local_call",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The hint selects js_closure_unbox_callee_checked, which validates the current NaN-boxed callee before invoking it."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/func_ref.rs",
+      "function": "discriminant_path",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The discriminant narrowing is licensed by the `===` comparison this lowering emits, and the base proof comes from the write-stable API, so a stale union can only widen the branch back to the generic path."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/func_ref.rs",
+      "function": "guarded_path_type",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The path type seeds a candidate descriptor that `js_param_type_guard` validates against the live argument before the specialized clone is entered; an untrue candidate fails the guard and takes the generic entry."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/native/mod.rs",
+      "function": "util_types_arg_is_async_function_static",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/property_get/dispatch_receiver_class.rs",
+      "function": "guarded_declared_receiver_class_candidate",
+      "access": "local_type_hint",
+      "count": 2,
+      "classification": "runtime-validated",
+      "reason": "The annotation selects only a direct-method candidate; the emitted guard validates the live class id, keys token, own override, and resolved method pointer, with every miss using dynamic dispatch. Both named-local and array-element hints nominate this same live-value guard; indexed receivers additionally require inert arguments and method-shape admission."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/scalar_method.rs",
+      "function": "local_can_use_public_arg_guard",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The emitted public scalar argument guard validates each current local value before entering the typed method clone."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_call/scalar_method.rs",
+      "function": "walk",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The scalar clone entry path emits a tag guard for every collected local before evaluating the numeric expression in raw representation."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_conditional.rs",
+      "function": "lower_conditional",
+      "access": "snapshot_guarded_proof",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "Restore bookkeeping for a ternary's branch-scoped narrowing: the snapshot is written back after each arm and is never read as a type fact."
+    },
+    {
+      "path": "crates/perry-codegen/src/lower_conditional.rs",
+      "function": "lower_truthy",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "Tag-identity truthiness is taken only for a parameter in spec_bool_params, whose sole entry is the public wrapper's inline TAG_TRUE|TAG_FALSE guard; the proof API also rejects any binding written anywhere in the body, so the slot still holds the guarded boolean."
+    },
+    {
+      "path": "crates/perry-codegen/src/proto_constants.rs",
+      "function": "iterator_member_site",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The hint only names a candidate class; emit_iterator_call proves the receiver family and every prototype shape at run time before the direct call is taken."
+    },
+    {
+      "path": "crates/perry-codegen/src/rooting/temp_root.rs",
+      "function": "local_is_inert_primitive",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/byte_view_loop.rs",
+      "function": "lower",
+      "access": "snapshot_guarded_proof",
+      "count": 2,
+      "classification": "metadata-only",
+      "reason": "Exact restore bookkeeping for the byte-view loop fast copy: snapshot the receiver proof before the version-check-scoped Uint8Array|Buffer narrowing and each body-declared local proof before the fast copy allocates its Number slots; both are written back before the original copy is lowered. These snapshots are not consumed as evidence."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/element_shape_loop.rs",
+      "function": "array_is_untyped",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declared type is read only to DECLINE the shape-keyed loop clone for a receiver that carries any layout claim (a named class or an anon-shape the resolver found ambiguous); it never selects a layout. A receiver admitted here (no annotation, any, unknown) still goes through the preheader's runtime proof — js_array_ensure_element_shape_ordinary must return a nonzero ShapeId and js_shape_ordinary_inline_slot_for_key a slot for every tracked key — and the per-element residual check re-validates that ShapeId on every read, so a stale or wrong hint can only cost the clone, never a wrong offset."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/element_shape_loop.rs",
+      "function": "declared_array_element_type_hint",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The annotation only selects a versioned clone; its preheader validates receiver kind, array head, shape, and key token and falls back on every guard miss."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/element_shape_loop.rs",
+      "function": "match_element_shape_versioned_loop",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The numeric annotation admits a candidate clone; the preheader checks the accumulator's current Number tag and the fact is scoped to a store-free, numeric-preserving fast clone."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/if_stmt.rs",
+      "function": "lower_if",
+      "access": "snapshot_guarded_proof",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "Restore bookkeeping for an if statement's branch-scoped narrowing: the snapshot is written back after each arm and is never read as a type fact."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/if_stmt.rs",
+      "function": "try_const_fold_condition",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "A falsy-local fold consumes only the private method clone's proof: its public wrapper bit-compares the live argument with TAG_UNDEFINED, candidate discovery rejects user writes and closure capture, and the proof API rejects every remaining reassigned binding."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/indexed_owner_loop.rs",
+      "function": "receiver",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declaration only selects an element-width candidate. admit_owner requires a matching whole-program owner proof or the live byte-cell brand guard (an owner of the kind, or a fixed-length view of the kind over a plain owner), then rejects shared/resizable/detached/arena storage and frozen writes before the numeric loop; every failed guard enters the original loop."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/indexed_owner_loop.rs",
+      "function": "indexes_declared_typed",
+      "access": "local_type_hint",
+      "count": 2,
+      "classification": "runtime-validated",
+      "reason": "The declaration only orders the tiers: it tries the indexed region before the packed-Array tiers. It licenses no load; the region's admission guards test the live receiver's header (owner or fixed-length view of the kind over a plain owner) and every miss runs the original loop."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/loops/packed_numeric/bindings.rs",
+      "function": "local_array_binding_element_type_is_erased",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "#10718: the declared/inferred type only selects which read-only range loops are OFFERED to the packed-f64 range tier; it licenses no load. Every offered loop enters through js_typed_feedback_packed_f64_range_loop_guard, which re-proves the live receiver at loop entry - plain-array GC type, no forwarding, no index descriptors, no Array.prototype/Object.prototype index pollution, no recorded custom array prototype, not frozen/sealed/non-extensible, capacity and length sanity, the whole index window inside the LIVE length, and raw-f64-or-holes packedness of every slot - and the matched body admits no call, closure or await, so nothing can invalidate that between the guard and the last iteration. A stale or reassigned binding fails the guard and runs the unchanged slow loop."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/loops/packed_numeric/bindings.rs",
+      "function": "local_array_element_type",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The element annotation only selects a versioned numeric-loop candidate; every caller validates the live array kind, layout, and covered range before entering its raw clone."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/loops/packed_numeric/store_safety.rs",
+      "function": "local_is_int32_value",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/loops/packed_numeric/bindings.rs",
+      "function": "local_is_untyped_candidate",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/loops/bulk_idioms/numeric_fill.rs",
+      "function": "match_numeric_bulk_fill_loop",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/masked_window_region.rs",
+      "function": "expr_is_number_under",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies runtime-derived initializer evidence and rejects the binding after any write before the scoped region refinement is installed."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/masked_window_region.rs",
+      "function": "lower_region_copy",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "This read saves and restores the map entry around a scoped refinement; it does not itself select a representation or answer."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/masked_window_region.rs",
+      "function": "try_match_masked_window_region",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The candidate is admitted only to a masked-window clone whose runtime preheader guard proves the receiver and index window."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/number_local_loop.rs",
+      "function": "lower",
+      "access": "snapshot_guarded_proof",
+      "count": 2,
+      "classification": "metadata-only",
+      "reason": "Exact restore bookkeeping for the existing Number-loop clone: snapshot the receiver proof and immutable byte-result proofs before B4-scoped narrowing; restore the original proofs before the generic body. These snapshots are not consumed as evidence."
+    },
+    {
+      "path": "crates/perry-codegen/src/stmt/region_loop/guard.rs",
+      "function": "static_class_name",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declared class only picks a region receiver's static supplier (its static ShapeId and slots): at planning, whether a receiver naming more keys than a learned word addresses may be planned at all, and at the guard, the id and constant slots. The guard compares the receiver's own ShapeId against that id as an immediate, so a receiver of any other shape takes the plain copy (a receiver wider than a learned word is guarded only when the same supplier still serves it at guard time, else the loop is lowered plainly); a wrong hint can only cost the region, never a wrong slot."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/numeric.rs",
+      "function": "elements_are_numbers",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/numeric.rs",
+      "function": "is_bigint_expr",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/numeric.rs",
+      "function": "is_bool_expr",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/numeric.rs",
+      "function": "is_declared_number_expr",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "A declared local number selects only js_string_concat_chain's part-classifier elision (chain_part_without_redundant_coerce); that helper tag-dispatches every part itself and falls back to js_jsvalue_to_string/js_string_materialize_to_heap for any shape that isn't a plain number, the same calls js_string_coerce forwards to for those shapes, so a lying annotation still produces byte-identical output."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/numeric.rs",
+      "function": "is_numeric_expr",
+      "access": "stable_local_type_proof",
+      "count": 2,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/pod.rs",
+      "function": "expression_has_numeric_length",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The stable initializer proof establishes a String, StringLiteral, Array, Tuple, Buffer or numeric typed-array runtime value and is invalidated by writes; the other admitted source is the whole-program facts' strings-and-Arrays-only binding fact. No annotation enters the predicate."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/predicates.rs",
+      "function": "declared_type_overrides_shape_proof",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/predicates.rs",
+      "function": "is_promise_expr",
+      "access": "stable_local_type_proof",
+      "count": 2,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/predicates.rs",
+      "function": "receiver_class_name",
+      "access": "stable_local_type_proof",
+      "count": 2,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/predicates.rs",
+      "function": "static_type_of",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "This generic query returns source-level metadata; answer-folding and raw-representation consumers use the separate runtime-derived proof API."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/refine.rs",
+      "function": "declared_property_type_from_annotation",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "This read propagates a declared property claim into metadata; representation consumers must independently guard the value or use the separate runtime-derived proof map."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/refine.rs",
+      "function": "proven_type_from_init",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/refine.rs",
+      "function": "refine_type_from_init",
+      "access": "stable_local_type_proof",
+      "count": 2,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "is_declared_map_expr",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "A declared Map/ReadonlyMap only nominates the branded route; it is never proof of Perry's native Map layout. The single consumer emits js_declared_map_get, which brand-checks the live receiver (try_read_gc_header + obj_type == GC_TYPE_MAP) before the fast path and otherwise roots both operands and falls back to ordinary js_native_call_method dispatch."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "is_declared_string_expr",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "A declared local string selects only the pairwise boxed concat helper, which tag-dispatches both values and falls back to full dynamic addition."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "is_definitely_string_expr",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "This is a boxed string-dispatch candidate; raw-pointer and typed-ABI consumers use string_value_is_runtime_guaranteed instead."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "is_map_expr",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "is_readonly_set_expr",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "runtime-validated",
+      "reason": "The declared ReadonlySet hint only nominates js_readonly_set_has; that helper admits direct layout access after an exact live Set brand check and otherwise performs the original method dispatch."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "is_set_expr",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "is_string_expr",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "is_url_search_params_expr",
+      "access": "stable_local_type_proof",
+      "count": 2,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "map_static_type_args",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The source type arguments are read only after stable initializer evidence independently proves that the binding holds a Map; key and value representations are separately proven or guarded at each helper selection."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "map_static_type_args",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "set_static_type_args",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The source type arguments are read only after stable initializer evidence independently proves that the binding holds a Set; argument representations are separately proven or guarded at each helper selection."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "set_static_type_args",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-codegen/src/type_analysis/strings.rs",
+      "function": "string_value_is_runtime_guaranteed",
+      "access": "stable_local_type_proof",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "The proof API supplies only runtime-derived initializer evidence and rejects the binding after any write in the region."
+    },
+    {
+      "path": "crates/perry-hir/src/analysis/value_types.rs",
+      "function": "local_type",
+      "access": "raw:HashMapLocalTypeFacts",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "The generic HIR environment exposes source-level metadata only; codegen supplies its separate runtime-proof facts adapter."
+    },
+    {
+      "path": "crates/perry-hir/src/analysis/value_types.rs",
+      "function": "local_type",
+      "access": "raw:self.locals",
+      "count": 2,
+      "classification": "metadata-only",
+      "reason": "The generic HIR environment exposes source-level metadata only; codegen supplies its separate runtime-proof facts adapter."
+    },
+    {
+      "path": "crates/perry-hir/src/lexical_frames.rs",
+      "function": "local",
+      "access": "raw:self.locals",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "LocalId renaming map of a copied frame (commit 678511e58): maps old ids to fresh ids; holds no type fact."
+    },
+    {
+      "path": "crates/perry-hir/src/lower/collection_items.rs",
+      "function": "type_collection_bindings",
+      "access": "raw:self.locals",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "Writes the annotation's element type to the head bindings of a for-of over a typed Map or Set; untrust_items takes the types that codegen does not check off the declarations."
+    },
+    {
+      "path": "crates/perry-hir/src/lower/context.rs",
+      "function": "define_sloppy_implicit_global",
+      "access": "raw:self.locals",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "This scope-stack iteration resolves an existing lexical binding during HIR construction and does not establish a codegen runtime representation."
+    },
+    {
+      "path": "crates/perry-hir/src/lower/context.rs",
+      "function": "lookup_local_in_current_scope",
+      "access": "raw:self.locals",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "This indexed scope-stack iteration performs lexical name resolution during HIR construction and does not establish a codegen runtime representation."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/u8_arith.rs",
+      "function": "carrier_id_free",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "Only the presence of the id disqualifies a synthetic temporary. The type itself is never inspected."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/ta_hold.rs",
+      "function": "builtin_receiver",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "Estimates calls on the main path for loop admission. Receiver proofs and the emitted call refresh are independent of this estimate."
+    },
+    {
+      "path": "crates/perry-codegen/src/expr/ta_hold.rs",
+      "function": "generic_receiver",
+      "access": "local_type_hint",
+      "count": 1,
+      "classification": "metadata-only",
+      "reason": "Estimates generic element calls for loop admission. The receiver kind at the element site comes from the facts."
+    },
+    {
+      "path": "crates/perry-codegen/src/collectors/int_valued_ta_locals.rs",
+      "function": "constructed_kinds",
+      "access": "raw:binding_types",
+      "count": 1,
+      "classification": "representation-proven",
+      "reason": "Only unwritten parameters in spec_ta_params use the entry type, which records the typed array class selected by the specialized calling convention."
+    }
+  ]
+}

@@ -332,7 +332,7 @@ unsafe fn object_proto_tojson_signature() -> Option<ObjectProtoToJsonSignature> 
 ///   `try_read_gc_header` rejects the handle band and out-of-range garbage
 ///   before `addr - GC_HEADER_SIZE` is formed, and it is the module-owned
 ///   predicate rather than a re-typed literal
-///   (`scripts/addr_class_inventory.py` enforces that).
+///   (`scripts/check/addr_class_inventory.py` enforces that).
 ///
 /// Worth 584 instructions per object visited, 260 of them the two arena-range
 /// classifications this skips (#10696). Keeping the magnitude guard costs 10
@@ -390,12 +390,11 @@ unsafe fn object_proto_tojson_signature_matches(cached: &ObjectProtoToJsonSignat
 #[inline]
 pub(super) unsafe fn object_proto_may_have_to_json() -> bool {
     let state = OBJECT_PROTO_TOJSON_STATE.with(|c| c.get());
-    if state != PROTO_TOJSON_DIRTY {
-        if let Some(cached) = OBJECT_PROTO_TOJSON_SIGNATURE.with(std::cell::Cell::get) {
-            if object_proto_tojson_signature_matches(&cached) {
-                return state == PROTO_TOJSON_PRESENT;
-            }
-        }
+    if state != PROTO_TOJSON_DIRTY
+        && let Some(cached) = OBJECT_PROTO_TOJSON_SIGNATURE.with(std::cell::Cell::get)
+        && object_proto_tojson_signature_matches(&cached)
+    {
+        return state == PROTO_TOJSON_PRESENT;
     }
     object_proto_may_have_to_json_recompute()
 }
@@ -615,7 +614,7 @@ pub(crate) unsafe fn to_json_definitely_absent(ptr: *const u8) -> bool {
 /// because the default-prototype lookup can allocate on its first use.
 pub(super) unsafe fn to_json_definitely_absent_after_own_keys(ptr: *const u8) -> bool {
     let obj = ptr as *const crate::ObjectHeader;
-    let class_id = (*obj).class_id;
+    let class_id = crate::object::member_class_id((*obj).class_id);
     if class_id != 0 && class_chain_may_have_to_json(class_id) && !class_holders_lack_to_json(ptr) {
         return false;
     }
@@ -657,13 +656,34 @@ unsafe fn class_holders_lack_to_json(ptr: *const u8) -> bool {
 /// Once its constructor property is cached, even a dirty verdict is recomputed
 /// with direct reads only; class/prototype overrides still decline normally.
 pub(super) unsafe fn to_json_definitely_absent_without_gc(ptr: *const u8) -> bool {
-    if !object_is_plain_record(ptr as *const crate::ObjectHeader)
-        || (OBJECT_PROTO_TOJSON_STATE.with(|c| c.get()) == PROTO_TOJSON_DIRTY
-            && CACHED_OBJECT_PROTO_BITS.with(|c| c.get()) == 0)
-    {
+    if !object_is_plain_record(ptr as *const crate::ObjectHeader) || object_proto_is_cold() {
         return false;
     }
     to_json_definitely_absent(ptr)
+}
+
+/// Can the question of `Object.prototype` allocate, its first lookup still to come?
+#[inline]
+fn object_proto_is_cold() -> bool {
+    OBJECT_PROTO_TOJSON_STATE.with(|c| c.get()) == PROTO_TOJSON_DIRTY
+        && CACHED_OBJECT_PROTO_BITS.with(|c| c.get()) == 0
+}
+
+/// Is `ptr`, the value of a member, an array that no `toJSON` can reach: no named
+/// property of its own, and none on its prototypes? `false` sends the caller to
+/// the lookup. Allocates nothing.
+///
+/// # Safety
+/// `ptr` is the payload of a pointer value, above the handle band.
+pub(super) unsafe fn plain_array_lacks_to_json(ptr: *const u8) -> bool {
+    let arr = ptr as *const crate::ArrayHeader;
+    crate::value::addr_class::try_read_gc_header(ptr as usize).is_some_and(|header| {
+        crate::gc_type_is_array!(header.obj_type)
+            && header.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0
+    }) && !crate::array::array_has_named_layout(arr)
+        && !object_proto_is_cold()
+        && !array_chain_may_have_to_json(arr)
+        && !object_proto_may_have_to_json()
 }
 
 /// Could `ptr` (a validated `GC_TYPE_OBJECT`) resolve a `toJSON` from

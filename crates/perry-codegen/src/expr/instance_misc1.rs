@@ -58,12 +58,16 @@
 //! taxonomy's case (d), and `RootedGroup::adopt_emitted` closes it, gated on
 //! `is_provably_not_bigint` so a typed-array element pays nothing.
 
+#[cfg(test)]
+#[path = "claimed_string_key_tests.rs"]
+mod claimed_string_key_tests;
+
 use anyhow::Result;
 use perry_hir::{Expr, WithSetFallback};
 
 use crate::nanbox::{POINTER_MASK_I64, double_literal};
 use crate::rooting;
-use crate::type_analysis::is_string_expr;
+use crate::type_analysis::{is_claimed_string_key, reads_as_string};
 use crate::types::{DOUBLE, I1, I32, I64, PTR};
 
 use super::{
@@ -344,6 +348,48 @@ fn path_resolve_operands<'e>(expr: &'e Expr, operands: &mut Vec<&'e Expr>) {
     operands.extend(last);
 }
 
+/// `delete obj[key]` of a string key, as an `i32`.
+fn delete_string_key(ctx: &mut FnCtx<'_>, obj_box: &str, key_box: &str) -> String {
+    let blk = ctx.block();
+    // SSO-safe key unbox — `js_object_delete_field`
+    // dereferences the key as `*StringHeader`. #214 class.
+    let key_handle = unbox_str_handle(blk, key_box);
+    // Raw receiver: primitive `delete prim[k]` no-ops to `true`.
+    blk.call(
+        I32,
+        "js_object_delete_field_value",
+        &[(DOUBLE, obj_box), (I64, &key_handle)],
+    )
+}
+
+/// [`delete_string_key`] of a key that is only declared a string: a value of
+/// another kind takes the delete for any key.
+fn delete_claimed_string_key(ctx: &mut FnCtx<'_>, obj_box: &str, key_box: &str) -> String {
+    let is_string = crate::lower_call::property_get::emit_is_string_tag(ctx, key_box);
+    let string_idx = ctx.new_block("delkey.string");
+    let other_idx = ctx.new_cold_block("delkey.other");
+    let merge_idx = ctx.new_block("delkey.merge");
+    let string_l = ctx.block_label(string_idx);
+    let other_l = ctx.block_label(other_idx);
+    let merge_l = ctx.block_label(merge_idx);
+    ctx.block().cond_br(&is_string, &string_l, &other_l);
+    ctx.current_block = string_idx;
+    let deleted = delete_string_key(ctx, obj_box, key_box);
+    let string_end = ctx.block().label.clone();
+    ctx.block().br(&merge_l);
+    ctx.current_block = other_idx;
+    let other = ctx.block().call(
+        I32,
+        "js_object_delete_dynamic_value",
+        &[(DOUBLE, obj_box), (DOUBLE, key_box)],
+    );
+    let other_end = ctx.block().label.clone();
+    ctx.block().br(&merge_l);
+    ctx.current_block = merge_idx;
+    ctx.block()
+        .phi(I32, &[(&deleted, &string_end), (&other, &other_end)])
+}
+
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> Result<String> {
     match expr {
         Expr::WithGet {
@@ -515,35 +561,34 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
                 });
             }
             let v = lower_expr(ctx, e)?;
-            if let Some((submod_key, exported_name)) = ctx.import_function_node_submodule.get(ty) {
-                if submod_key == "diagnostics_channel"
-                    && matches!(exported_name.as_str(), "Channel" | "BoundedChannel")
-                {
-                    let install_sym = crate::nm_install::nm_submod_install_symbol(submod_key);
-                    let submod_label = emit_string_literal_global(ctx, submod_key);
-                    let name_label = emit_string_literal_global(ctx, exported_name);
-                    let submod_len = submod_key.len();
-                    let name_len = exported_name.len();
-                    let blk = ctx.block();
-                    if let Some(s) = install_sym {
-                        blk.call_void(s, &[]);
-                    }
-                    let ty_v = blk.call(
-                        DOUBLE,
-                        "js_node_submodule_export_as_function",
-                        &[
-                            (PTR, &submod_label),
-                            (I32, &submod_len.to_string()),
-                            (PTR, &name_label),
-                            (I32, &name_len.to_string()),
-                        ],
-                    );
-                    return Ok(blk.call(
-                        DOUBLE,
-                        "js_instanceof_dynamic",
-                        &[(DOUBLE, &v), (DOUBLE, &ty_v)],
-                    ));
+            if let Some((submod_key, exported_name)) = ctx.import_function_node_submodule.get(ty)
+                && submod_key == "diagnostics_channel"
+                && matches!(exported_name.as_str(), "Channel" | "BoundedChannel")
+            {
+                let install_sym = crate::nm_install::nm_submod_install_symbol(submod_key);
+                let submod_label = emit_string_literal_global(ctx, submod_key);
+                let name_label = emit_string_literal_global(ctx, exported_name);
+                let submod_len = submod_key.len();
+                let name_len = exported_name.len();
+                let blk = ctx.block();
+                if let Some(s) = install_sym {
+                    blk.call_void(s, &[]);
                 }
+                let ty_v = blk.call(
+                    DOUBLE,
+                    "js_node_submodule_export_as_function",
+                    &[
+                        (PTR, &submod_label),
+                        (I32, &submod_len.to_string()),
+                        (PTR, &name_label),
+                        (I32, &name_len.to_string()),
+                    ],
+                );
+                return Ok(blk.call(
+                    DOUBLE,
+                    "js_instanceof_dynamic",
+                    &[(DOUBLE, &v), (DOUBLE, &ty_v)],
+                ));
             }
             // A known non-constructor built-in namespace RHS (`Math`, `JSON`,
             // `Reflect`, `Atomics`) has no [[Call]]/[[Construct]], so
@@ -808,10 +853,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
                     // doesn't have. Strip the namespace prefix and
                     // re-lookup by the bare class name when the prefix
                     // matches a known namespace import.
-                    if let Some((ns, cls)) = ty.split_once('.') {
-                        if ctx.namespace_imports.contains(ns) {
-                            return ctx.class_ids.get(cls).copied().unwrap_or(0);
-                        }
+                    if let Some((ns, cls)) = ty.split_once('.')
+                        && ctx.namespace_imports.contains(ns)
+                    {
+                        return ctx.class_ids.get(cls).copied().unwrap_or(0);
                     }
                     0
                 }),
@@ -985,8 +1030,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
                     Ok(blk.call(DOUBLE, "js_delete_result", &[(I32, &i32_v), (I32, strict)]))
                 }
                 Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }
-                    if is_string_expr(ctx, index) =>
+                    if reads_as_string(ctx, index) =>
                 {
+                    let claimed_key = is_claimed_string_key(ctx, index);
                     // #7615 slice 2: the receiver is live across the key's
                     // lowering, and the key is unboxed to a raw `StringHeader*`
                     // below it — slice 1b's `BufferSlice` shape.
@@ -1003,16 +1049,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
                         );
                         super::builtin_write_guard::check(ctx, index, &obj_box, &key_box, None);
                         let strict = if ctx.is_strict_fn { "1" } else { "0" };
+                        let i32_v = if claimed_key {
+                            delete_claimed_string_key(ctx, &obj_box, &key_box)
+                        } else {
+                            delete_string_key(ctx, &obj_box, &key_box)
+                        };
                         let blk = ctx.block();
-                        // SSO-safe key unbox — `js_object_delete_field`
-                        // dereferences the key as `*StringHeader`. #214 class.
-                        let key_handle = unbox_str_handle(blk, &key_box);
-                        // Raw receiver: primitive `delete prim[k]` no-ops to `true`.
-                        let i32_v = blk.call(
-                            I32,
-                            "js_object_delete_field_value",
-                            &[(DOUBLE, &obj_box), (I64, &key_handle)],
-                        );
                         Ok(blk.call(DOUBLE, "js_delete_result", &[(I32, &i32_v), (I32, strict)]))
                     })
                 }

@@ -29,15 +29,13 @@ pub(super) fn scan_http_roots(visitor: &mut GcRootVisitor<'_>) {
             }
         }
     }
-    if full_mark {
-        if let Ok(inflight) = CLIENT_REQUESTS_INFLIGHT.lock() {
-            named.extend(
-                inflight
-                    .iter()
-                    .filter(|(owner, _)| *owner == agent)
-                    .map(|&(_, request)| client_payloads::handle_word(request)),
-            );
-        }
+    if full_mark && let Ok(inflight) = CLIENT_REQUESTS_INFLIGHT.lock() {
+        named.extend(
+            inflight
+                .iter()
+                .filter(|(owner, _)| *owner == agent)
+                .map(|&(_, request)| client_payloads::handle_word(request)),
+        );
     }
     let skipped = |id| full_mark && !perry_ffi::handle_lifecycle::payload_edges_are_rooted(id);
     iter_handle_entries_of_mut::<ClientRequestHandle, _>(|id, req| {
@@ -45,8 +43,6 @@ pub(super) fn scan_http_roots(visitor: &mut GcRootVisitor<'_>) {
             return;
         }
         visitor.visit_i64_slot(&mut req.socket_handle);
-        visitor.visit_i64_slot(&mut req.response_callback);
-        visitor.visit_i64_slot(&mut req.response_raw_wrapper);
         visit_value(visitor, full_mark, &mut req.abort_signal_bits, &mut named);
         visit_value(visitor, full_mark, &mut req.abort_listener_bits, &mut named);
         visit_value(visitor, full_mark, &mut req.agent_bits, &mut named);
@@ -102,6 +98,12 @@ pub(super) fn scan_http_roots(visitor: &mut GcRootVisitor<'_>) {
             visit_value(visitor, full_mark, dest, &mut named);
         }
         visit_value(visitor, full_mark, &mut msg.read.pending_error, &mut named);
+        visit_value(
+            visitor,
+            full_mark,
+            &mut msg.read.destroy_callback,
+            &mut named,
+        );
         visit_value(visitor, full_mark, &mut msg.read.errored, &mut named);
         for (wrapper, original) in &mut msg.read.once_targets {
             visitor.visit_i64_slot(wrapper);
@@ -150,8 +152,6 @@ pub(super) extern "C" fn retire_client_roots(agent: u64) {
         }
         req.socket_handle = 0;
         req.socket_snapshot = None;
-        req.response_callback = 0;
-        req.response_raw_wrapper = 0;
         req.abort_signal_bits = 0;
         req.abort_listener_bits = 0;
         req.agent_bits = 0;
@@ -175,6 +175,7 @@ pub(super) extern "C" fn retire_client_roots(agent: u64) {
         msg.read.once_targets.clear();
         msg.read.response_on_end_fn = 0;
         msg.read.pending_error = 0;
+        msg.read.destroy_callback = 0;
         msg.read.errored = 0;
     });
     if let Ok(mut queue) = HTTP_PENDING_EVENTS.lock() {

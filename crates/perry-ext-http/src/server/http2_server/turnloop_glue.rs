@@ -26,7 +26,7 @@ pub(crate) fn register_turnloop_server_session(
     local_settings: Http2SettingsState,
 ) -> i64 {
     let session_handle = register_handle(Http2SessionHandle {
-        activity_count: crate::server::server::activity::new_session_count(false),
+        activity_count: crate::server::http_server::activity::new_session_count(false),
         socket_value: socket,
         socket_incarnation: perry_ext_net::native_transport::snapshot(socket),
         owner_agent: perry_ffi::agent_post::current_agent(),
@@ -66,7 +66,9 @@ pub(crate) fn register_turnloop_server_session(
 /// handshake is done and its client taken.
 pub(crate) fn announce_session(server_handle: i64, session_handle: i64) {
     let has_session_listener = get_handle::<Http2SecureServer>(server_handle)
-        .map(|server| crate::server::server::server_has_event_listener(&server.base, "session"))
+        .map(|server| {
+            crate::server::http_server::server_has_event_listener(&server.base, "session")
+        })
         .unwrap_or(false);
     if has_session_listener {
         push_h2_event(Http2PendingEvent::Session {
@@ -277,7 +279,7 @@ pub(crate) fn queue_turnloop_remote_settings(session_handle: i64, settings: Http
 
 pub(crate) fn server_has_stream_listener(server_handle: i64) -> bool {
     get_handle::<Http2SecureServer>(server_handle)
-        .map(|server| crate::server::server::server_has_event_listener(&server.base, "stream"))
+        .map(|server| crate::server::http_server::server_has_event_listener(&server.base, "stream"))
         .unwrap_or(false)
 }
 
@@ -288,22 +290,33 @@ pub(crate) fn register_turnloop_stream_handle(
     conn_id: i64,
     h2_id: i64,
 ) -> i64 {
+    register_stream(session_handle, Some((conn_id, h2_id)))
+}
+
+pub(super) fn register_stream(session_handle: i64, peer: Option<(i64, i64)>) -> i64 {
+    use super::stream_state::StreamState;
+    let client = peer.is_none();
+    let (conn_id, h2_id) = peer.unwrap_or_default();
     register_handle(Http2StreamHandle {
         owner_agent: perry_ffi::agent_post::current_agent(),
         session_handle,
         id: h2_id,
-        pending: false,
+        pending: client,
         closed: false,
         destroyed: false,
         aborted: false,
         rst_code: 0,
-        headers_sent: false,
+        headers_sent: client,
         sent_headers: f64::from_bits(TAG_UNDEFINED),
         sent_entries: None,
         listeners: HashMap::new(),
         turnloop_conn: conn_id,
         exchange: None,
-        state: Some(super::stream_state::StreamState::new()),
+        state: Some(if client {
+            StreamState::client()
+        } else {
+            StreamState::new()
+        }),
         close_queued: false,
     })
 }

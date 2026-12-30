@@ -19,7 +19,7 @@
 //! `apply_i18n_pass`, `dump_hir_for_debug`). Run after the platform
 //! early-returns and before codegen dispatch.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,10 +29,11 @@ use anyhow::Result;
 use crate::OutputFormat;
 
 use super::audit_manifest::write_audit_manifest_logging_failures;
-use super::collect_modules::{PreparedSources, WalkSources, collect_modules_with_sources};
+use super::collect_modules::{
+    PreparedSources, WalkMode, WalkSources, collect_modules_with_sources,
+};
 use super::resolve::discover_extension_entries;
 use super::resources::find_project_root_for_resources;
-use crate::commands::progress::VerboseProgress;
 
 use super::{CompilationContext, CompileArgs, ParseCache};
 
@@ -119,19 +120,15 @@ pub(super) fn maybe_init_type_checker(
 /// `CompilationContext` as the user entry. Returns `(canonical_path,
 /// plugin_id)` pairs so the orchestrator can later embed the plugin
 /// IDs in the final binary.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn bundle_extensions_into_ctx(
     ext_dir: &Path,
-    args: &CompileArgs,
     ctx: &mut CompilationContext,
     visited: &mut HashSet<PathBuf>,
-    class_ids: &perry_hir::ClassIds,
-    skip_transforms: bool,
-    progress: &VerboseProgress,
+    mode: WalkMode<'_>,
     mut parse_cache: Option<&mut ParseCache>,
-    format: OutputFormat,
     prepared_sources: &mut PreparedSources,
 ) -> Result<Vec<(PathBuf, String)>> {
+    let format = mode.format;
     let ext_entries = discover_extension_entries(ext_dir)?;
     match format {
         OutputFormat::Text => println!("Bundling {} extension(s)...", ext_entries.len()),
@@ -149,11 +146,7 @@ pub(super) fn bundle_extensions_into_ctx(
             entry_path,
             ctx,
             visited,
-            format,
-            args.target.as_deref(),
-            class_ids,
-            skip_transforms,
-            progress,
+            mode,
             parse_cache.as_deref_mut(),
             WalkSources::Keep(prepared_sources),
         )?;
@@ -217,16 +210,12 @@ pub(super) fn admit_open_native_addons(ctx: &mut CompilationContext) -> bool {
 /// `prepared_sources` are the module sources pass 1 prepared; pass 2 uses
 /// each one prepared for the settings and classification it computes, and
 /// they are dropped when it returns.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn rerun_collect_with_class_field_types(
     args: &CompileArgs,
     ctx: &mut CompilationContext,
     visited: &mut HashSet<PathBuf>,
-    class_ids: &perry_hir::ClassIds,
-    skip_transforms: bool,
-    progress: &VerboseProgress,
+    mode: WalkMode<'_>,
     mut parse_cache: Option<&mut ParseCache>,
-    format: OutputFormat,
     mut prepared_sources: PreparedSources,
 ) -> Result<()> {
     // An open addon is a dynamic-code site with global reach: lower every
@@ -377,20 +366,20 @@ pub(super) fn rerun_collect_with_class_field_types(
     ctx.uses_worker_threads = false;
     ctx.worker_url_entries.clear();
     visited.clear();
-    ctx.class_ids = match class_ids.plan(super::class_numbering::forced_band()?) {
+    ctx.class_ids = match mode.class_ids.plan(super::class_numbering::forced_band()?) {
         Some(named) => named,
         None => super::class_numbering::sequential(args),
     };
-    let class_ids = &ctx.class_ids.clone();
+    let class_ids = ctx.class_ids.clone();
+    let mode = WalkMode {
+        class_ids: &class_ids,
+        ..mode
+    };
     collect_modules_with_sources(
         &args.input,
         ctx,
         visited,
-        format,
-        args.target.as_deref(),
-        class_ids,
-        skip_transforms,
-        progress,
+        mode,
         parse_cache.as_deref_mut(),
         WalkSources::Reuse(&mut prepared_sources),
     )?;
@@ -401,11 +390,7 @@ pub(super) fn rerun_collect_with_class_field_types(
                 entry_path,
                 ctx,
                 visited,
-                format,
-                args.target.as_deref(),
-                class_ids,
-                skip_transforms,
-                progress,
+                mode,
                 parse_cache.as_deref_mut(),
                 WalkSources::Reuse(&mut prepared_sources),
             )?;
@@ -549,19 +534,17 @@ fn module_provides_export(
             } if exported == export_name => {
                 if let Some((resolved, perry_hir::ModuleKind::NativeCompiled)) =
                     super::cached_resolve_import(&source, module_path, ctx)
+                    && module_provides_export(ctx, &resolved, &imported, seen)
                 {
-                    if module_provides_export(ctx, &resolved, &imported, seen) {
-                        return true;
-                    }
+                    return true;
                 }
             }
             perry_hir::Export::ExportAll { source } if export_name != "default" => {
                 if let Some((resolved, perry_hir::ModuleKind::NativeCompiled)) =
                     super::cached_resolve_import(&source, module_path, ctx)
+                    && module_provides_export(ctx, &resolved, export_name, seen)
                 {
-                    if module_provides_export(ctx, &resolved, export_name, seen) {
-                        return true;
-                    }
+                    return true;
                 }
             }
             _ => {}
@@ -766,24 +749,24 @@ pub(super) fn recompute_common_project_root(ctx: &mut CompilationContext) {
                 }
             }
         }
-        if let Some(new_root) = common {
-            if !new_root.as_os_str().is_empty() {
-                ctx.project_root = new_root;
-                // Re-set module names based on the new project root
-                let paths: Vec<PathBuf> = ctx.native_modules.keys().cloned().collect();
-                for path in paths {
-                    if let Some(module) = ctx.native_modules.get_mut(&path) {
-                        let filename = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("module.ts");
-                        module.name = path
-                            .strip_prefix(&ctx.project_root)
-                            .ok()
-                            .and_then(|p| p.to_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| filename.to_string());
-                    }
+        if let Some(new_root) = common
+            && !new_root.as_os_str().is_empty()
+        {
+            ctx.project_root = new_root;
+            // Re-set module names based on the new project root
+            let paths: Vec<PathBuf> = ctx.native_modules.keys().cloned().collect();
+            for path in paths {
+                if let Some(module) = ctx.native_modules.get_mut(&path) {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("module.ts");
+                    module.name = path
+                        .strip_prefix(&ctx.project_root)
+                        .ok()
+                        .and_then(|p| p.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| filename.to_string());
                 }
             }
         }
@@ -804,13 +787,17 @@ pub(super) fn enforce_capability_policy(ctx: &CompilationContext) -> Result<()> 
     let mut all_violations: Vec<perry_hir::CapabilityViolation> = Vec::new();
     for (path, hir_module) in &ctx.native_modules {
         let source = path.to_string_lossy().into_owned();
-        let v = perry_hir::audit_module_capabilities(
-            hir_module,
-            &source,
-            &ctx.permissions,
-            ctx.host_package_name.as_deref(),
-        );
-        all_violations.extend(v);
+        let host = ctx.host_package_name.as_deref();
+        let uses = ctx.stdlib_uses.get(path);
+        let mut found = uses.map_or_else(Vec::new, |uses| {
+            perry_hir::audit_capabilities_of_uses(uses, &source, &ctx.permissions, host)
+        });
+        let known: BTreeSet<&str> = found.iter().map(|v| v.required).collect();
+        let mut lowered =
+            perry_hir::audit_module_capabilities(hir_module, &source, &ctx.permissions, host);
+        lowered.retain(|v| !known.contains(v.required));
+        found.append(&mut lowered);
+        all_violations.append(&mut found);
     }
     if !all_violations.is_empty() {
         let limit = 12usize;
@@ -838,9 +825,9 @@ pub(super) fn enforce_capability_policy(ctx: &CompilationContext) -> Result<()> 
         anyhow::bail!(
             "per-package capability policy refused {} stdlib call site(s):{detail}\n\
              \n\
-             `perry.permissions` provides a static guarantee that each\n\
-             dependency only reaches the stdlib surfaces you've explicitly\n\
-             granted it. Refusing the build. (#501)\n\
+             `perry.permissions` names the parts of the standard library that\n\
+             each dependency may use. This check reads the source of the\n\
+             package; it is no sandbox. (#501)\n\
              \n\
              To fix each violation, either:\n\
              - Add the missing capability token to the package's entry in\n\
@@ -857,6 +844,24 @@ pub(super) fn enforce_capability_policy(ctx: &CompilationContext) -> Result<()> 
     Ok(())
 }
 
+/// What the runtime needs to judge a text that reaches `eval` or `Function`
+/// through a value, when `perry.permissions` limits a linked package.
+fn text_rule(ctx: &CompilationContext) -> Option<String> {
+    let host = ctx.host_package_name.as_deref();
+    let limited =
+        |path: &PathBuf| perry_hir::is_limited(&path.to_string_lossy(), &ctx.permissions, host);
+    if ctx.permissions.is_empty() || !ctx.native_modules.keys().any(limited) {
+        return None;
+    }
+    let texts = ctx.free_texts.iter().map(String::as_str);
+    Some(
+        texts
+            .filter(|text| !text.contains('\0'))
+            .collect::<Vec<_>>()
+            .join("\0"),
+    )
+}
+
 /// #502: compile-time URL/host egress allowlist. When the host
 /// has opted in via `perry.allowedHosts`, walk every HIR module
 /// and refuse any literal URL/host that doesn't match a pattern
@@ -871,13 +876,24 @@ pub(super) fn enforce_egress_policy(ctx: &CompilationContext) -> Result<()> {
     let mut all_violations: Vec<perry_hir::EgressViolation> = Vec::new();
     for (path, hir_module) in &ctx.native_modules {
         let source = path.to_string_lossy().into_owned();
-        let v = perry_hir::audit_module_egress(
-            hir_module,
-            &source,
-            &ctx.allowed_hosts,
-            ctx.allow_dynamic_hosts,
-        );
-        all_violations.extend(v);
+        let uses = ctx.stdlib_uses.get(path);
+        let mut found = uses.map_or_else(Vec::new, |uses| {
+            perry_hir::audit_egress_of_uses(
+                uses,
+                &source,
+                &ctx.allowed_hosts,
+                ctx.allow_dynamic_hosts,
+            )
+        });
+        if found.is_empty() {
+            found = perry_hir::audit_module_egress(
+                hir_module,
+                &source,
+                &ctx.allowed_hosts,
+                ctx.allow_dynamic_hosts,
+            );
+        }
+        all_violations.append(&mut found);
     }
     if !all_violations.is_empty() {
         let mut detail = String::new();
@@ -909,16 +925,15 @@ pub(super) fn enforce_egress_policy(ctx: &CompilationContext) -> Result<()> {
         anyhow::bail!(
             "egress allowlist refused {} call site(s):{detail}\n\
              \n\
-             `perry.allowedHosts` provides a static guarantee that this binary's\n\
-             outbound network surface matches the declared list. Refusing the build.\n\
-             (#502)\n\
+             `perry.allowedHosts` names the servers that the program may connect\n\
+             to. This check reads the source; it is no firewall. (#502)\n\
              \n\
              Options:\n\
              - Add the offending host(s) to `perry.allowedHosts` in your host\n\
                `package.json` (exact `\"api.example.com\"`, subdomain wildcard\n\
                `\"*.cdn.example.com\"`, or URL-prefix `\"https://.../path/*\"`).\n\
              - Set `\"*\"` in `allowedHosts` to disable host gating (escape hatch\n\
-               that defeats the static guarantee — use only for migration).\n\
+               that turns the check off — use only for migration).\n\
              - For non-literal URLs, set `perry.allowDynamicHosts: true` if the\n\
                computed shape is intentional. Code review then has to trust the\n\
                value of every variable that reaches `fetch(...)`.",
@@ -957,8 +972,14 @@ pub(super) fn enforce_lockdown_policy(ctx: &CompilationContext) -> Result<()> {
     let mut hir_violations: Vec<perry_hir::LockdownViolation> = Vec::new();
     for (path, hir_module) in &ctx.native_modules {
         let source = path.to_string_lossy().into_owned();
-        let v = perry_hir::audit_module_lockdown(hir_module, &source);
-        hir_violations.extend(v);
+        let uses = ctx.stdlib_uses.get(path);
+        let mut found = uses.map_or_else(Vec::new, |uses| {
+            perry_hir::audit_lockdown_of_uses(uses, &source)
+        });
+        if found.is_empty() {
+            found = perry_hir::audit_module_lockdown(hir_module, &source);
+        }
+        hir_violations.append(&mut found);
     }
     if !hir_violations.is_empty() {
         let limit = 12usize;
@@ -973,7 +994,7 @@ pub(super) fn enforce_lockdown_policy(ctx: &CompilationContext) -> Result<()> {
             ));
         }
         reasons.push(format!(
-            "`child_process.*` reached from {} call site(s):{}",
+            "other programs can be started from {} place(s):{}",
             hir_violations.len(),
             detail
         ));
@@ -988,12 +1009,10 @@ pub(super) fn enforce_lockdown_policy(ctx: &CompilationContext) -> Result<()> {
             "`--lockdown` refused the build because the following \
              arbitrary-code-execution surfaces are reachable:{formatted}\n\
              \n\
-             Lockdown is the single-flag opt-in to \"this app is provably \
-             free of arbitrary-code-execution vectors\" (#496). When set, \
-             the build refuses to link perry-jsruntime, refuses any \
-             perry.nativeLibrary archive reference, and refuses any source \
-             module that reaches child_process.* — all in one combined \
-             check so reviewers see the whole surface at once.\n\
+             With lockdown (#496) the build refuses any \
+             perry.nativeLibrary archive reference and any source module \
+             that starts other programs through child_process and its \
+             like. It is a check of the source and no sandbox.\n\
              \n\
              To run without lockdown for one build:\n\
              - Pass `--lockdown=false` explicitly on the CLI, or\n\
@@ -1011,7 +1030,7 @@ pub(super) fn enforce_lockdown_policy(ctx: &CompilationContext) -> Result<()> {
 /// Validate --min-windows-version. Accepted: "7", "8", "10". Anything
 /// else is a hard error so typos like `--min-windows-version=11` fail
 /// loudly instead of silently behaving like the default. See issue #303
-/// and `docs/src/platforms/windows-7.md`.
+/// and `docs/src/platforms/windows.md`.
 pub(super) fn validate_min_windows_version(
     args: &CompileArgs,
     ctx: &mut CompilationContext,
@@ -1023,7 +1042,7 @@ pub(super) fn validate_min_windows_version(
         other => {
             anyhow::bail!(
                 "--min-windows-version: expected '7', '8', or '10', got '{}'. \
-                 See docs/src/platforms/windows-7.md for the trade-offs.",
+                 See docs/src/platforms/windows.md for the trade-offs.",
                 other
             );
         }
@@ -1067,14 +1086,13 @@ pub(super) fn validate_windows_subsystem(
 
     // 2. CLI left at default — consult perry.toml [windows] subsystem.
     let project_root = find_project_root_for_resources(&args.input, true);
-    if let Ok(content) = std::fs::read_to_string(project_root.join("perry.toml")) {
-        if let Ok(doc) = content.parse::<toml::Table>() {
-            if let Some(sub) = super::app_metadata::toml_string(&doc, "windows", "subsystem") {
-                check(&sub, "perry.toml [windows] subsystem")?;
-                ctx.windows_subsystem = sub;
-                return Ok(());
-            }
-        }
+    if let Ok(content) = std::fs::read_to_string(project_root.join("perry.toml"))
+        && let Ok(doc) = content.parse::<toml::Table>()
+        && let Some(sub) = super::app_metadata::toml_string(&doc, "windows", "subsystem")
+    {
+        check(&sub, "perry.toml [windows] subsystem")?;
+        ctx.windows_subsystem = sub;
+        return Ok(());
     }
 
     // 3. Stays "auto" (ctx default) — import heuristic decides.
@@ -1091,7 +1109,7 @@ pub(super) fn validate_windows_subsystem(
 /// perry.toml `[build] march` → `[build] native_tuning` (`false` is shorthand
 /// for `generic`, `true` for `native`). The toml sources are what survive the
 /// `perry publish` worker round-trip, like `[windows] subsystem` above.
-/// Mirrors the `--debug-symbols` → `PERRY_DEBUG_SYMBOLS` promotion: must run
+/// Must run
 /// single-threaded, before module codegen spawns rayon workers, so every
 /// layer observes one value.
 pub(super) fn promote_cpu_baseline_env(args: &CompileArgs) {
@@ -1169,7 +1187,7 @@ static DEBUG_KNOB_SET_LEVEL: AtomicBool = AtomicBool::new(false);
 
 /// This is a debug build: `--debug` (or its variable or perry.toml key) asked
 /// for it and no explicit `PERRY_LL_OPT_LEVEL` won.
-pub(super) fn is_debug_build() -> bool {
+pub(crate) fn is_debug_build() -> bool {
     DEBUG_KNOB_SET_LEVEL.load(Ordering::Relaxed)
 }
 
@@ -1283,6 +1301,7 @@ pub(super) fn run_post_collect_preflight(
     }
 
     enforce_capability_policy(ctx)?;
+    ctx.app_metadata.text_rule = text_rule(ctx);
     enforce_egress_policy(ctx)?;
     enforce_lockdown_policy(ctx)?;
 
@@ -1309,7 +1328,7 @@ pub(super) fn run_post_collect_preflight(
             }
             IntentsFormat::Markdown => tools_markdown(tools),
             #[cfg(feature = "backend-swiftui")]
-            IntentsFormat::Swift => perry_codegen_swiftui::emit_app_intents(tools)
+            IntentsFormat::Swift => perry_codegen_widget::swiftui::emit_app_intents(tools)
                 .map_err(|e| anyhow::anyhow!("--intents-format swift: {e}"))?,
             #[cfg(not(feature = "backend-swiftui"))]
             IntentsFormat::Swift => anyhow::bail!(

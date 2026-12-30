@@ -40,13 +40,16 @@ pub fn window() -> Option<Retained<UIWindow>> {
 }
 
 /// Create the window of `scene`, show the root widget in it and start the pump.
+///
+/// # Safety
+/// `scene` is a live `UIWindowScene`, and the caller is on the main thread.
 pub unsafe fn connect_scene(scene: *mut AnyObject) {
     // Create UIWindow attached to the scene (UIWindowScene)
     let window_cls = AnyClass::get(c"UIWindow").unwrap();
     let window_alloc: *mut AnyObject = msg_send![window_cls, alloc];
     let window_raw: *mut AnyObject = msg_send![window_alloc, initWithWindowScene: scene];
     let window: Retained<UIWindow> =
-        Retained::cast_unchecked(Retained::retain(window_raw as *mut AnyObject).unwrap());
+        Retained::cast_unchecked(Retained::retain(window_raw).unwrap());
 
     // Create root PerryViewController (custom subclass with menu bar support).
     // Falls back to UIViewController if PerryViewController isn't registered yet.

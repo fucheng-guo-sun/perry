@@ -28,7 +28,9 @@ pub(crate) use dynamic_dispatch::{
     lower_function_spread_call, lower_value_spread_call, method_target_is_cased,
     try_lower_instance_method_spread_call,
 };
-pub(crate) use dynamic_dispatch::{try_lower_proven_method_call, witness_proven_method};
+pub(crate) use dynamic_dispatch::{
+    try_lower_proven_method_call, witness_method_body, witness_proven_method,
+};
 mod fetch_chain;
 mod helpers;
 mod imported_object;
@@ -203,7 +205,7 @@ fn try_lower_tag_guarded_string_method(
 }
 
 /// `recv` carries a heap or short string tag.
-fn emit_is_string_tag(ctx: &mut FnCtx<'_>, recv_box: &str) -> String {
+pub(crate) fn emit_is_string_tag(ctx: &mut FnCtx<'_>, recv_box: &str) -> String {
     let blk = ctx.block();
     let bits = blk.bitcast_double_to_i64(recv_box);
     let tag = blk.lshr(I64, &bits, "48");
@@ -248,7 +250,10 @@ fn emit_tag_guarded_generic(
                 (I64, &args.len().to_string()),
             ],
         )
-    } else if crate::builtin_proto::builtin_method_families(property) & !1 != 0 {
+    } else if crate::builtin_proto::builtin_method_families(property)
+        & !crate::builtin_proto::STRING_FAMILY
+        != 0
+    {
         // A key another builtin family holds too (`indexOf`, `includes`,
         // `at`, `concat`, ...): this arm's receiver is as often an array or
         // a user object (`vec.at(i)` on a class) as anything else, so it
@@ -304,10 +309,12 @@ fn lower_tag_guarded_string_entry(
     let arg_vals = group.reread_all(ctx)?;
     let value = emit_tag_guarded_string_call(
         ctx,
-        object,
-        property,
-        args,
-        call_byte_offset,
+        StringMethodCall {
+            object,
+            property,
+            args,
+            call_byte_offset,
+        },
         &recv,
         &arg_vals,
         patched_before.as_deref(),
@@ -316,14 +323,24 @@ fn lower_tag_guarded_string_entry(
     Ok(value)
 }
 
+/// The call as the program wrote it.
+#[derive(Clone, Copy)]
+pub(crate) struct StringMethodCall<'a> {
+    pub(crate) object: &'a Expr,
+    pub(crate) property: &'a str,
+    pub(crate) args: &'a [Expr],
+    pub(crate) call_byte_offset: u32,
+}
+
 /// The two arms of [`lower_tag_guarded_string_entry`] on evaluated operands.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tag_guarded_string_call(
     ctx: &mut FnCtx<'_>,
-    object: &Expr,
-    property: &str,
-    args: &[Expr],
-    call_byte_offset: u32,
+    StringMethodCall {
+        object,
+        property,
+        args,
+        call_byte_offset,
+    }: StringMethodCall<'_>,
     recv: &str,
     arg_vals: &[String],
     patched_before: Option<&str>,
@@ -391,10 +408,10 @@ pub fn try_lower_property_get_method_call(
     // call to a native builtin from the property name alone and reads the
     // receiver afterwards, so a deferred receiver takes the generic split
     // dispatch (callee first) that `ns.export(arg())` already uses.
-    if let Expr::ExternFuncRef { name, .. } = object.as_ref() {
-        if ctx.deferred_namespace_imports.contains(name) {
-            return Ok(None);
-        }
+    if let Expr::ExternFuncRef { name, .. } = object.as_ref()
+        && ctx.deferred_namespace_imports.contains(name)
+    {
+        return Ok(None);
     }
     // A receiver annotated a typed array whose values the facts do not prove
     // typed arrays (`method_site`): the ordinary method call, before any arm

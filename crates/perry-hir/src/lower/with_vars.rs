@@ -39,7 +39,7 @@ fn is_var(decl: &ast::VarDecl) -> bool {
 }
 
 /// `P = e` for each declarator with an initializer.
-fn assignments(decl: &ast::VarDecl) -> Vec<Box<ast::Expr>> {
+fn assignments(decl: &ast::VarDecl) -> impl Iterator<Item = Box<ast::Expr>> + '_ {
     let assign = |one: &ast::VarDeclarator| {
         let left = match &one.name {
             ast::Pat::Ident(name) => ast::SimpleAssignTarget::Ident(name.clone()).into(),
@@ -54,16 +54,15 @@ fn assignments(decl: &ast::VarDecl) -> Vec<Box<ast::Expr>> {
             right: one.init.clone()?,
         })))
     };
-    decl.decls.iter().filter_map(assign).collect()
+    decl.decls.iter().filter_map(assign)
 }
 
 fn head_target(left: &mut ast::ForHead) {
-    if let ast::ForHead::VarDecl(decl) = left {
-        if let ([one], true) = (decl.decls.as_slice(), is_var(decl)) {
-            if one.init.is_none() {
-                *left = ast::ForHead::Pat(Box::new(one.name.clone()));
-            }
-        }
+    if let ast::ForHead::VarDecl(decl) = left
+        && let ([one], true) = (decl.decls.as_slice(), is_var(decl))
+        && one.init.is_none()
+    {
+        *left = ast::ForHead::Pat(Box::new(one.name.clone()));
     }
 }
 
@@ -80,20 +79,20 @@ impl VisitMut for VarWrites {
                 *stmt = ast::Stmt::Block(ast::BlockStmt {
                     span: decl.span,
                     ctxt: decl.ctxt,
-                    stmts: assignments(decl).into_iter().map(statement).collect(),
+                    stmts: assignments(decl).map(statement).collect(),
                 });
                 return;
             }
             ast::Stmt::For(one) => {
-                if let Some(ast::VarDeclOrExpr::VarDecl(decl)) = &one.init {
-                    if is_var(decl) {
-                        let exprs = assignments(decl);
-                        one.init = (!exprs.is_empty()).then(|| {
-                            let span = decl.span;
-                            let all = ast::Expr::Seq(ast::SeqExpr { span, exprs });
-                            ast::VarDeclOrExpr::Expr(Box::new(all))
-                        });
-                    }
+                if let Some(ast::VarDeclOrExpr::VarDecl(decl)) = &one.init
+                    && is_var(decl)
+                {
+                    let exprs: Vec<_> = assignments(decl).collect();
+                    one.init = (!exprs.is_empty()).then(|| {
+                        let span = decl.span;
+                        let all = ast::Expr::Seq(ast::SeqExpr { span, exprs });
+                        ast::VarDeclOrExpr::Expr(Box::new(all))
+                    });
                 }
             }
             ast::Stmt::ForIn(one) => head_target(&mut one.left),

@@ -14,7 +14,7 @@ use std::io::Read;
 /// strategy object (`{ highWaterMark, size }`, e.g. a
 /// ByteLengthQueuingStrategy), or undefined.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_transform_stream_new(
+pub(crate) unsafe extern "C" fn js_transform_stream_new(
     start_bits: f64,
     transform_bits: f64,
     flush_bits: f64,
@@ -132,6 +132,7 @@ unsafe fn start_transform(
 ) {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let start_cb = scope.root_raw_mut_ptr(start_cb as *mut ClosureHeader);
+    idalloc::pin(&scope, t.0);
     let start = scope.root_raw_mut_ptr(js_promise_new());
     writable::react(
         perry_runtime::promise::async_step::js_async_fn_result(box_promise(
@@ -158,7 +159,7 @@ unsafe fn start_transform(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_transform_stream_new_from_transformer_object(
+pub(crate) unsafe extern "C" fn js_transform_stream_new_from_transformer_object(
     transformer: f64,
     writable_strategy: f64,
     readable_strategy: f64,
@@ -187,7 +188,7 @@ pub unsafe extern "C" fn js_transform_stream_new_from_transformer_object(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_transform_stream_readable(handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_transform_stream_readable(handle: f64) -> f64 {
     let id = stream_id(handle);
     ts_rec(TsRef(id))
         .as_deref()
@@ -196,7 +197,7 @@ pub unsafe extern "C" fn js_transform_stream_readable(handle: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_transform_stream_writable(handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_transform_stream_writable(handle: f64) -> f64 {
     let id = stream_id(handle);
     ts_rec(TsRef(id))
         .as_deref()
@@ -424,6 +425,8 @@ unsafe fn perform_transform(t: TsRef, writable_id: usize, chunk: f64) {
         writable::settle_with(Ok(undefined), || writable::write_reactions(writable_id));
         return;
     }
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    idalloc::pin(&scope, t.0);
     let result = if let Some(mut native) = native {
         let step = perry_runtime::exception::catch_js_throw(|| {
             native_transform_write(&mut native, readable, chunk)
@@ -484,6 +487,8 @@ pub(super) unsafe fn sink_close(t: TsRef) -> *mut Promise {
     }) else {
         return internal_promise();
     };
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    idalloc::pin(&scope, t.0);
     let flushed = if let Some(mut native) = native {
         let step = perry_runtime::exception::catch_js_throw(|| {
             native_transform_close(&mut native, readable)
@@ -512,7 +517,7 @@ pub(super) unsafe fn sink_close(t: TsRef) -> *mut Promise {
         perry_runtime::fn_info!(transform_flushed, 1; with_declared(1)),
         perry_runtime::fn_info!(transform_flush_failed, 1; with_declared(1)),
     );
-    finish_of(t).unwrap_or(std::ptr::null_mut())
+    finish_of(t).unwrap_or_default()
 }
 
 /// Settle the finish promise of the transform.
@@ -565,6 +570,7 @@ unsafe fn run_cancel(
 ) {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let reason = scope.root_nanbox_f64(reason);
+    idalloc::pin(&scope, t.0);
     claim_finish(t);
     let (cb, transformer) =
         with_ts(t, |s| (s.cancel_cb, s.transformer)).unwrap_or((0, TAG_UNDEFINED));
@@ -609,7 +615,7 @@ pub(super) unsafe fn sink_abort(t: TsRef, reason: f64) -> *mut Promise {
         );
     }
     // The algorithm is an async function: its promise adopts the finish one.
-    let finish = finish_of(t).unwrap_or_else(|| internal_promise());
+    let finish = finish_of(t).unwrap_or_else(internal_promise);
     perry_runtime::promise::async_step::js_async_fn_result(box_promise(finish))
 }
 
@@ -640,7 +646,7 @@ pub(super) unsafe fn source_cancel(t: TsRef, reason: f64) -> *mut Promise {
             perry_runtime::fn_info!(source_cancel_failed, 1; with_declared(1)),
         );
     }
-    finish_of(t).unwrap_or_else(|| internal_promise())
+    finish_of(t).unwrap_or_else(internal_promise)
 }
 
 extern "C" fn source_cancelled(closure: *const ClosureHeader, _this: JsThis, _value: f64) -> f64 {
@@ -903,11 +909,14 @@ unsafe fn native_transform_write(
             native_text_decoder_drain(decoder, readable_id, false)
         }
         NativeTransformKind::Compression { chunks, .. } => {
-            let bytes = read_bytes_from_chunk(chunk.to_bits()).ok_or_else(|| {
-                make_type_error_with_code(
-                    "The \"chunk\" argument must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer",
-                    "ERR_INVALID_ARG_TYPE",
-                )
+            let bytes = body_chunk_bytes(chunk.to_bits()).ok_or_else(|| {
+                if JSValue::from_bits(chunk.to_bits()).is_null() {
+                    return make_type_error_with_code(
+                        "May not write null values to stream",
+                        "ERR_STREAM_NULL_VALUES",
+                    );
+                }
+                native::not_a_chunk(chunk)
             })?;
             chunks.extend_from_slice(&bytes);
             Ok(())
@@ -1059,14 +1068,19 @@ unsafe fn build_native_transform_object(object_value: f64, native: NativeTransfo
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_stream_web_text_encoder_stream_new() -> f64 {
-    let object = perry_runtime::object::js_text_encoder_stream_new();
-    attach_stream_string_field(object, b"encoding", b"utf-8");
-    build_native_transform_object(object, NativeTransformKind::TextEncoder { high: None })
+pub extern "C" fn js_stream_web_text_encoder_stream_new() -> f64 {
+    unsafe {
+        let object = perry_runtime::object::js_text_encoder_stream_new();
+        attach_stream_string_field(object, b"encoding", b"utf-8");
+        build_native_transform_object(object, NativeTransformKind::TextEncoder { high: None })
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_stream_web_text_decoder_stream_new(label: f64, options: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_stream_web_text_decoder_stream_new(
+    label: f64,
+    options: f64,
+) -> f64 {
     // The label's toString and the option getters are JS: the options object
     // is rooted across them.
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
@@ -1090,7 +1104,7 @@ pub unsafe extern "C" fn js_stream_web_text_decoder_stream_new(label: f64, optio
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_stream_web_compression_stream_new(format: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_stream_web_compression_stream_new(format: f64) -> f64 {
     let format = parse_web_compression_format(format, "CompressionStream");
     let object = perry_runtime::object::js_compression_stream_new();
     build_native_transform_object(
@@ -1103,7 +1117,7 @@ pub unsafe extern "C" fn js_stream_web_compression_stream_new(format: f64) -> f6
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_stream_web_decompression_stream_new(format: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_stream_web_decompression_stream_new(format: f64) -> f64 {
     let format = parse_web_compression_format(format, "DecompressionStream");
     let object = perry_runtime::object::js_decompression_stream_new();
     build_native_transform_object(

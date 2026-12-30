@@ -166,7 +166,7 @@ pub(super) fn link_builtins_loaded_by_value(ctx: &mut super::CompilationContext)
     // Runtime-only builtins with a part that is linked on demand.
     ctx.uses_dns |= names.contains("dns") || names.contains("dns/promises");
     ctx.uses_dgram |= names.contains("dgram");
-    ctx.uses_child_process |= names.contains("child_process");
+    ctx.uses_child_process |= names.contains("child_process") || names.contains("cluster");
     names.retain(|name| perry_hir::requires_stdlib(name));
     ctx.needs_stdlib |= !names.is_empty();
     ctx.native_module_imports.extend(names);
@@ -298,7 +298,14 @@ mod tests {
         ] {
             let ast = perry_parser::parse_typescript(source, "/p/m.ts").unwrap();
             let (module, _) = perry_hir::lower_module_full(
-                &ast, "m", "/p/m.ts", 1, None, None, None, false, true,
+                &ast,
+                "m",
+                "/p/m.ts",
+                1,
+                perry_hir::LowerOptions {
+                    is_external_module: true,
+                    ..perry_hir::LowerOptions::default()
+                },
             )
             .unwrap();
             assert_eq!(visible_loader(&module).is_some(), shown, "{source}");

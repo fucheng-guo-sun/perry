@@ -152,7 +152,7 @@ thread_local! {
     /// pass follows forwarding and drops dead holders; the full/fallback
     /// cycles drop dead holders via `prune_dead_weak_holders`.
     static WEAK_HOLDERS: RefCell<crate::fast_hash::PtrHashSet<usize>> =
-        RefCell::new(crate::fast_hash::new_ptr_hash_set());
+        const { RefCell::new(crate::fast_hash::new_ptr_hash_set()) };
 }
 
 /// True while at least one live weak-target holder is registered on this
@@ -450,7 +450,7 @@ pub(crate) fn weak_target_current(
     valid_ptrs: &crate::gc::ValidPointerSet,
 ) -> u64 {
     if target_bits == TAG_UNDEFINED
-        || crate::gc::pool_handle_key_is_dead(target_bits).is_some()
+        || crate::gc::handle_key_is_dead(target_bits).is_some()
         || crate::value::is_js_handle(f64::from_bits(target_bits))
     {
         return target_bits;
@@ -505,9 +505,9 @@ pub(crate) fn weak_target_should_clear(
     if target_bits == TAG_UNDEFINED {
         return false;
     }
-    // A shared-pool handle id is not a heap address: the pool decides it, and
+    // A handle id is not a heap address: the registry that owns it decides, and
     // only a full trace can release one (minors keep it).
-    if let Some(dead) = crate::gc::pool_handle_key_is_dead(target_bits) {
+    if let Some(dead) = crate::gc::handle_key_is_dead(target_bits) {
         return dead && !minor_only;
     }
     let target = f64::from_bits(target_bits);
@@ -594,7 +594,7 @@ pub(crate) unsafe fn is_weak_target_trace_slot(
             .cast::<storage::WeakStorage>();
         let offset = (slot as usize).wrapping_sub((*table).entries() as usize);
         return offset < (*table).len as usize * std::mem::size_of::<storage::Entry>()
-            && offset % std::mem::size_of::<u64>() == 0
+            && offset.is_multiple_of(std::mem::size_of::<u64>())
             && (*(*table)
                 .entries()
                 .add(offset / std::mem::size_of::<storage::Entry>()))
@@ -1025,7 +1025,7 @@ pub(crate) fn scan_pending_finalization_jobs_roots_mut(
 // The helpers are parameterized over `&dyn WeakLiveness` so neither pass's
 // liveness logic can drift from the other's tombstone/enqueue/token semantics.
 
-trait WeakLiveness {
+pub(crate) trait WeakLiveness {
     /// True when the weak target denoted by `target_bits` was collected and
     /// its slot must be tombstoned to `undefined`.
     fn target_should_clear(&self, target_bits: u64) -> bool;
@@ -1430,7 +1430,7 @@ unsafe fn process_finreg_after_mark(
 /// match means the indices held across a mutator window still denote the same
 /// records.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FinregEntriesIdentity {
+pub(crate) struct FinregEntriesIdentity {
     bits: u64,
     len: usize,
 }
@@ -1438,6 +1438,26 @@ struct FinregEntriesIdentity {
 /// # Safety
 /// `registry` must be a live `CLASS_ID_FINALIZATION_REGISTRY` object.
 unsafe fn finreg_entries_identity(
+    registry: *mut ObjectHeader,
+    liveness: &dyn WeakLiveness,
+) -> Option<FinregEntriesIdentity> {
+    // No registry exists where the door is not filled.
+    crate::object_value_doors::object_door!(REGISTRY_IDENTITY, finreg_entries_identity_body)
+        .and_then(|identity| identity(registry, liveness))
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) type RegistryIdentity =
+    unsafe fn(*mut ObjectHeader, &dyn WeakLiveness) -> Option<FinregEntriesIdentity>;
+#[cfg(target_family = "wasm")]
+pub(crate) type RegistryScan =
+    unsafe fn(*mut ObjectHeader, &dyn WeakLiveness, bool, usize, usize) -> usize;
+
+/// The body of [`finreg_entries_identity`].
+///
+/// # Safety
+/// As [`finreg_entries_identity`].
+pub(crate) unsafe fn finreg_entries_identity_body(
     registry: *mut ObjectHeader,
     liveness: &dyn WeakLiveness,
 ) -> Option<FinregEntriesIdentity> {
@@ -1457,6 +1477,23 @@ unsafe fn finreg_entries_identity(
 /// # Safety
 /// `registry` must be a live `CLASS_ID_FINALIZATION_REGISTRY` object.
 unsafe fn process_finreg_record_range(
+    registry: *mut ObjectHeader,
+    liveness: &dyn WeakLiveness,
+    enqueue_callbacks: bool,
+    start: usize,
+    count: usize,
+) -> usize {
+    crate::object_value_doors::object_door!(REGISTRY_SCAN, process_finreg_record_range_body)
+        .map_or(0, |scan| {
+            scan(registry, liveness, enqueue_callbacks, start, count)
+        })
+}
+
+/// The body of [`process_finreg_record_range`].
+///
+/// # Safety
+/// As [`process_finreg_record_range`].
+pub(crate) unsafe fn process_finreg_record_range_body(
     registry: *mut ObjectHeader,
     liveness: &dyn WeakLiveness,
     enqueue_callbacks: bool,

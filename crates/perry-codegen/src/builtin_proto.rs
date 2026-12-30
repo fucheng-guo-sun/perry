@@ -293,21 +293,19 @@ pub(crate) fn lower_namespace_guard(
     // site's verdict: the intrinsic when the generic call is proven to read
     // the original builtin (ECMA-262 13.3.6.1 reads the member, so the
     // intrinsic is that member's call), else the generic call. No test.
-    if ctx.wpfacts.namespace_pair_arms.get() {
-        if let Some(callee) = pair_callee(ns, generic) {
-            if native_member_proven(ctx, callee) {
-                return crate::expr::lower_expr(ctx, fast);
-            }
-            return match compact_generic(ns, generic) {
-                Some((_, member, args)) if ns == "console" => {
-                    lower_console_generic_call(ctx, member, args)
-                }
-                Some((family, member, args)) => {
-                    emit_namespace_generic_call(ctx, family, member, args)
-                }
-                None => crate::expr::lower_expr(ctx, generic),
-            };
+    if ctx.wpfacts.namespace_pair_arms.get()
+        && let Some(callee) = pair_callee(ns, generic)
+    {
+        if native_member_proven(ctx, callee) {
+            return crate::expr::lower_expr(ctx, fast);
         }
+        return match compact_generic(ns, generic) {
+            Some((_, member, args)) if ns == "console" => {
+                lower_console_generic_call(ctx, member, args)
+            }
+            Some((family, member, args)) => emit_namespace_generic_call(ctx, family, member, args),
+            None => crate::expr::lower_expr(ctx, generic),
+        };
     }
     let patched = emit_namespace_patched(ctx, ns);
     let generic_idx = ctx.new_cold_block("ns_guard.generic");
@@ -329,19 +327,19 @@ pub(crate) fn lower_namespace_guard(
     }
 
     ctx.current_block = fast_idx;
-    if contract_mode() {
-        if let (Some(family), Some(member)) = (
+    if contract_mode()
+        && let (Some(family), Some(member)) = (
             crate::runtime_abi::builtin_namespace_family(ns),
             guarded_member(generic),
-        ) {
-            let idx = ctx.strings.intern(member);
-            let ptr = format!("@{}", ctx.strings.entry(idx).bytes_global);
-            let len = member.len().to_string();
-            ctx.block().call_void(
-                "js_builtin_namespace_contract_check",
-                &[(I64, &family.to_string()), (PTR, &ptr), (I64, &len)],
-            );
-        }
+        )
+    {
+        let idx = ctx.strings.intern(member);
+        let ptr = format!("@{}", ctx.strings.entry(idx).bytes_global);
+        let len = member.len().to_string();
+        ctx.block().call_void(
+            "js_builtin_namespace_contract_check",
+            &[(I64, &family.to_string()), (PTR, &ptr), (I64, &len)],
+        );
     }
     let guarded = match fast {
         perry_hir::Expr::Call { callee, .. }
@@ -516,12 +514,16 @@ pub(crate) fn array_entry(method: &str, argc: usize) -> Option<String> {
         .map(|(m, _, _)| format!("js_array_m_{m}{argc}"))
 }
 
+/// The bits of a String and of an Array in the `families` of [`BUILTIN_METHODS`].
+pub(crate) const STRING_FAMILY: u8 = 1;
+pub(crate) const ARRAY_FAMILY: u8 = 2;
+
 /// The builtin methods a method site on an unproven receiver calls directly
 /// (runtime `object/builtin_method.rs`): `(name, argc, families)`, where
 /// `families` is the set of builtin kinds whose intrinsic prototype holds
-/// `name` as that builtin (1 String, 2 Array, 4 Map, 8 Set, 32 a Buffer or
-/// `Uint8Array` byte cell; 16 is unused: a `call`/`apply` site reads its
-/// member value and calls it, `js_call_value*`).
+/// `name` as that builtin ([`STRING_FAMILY`], [`ARRAY_FAMILY`], 4 Map, 8 Set,
+/// 32 a Buffer or `Uint8Array` byte cell; 16 is unused: a `call`/`apply` site
+/// reads its member value and calls it, `js_call_value*`).
 /// `js_bm_<name><argc>(site, recv, key, method_id, args…, callee_text)` proves
 /// the receiver's kind and `Pristine` of its family and calls the body; any
 /// other receiver takes the universal dispatcher with the same operands.
@@ -630,6 +632,15 @@ pub(crate) const BUILTIN_METHODS: &[(&str, usize, u8)] = &[
     ("values", 0, 2),
     ("with", 2, 2),
 ];
+
+/// The families whose receiver the direct entry for `recv.<method>(argc args)`
+/// calls, 0 when there is no entry.
+pub(crate) fn builtin_entry_families(method: &str, argc: usize) -> u8 {
+    BUILTIN_METHODS
+        .iter()
+        .find(|(m, n, _)| *m == method && *n == argc)
+        .map_or(0, |(_, _, families)| *families)
+}
 
 /// The direct builtin-method entry for `recv.<method>(argc args)`, if any.
 pub(crate) fn builtin_method(method: &str, argc: usize) -> Option<String> {

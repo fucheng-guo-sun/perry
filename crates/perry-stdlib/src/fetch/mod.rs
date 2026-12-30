@@ -1,7 +1,6 @@
-//! HTTP Fetch module (node-fetch compatible)
+//! HTTP Fetch module (the Web Fetch API)
 //!
-//! Native implementation of the 'node-fetch' npm package on the turnloop
-//! client engine (`crate::turnloop_client`).
+//! Runs on the turnloop client engine (`crate::turnloop_client`).
 //! Provides fetch() function for making HTTP requests.
 
 use perry_runtime::{JSValue, StringHeader, js_string_from_bytes};
@@ -71,7 +70,7 @@ mod gc;
 mod native_properties;
 pub(crate) mod prototypes;
 pub(crate) use native_properties::{native_property_bag, set_native_property_bag};
-mod lifecycle;
+pub(crate) mod lifecycle;
 
 // Web Fetch `Request` constructors (`js_request_new` /
 // `js_request_new_from_init`) — split out to keep this file under the
@@ -86,7 +85,8 @@ pub use request_ctor::*;
 // under the 2,000-line lint gate.
 mod response_ctor;
 use response_ctor::alloc_response;
-pub use response_ctor::{js_response_clone, js_response_get_headers, js_response_new};
+pub(crate) use response_ctor::js_response_new;
+pub use response_ctor::{js_response_clone, js_response_get_headers};
 
 // Web Fetch constructor validation helpers (#2640 / #2643) — split out to
 // keep this file under the 2,000-line lint gate.
@@ -127,13 +127,16 @@ static STREAM_HANDLES: std::sync::LazyLock<Mutex<HashMap<usize, StreamState>>> =
 static NEXT_STREAM_ID: std::sync::LazyLock<Mutex<usize>> =
     std::sync::LazyLock::new(|| Mutex::new(1));
 
+/// The address of a proxy and its token.
+type Proxy = (String, Option<String>);
+
 /// Global proxy override installed through `js_fetch_set_global_proxy`, as
-/// `(uri, token)`. (perry-ext-undici's `setGlobalDispatcher(new
+/// a [`Proxy`]. (perry-ext-undici's `setGlobalDispatcher(new
 /// ProxyAgent(...))` was the caller; npm `undici` now compiles from source and
 /// its dispatcher does not reach Perry's global `fetch`.) `None` = direct connections. The turnloop engine
 /// reads it per request (`turnloop_client::proxy_for`) and runs the
 /// CONNECT tunnel itself.
-static GLOBAL_PROXY_URI: std::sync::LazyLock<std::sync::RwLock<Option<(String, Option<String>)>>> =
+static GLOBAL_PROXY_URI: std::sync::LazyLock<std::sync::RwLock<Option<Proxy>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
 
 /// Normalize and validate an undici `ProxyAgent` URI and token, with the
@@ -180,7 +183,7 @@ fn normalize_proxy(uri: &str, token: Option<&str>) -> Result<String, String> {
 /// # Safety
 /// Both pointers must be null or Perry-runtime `StringHeader`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_set_global_proxy(
+pub(crate) unsafe extern "C" fn js_fetch_set_global_proxy(
     uri_ptr: *const StringHeader,
     token_ptr: *const StringHeader,
 ) -> f64 {
@@ -215,28 +218,42 @@ pub(crate) fn global_dispatcher_proxy() -> Option<(String, Option<String>)> {
 
 /// Request headers `fetch` refuses outright, and the failure to reject with.
 ///
-/// The Fetch standard's forbidden-header list is mostly *ignored* — a value is
-/// dropped and the request goes out — but `Expect` is different in undici: it
-/// throws, so `fetch()` rejects. Perry did neither thing consistently. On the
-/// reqwest path the header went on the wire and the request SUCCEEDED, which is
-/// a silent divergence from Node. On the turnloop path it reached
-/// `Http1Connection::start`, which read `expect: 100-continue` on a non-empty
-/// body as "park the upload until the server says 100" — `can_send_body()` went
-/// false and the very next `send_body` failed `UND_ERR_INVALID_ARG "request
-/// body is not writable"`, so the POST never left the process and the promise
-/// rejected with a message naming the body rather than the header.
-///
-/// So the same program gave three different answers depending on transport, and
-/// none of them was Node's. Deciding it before the request is built is what makes the
-/// answer transport-independent.
-///
-/// It is the HTTP dispatcher that refuses it, so a `blob:` or `data:` fetch,
-/// which never reaches one, carries the header without complaint.
-fn forbidden_header_failure(headers: &[(String, String)]) -> Option<transport_error::FetchFailure> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("expect"))
-        .map(|_| transport_error::FetchFailure::forbidden_header("expect"))
+/// Most of the Fetch standard's forbidden headers are only ignored, but undici's
+/// dispatcher throws for these. A `blob:` or `data:` fetch never reaches the
+/// dispatcher, and carries them without complaint. They are refused before the
+/// request is built: `Http1Connection::start` would take `expect` as "park the
+/// upload", and drops the framing headers.
+fn forbidden_header_failure(
+    method: &str,
+    headers: &[(String, String)],
+    body_length: Option<usize>,
+) -> Option<transport_error::FetchFailure> {
+    use transport_error::FetchFailure;
+    headers.iter().find_map(|(name, value)| {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "expect" => FetchFailure::forbidden_header("expect"),
+            name @ ("transfer-encoding" | "upgrade" | "keep-alive") => {
+                FetchFailure::invalid_header(name)
+            }
+            name @ "content-length" => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(FetchFailure::invalid_header(name));
+                }
+                // A length that overflows is no body's either. A declared 0 is
+                // no length for a method without a payload: the body goes out
+                // chunked. Node never settles the other methods' `fetch` for a
+                // string longer than the declared length; Perry refuses it.
+                let length = value.parse().ok();
+                if body_length.is_none_or(|body| length == Some(body))
+                    || length == Some(0) && !crate::turnloop_client::expects_payload(method)
+                {
+                    return None;
+                }
+                FetchFailure::body_length_mismatch()
+            }
+            _ => return None,
+        })
+    })
 }
 
 fn alloc_fetch_handle_id() -> usize {
@@ -325,10 +342,10 @@ impl StreamState {
 /// Run `f` against one live stream's state. A miss is a no-op: the JS side may
 /// have called `js_fetch_stream_close` while bytes were still arriving.
 fn with_stream(id: usize, f: impl FnOnce(&mut StreamState)) {
-    if let Ok(mut guard) = STREAM_HANDLES.lock() {
-        if let Some(state) = guard.get_mut(&id) {
-            f(state);
-        }
+    if let Ok(mut guard) = STREAM_HANDLES.lock()
+        && let Some(state) = guard.get_mut(&id)
+    {
+        f(state);
     }
 }
 
@@ -590,8 +607,8 @@ unsafe fn fetch_type_error_bits<S: AsRef<str>>(msg: S) -> u64 {
 unsafe fn fetch_type_error<S: AsRef<str>>(msg: S) -> perry_runtime::error::CoreError {
     let s = msg.as_ref();
     let msg_str = js_string_from_bytes(s.as_ptr(), s.len() as u32);
-    let err = perry_runtime::error::CoreError::type_error(msg_str);
-    err
+
+    perry_runtime::error::CoreError::type_error(msg_str)
 }
 
 unsafe fn reject_fetch_type_error(promise: *mut perry_runtime::Promise, msg: &str) {
@@ -615,7 +632,9 @@ fn tagged_bool(value: bool) -> f64 {
 /// Perform a GET request
 /// fetch(url) -> Promise<Response>
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_get(url_ptr: *const StringHeader) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_fetch_get(
+    url_ptr: *const StringHeader,
+) -> *mut perry_runtime::Promise {
     let promise = perry_runtime::js_promise_new_cross_thread();
     let promise_ptr = promise as usize;
 
@@ -647,7 +666,7 @@ pub unsafe extern "C" fn js_fetch_get(url_ptr: *const StringHeader) -> *mut perr
 /// Perform a GET request with Authorization header
 /// Used when fetch(url, { headers: { Authorization: "Bearer ..." } }) is needed
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_get_with_auth(
+pub(crate) unsafe extern "C" fn js_fetch_get_with_auth(
     url_ptr: *const StringHeader,
     auth_header_ptr: *const StringHeader,
 ) -> *mut perry_runtime::Promise {
@@ -687,7 +706,7 @@ pub unsafe extern "C" fn js_fetch_get_with_auth(
 /// Perform a POST request with Authorization header and JSON body
 /// fetchPostWithAuth(url, authHeader, body) -> Promise<Response>
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_post_with_auth(
+pub(crate) unsafe extern "C" fn js_fetch_post_with_auth(
     url_ptr: *const StringHeader,
     auth_header_ptr: *const StringHeader,
     body_ptr: *const StringHeader,
@@ -730,7 +749,7 @@ pub unsafe extern "C" fn js_fetch_post_with_auth(
 /// Perform a POST request with body
 /// fetch(url, { method: 'POST', body: '...' }) -> Promise<Response>
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_post(
+pub(crate) unsafe extern "C" fn js_fetch_post(
     url_ptr: *const StringHeader,
     body_ptr: *const StringHeader,
     content_type_ptr: *const StringHeader,
@@ -783,7 +802,7 @@ pub unsafe extern "C" fn js_fetch_post(
 /// `Request` handle; the request headers are the list of that `Request`, whose
 /// constructor converted `init.headers`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_with_options(
+pub(crate) unsafe extern "C" fn js_fetch_with_options(
     url_ptr: *const StringHeader,
     method_ptr: *const StringHeader,
     body_ptr: *const StringHeader,
@@ -954,7 +973,7 @@ fn consume_response_body(handle: f64) -> Result<Vec<u8>, &'static str> {
 /// drain the pump — see `crates/perry-codegen/src/expr.rs`
 /// `Expr::Await` for the rationale).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_response_text(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_fetch_response_text(handle: f64) -> *mut perry_runtime::Promise {
     body_read::read(handle, body_read::Kind::Text)
 }
 
@@ -970,7 +989,7 @@ unsafe fn parse_json_body(body: &[u8]) -> Result<JSValue, f64> {
 /// Get response body as JSON (parses and returns proper JS object)
 /// response.json() -> Promise<object>
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_response_json(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_fetch_response_json(handle: f64) -> *mut perry_runtime::Promise {
     body_read::read(handle, body_read::Kind::Json)
 }
 
@@ -979,7 +998,7 @@ pub unsafe extern "C" fn js_fetch_response_json(handle: f64) -> *mut perry_runti
 // ========================================================================
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_fetch_stream_start(
+pub(crate) unsafe extern "C" fn js_fetch_stream_start(
     url_ptr: *const StringHeader,
     method_ptr: *const StringHeader,
     body_ptr: *const StringHeader,
@@ -1025,11 +1044,11 @@ pub extern "C" fn js_fetch_stream_poll(handle: f64) -> *mut StringHeader {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     let id = handle as usize;
     let mut g = STREAM_HANDLES.lock().unwrap();
-    if let Some(s) = g.get_mut(&id) {
-        if !s.pending_lines.is_empty() {
-            let line = s.pending_lines.remove(0);
-            return js_string_from_bytes(line.as_ptr(), line.len() as u32);
-        }
+    if let Some(s) = g.get_mut(&id)
+        && !s.pending_lines.is_empty()
+    {
+        let line = s.pending_lines.remove(0);
+        return js_string_from_bytes(line.as_ptr(), line.len() as u32);
     }
     js_string_from_bytes("".as_ptr(), 0)
 }
@@ -1147,7 +1166,9 @@ pub(crate) fn alloc_blob(mut data: BlobData) -> usize {
 /// the LLVM backend's await loop (which doesn't pump deferred resolutions)
 /// doesn't hang. See `js_fetch_response_text` for rationale.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_array_buffer(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_response_array_buffer(
+    handle: f64,
+) -> *mut perry_runtime::Promise {
     body_read::read(handle, body_read::Kind::ArrayBuffer)
 }
 
@@ -1161,7 +1182,7 @@ pub unsafe extern "C" fn js_response_array_buffer(handle: f64) -> *mut perry_run
 /// (module=="blob") routes `.arrayBuffer()` / `.text()` / `.bytes()` /
 /// `.slice()` / `.size` / `.type` to the FFIs below.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_blob(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_response_blob(handle: f64) -> *mut perry_runtime::Promise {
     body_read::read(handle, body_read::Kind::Blob)
 }
 
@@ -1181,7 +1202,7 @@ pub unsafe extern "C" fn js_response_blob(handle: f64) -> *mut perry_runtime::Pr
 /// `Buffer.from(buf)` see the actual byte contents via the BufferHeader
 /// property dispatch in `value.rs`. Resolved synchronously.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_blob_array_buffer(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_blob_array_buffer(handle: f64) -> *mut perry_runtime::Promise {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     let result = perry_runtime::async_hook_slots::run_provider_completion("BLOBREADER", || {
         perry_runtime::value::js_nanbox_pointer(blob_array_buffer_impl(
@@ -1211,7 +1232,7 @@ unsafe fn blob_array_buffer_impl(
 
 /// blob.bytes() returns an owning Uint8Array with its final brand at birth.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_blob_bytes(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_blob_bytes(handle: f64) -> *mut perry_runtime::Promise {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     let result = perry_runtime::async_hook_slots::run_provider_completion("BLOBREADER", || {
         perry_runtime::value::js_nanbox_pointer(blob_array_buffer_impl(
@@ -1227,7 +1248,7 @@ pub unsafe extern "C" fn js_blob_bytes(handle: f64) -> *mut perry_runtime::Promi
 /// invalid sequences (matches WHATWG Blob.text() spec which uses replacement
 /// characters; lossy_utf8 produces U+FFFD identically).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_blob_text(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_blob_text(handle: f64) -> *mut perry_runtime::Promise {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     let result = perry_runtime::async_hook_slots::run_provider_completion("BLOBREADER", || {
         perry_runtime::value::js_nanbox_pointer(blob_text_impl(handle) as i64)
@@ -1260,7 +1281,7 @@ unsafe fn blob_text_impl(handle: f64) -> *mut perry_runtime::Promise {
 /// indices count from the end; out-of-range values clamp to [0, len] per
 /// WHATWG Blob spec.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_blob_slice(
+pub(crate) unsafe extern "C" fn js_blob_slice(
     handle: f64,
     start: f64,
     end: f64,
@@ -1384,7 +1405,7 @@ pub extern "C" fn js_request_input_to_url(value: f64) -> *mut StringHeader {
     if let Some(url) = url {
         return js_string_from_bytes(url.as_ptr(), url.len() as u32);
     }
-    perry_runtime::value::js_jsvalue_to_string(value) as *mut StringHeader
+    perry_runtime::value::js_jsvalue_to_string(value)
 }
 
 #[unsafe(no_mangle)]
@@ -1561,18 +1582,20 @@ fn consume_request_body(id: usize) -> Result<RequestBody, &'static str> {
 /// request.text() -> Promise<string>. A bodiless request resolves to "".
 /// (#1688)
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_request_text(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_request_text(handle: f64) -> *mut perry_runtime::Promise {
     body_read::read_request(handle, body_read::Kind::Text)
 }
 
 /// request.json() -> Promise<object>. (#1688)
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_request_json(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_request_json(handle: f64) -> *mut perry_runtime::Promise {
     body_read::read_request(handle, body_read::Kind::Json)
 }
 
 /// request.arrayBuffer() -> Promise<ArrayBuffer>. (#1688)
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_request_array_buffer(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_request_array_buffer(
+    handle: f64,
+) -> *mut perry_runtime::Promise {
     body_read::read_request(handle, body_read::Kind::ArrayBuffer)
 }

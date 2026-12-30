@@ -36,9 +36,6 @@
 //!    site or call; none of `T`'s is in `H`, and none is unplaced.
 //! 4. `H` is plain and has no `arguments` object.
 //!
-//! A program whose solve has a marker (a stand-in for another unit's
-//! argument or a contract function's parameter: its values are not in the
-//! node that holds it) gets no fact at all, as a per-unit solve gets none.
 //!
 //! **Why that is enough.** Let `H`'s activation hold instance `I` in `a`.
 //! `H` is plain, so until it returns only `H`'s own code and the
@@ -80,12 +77,7 @@ use crate::model::{FnIdx, Model, NO_FN, NodeId, ThisArg, Tok, TokKind};
 use crate::pts::{FxHashMap, FxHashSet};
 
 /// `PERRY_FACTS_HELD_LENGTHS=0` turns the fact off.
-pub fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_HELD_LENGTHS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
+pub use perry_hir::fact_flags::held_lengths as enabled;
 
 /// What the rules know of one candidate token.
 #[derive(Default)]
@@ -210,16 +202,7 @@ pub(crate) fn collect(
     mut probe: Option<&mut Vec<String>>,
 ) {
     let m = &g.m;
-    if !m.held_lengths || m.aborted || m.unit_mode {
-        return;
-    }
-    // A marker stands for values that are not in the node that holds it
-    // (another unit's argument, a contract function's parameter): rule 1
-    // could not see such a holder. No program with one gets the fact.
-    if !m.param_marker.is_empty() || m.arg_bits.iter().any(|&w| w != 0) {
-        if let Some(p) = probe.as_deref_mut() {
-            p.push("# held_len off=markers".to_string());
-        }
+    if !m.held_lengths || m.aborted {
         return;
     }
     let bodies = plain_bodies(g);
@@ -338,7 +321,7 @@ pub(crate) fn collect(
 fn defined(m: &Model, t: Tok) -> bool {
     match m.arr_len.get(&t) {
         Some(&ln) => {
-            let r = m.nodes[ln as usize].range;
+            let r = m.nodes[ln as usize].range();
             !r.is_top() && !r.is_empty()
         }
         None => matches!(m.toks[t as usize], TokKind::Obj(tm, _)
@@ -449,8 +432,15 @@ fn rule_events(m: &Model, info: &mut FxHashMap<Tok, TokInfo>) {
 fn rule_calls(m: &Model, info: &mut FxHashMap<Tok, TokInfo>, holders: &mut Holders) {
     // Calls that bind a function (or an unknown callee): their receiver is
     // handed over too.
-    let mut binds: FxHashSet<u32> = m.bind_done.iter().map(|&(c, _, _)| c).collect();
-    binds.extend(m.sum.composed.iter().map(|&(c, _)| c));
+    // The solve keeps one record per call and callee; a flag per call holds
+    // what is asked here.
+    let mut binds = vec![false; m.calls.len()];
+    let done = m.bind_done.iter().map(|&(c, _, _)| c);
+    for c in done.chain(m.sum.composed.iter().map(|&(c, _)| c)) {
+        if let Some(b) = binds.get_mut(c as usize) {
+            *b = true;
+        }
+    }
     let mut seen: FxHashSet<(usize, Option<FnIdx>)> = FxHashSet::default();
     let hand = |info: &mut FxHashMap<Tok, TokInfo>, t: Tok, by: Option<FnIdx>, c: usize| {
         let Some(i) = info.get_mut(&t) else {
@@ -473,7 +463,7 @@ fn rule_calls(m: &Model, info: &mut FxHashMap<Tok, TokInfo>, holders: &mut Holde
     };
     for (c, cs) in m.calls.iter().enumerate() {
         let by = call_fn(m, c as u32);
-        let bound = binds.contains(&(c as u32));
+        let bound = binds[c];
         let this = match cs.this {
             ThisArg::Node(n) if bound => Some(n),
             ThisArg::Tok(t) => {
@@ -491,10 +481,10 @@ fn rule_calls(m: &Model, info: &mut FxHashMap<Tok, TokInfo>, holders: &mut Holde
             let Some(toks) = holders.of(m, n as usize, info) else {
                 continue;
             };
-            if let Some(id) = node.pts.storage_id() {
-                if !seen.insert((id, by)) {
-                    continue;
-                }
+            if let Some(id) = node.pts.storage_id()
+                && !seen.insert((id, by))
+            {
+                continue;
             }
             for &t in toks {
                 hand(info, t, by, c);

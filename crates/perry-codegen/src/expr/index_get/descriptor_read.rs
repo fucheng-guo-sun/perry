@@ -28,6 +28,7 @@
 //! admission requires that every other active receiver fact and loop table
 //! refuses or survives a cold arm (`ReceiverDescriptorTable::cold_arm_refreshes`).
 
+use crate::collectors::receiver_regions::ArraySlots;
 use anyhow::Result;
 use perry_hir::{Expr, Stmt};
 
@@ -39,10 +40,7 @@ use crate::types::{DOUBLE, I1, I8, I32, I64};
 /// `PERRY_RECEIVER_COLD_ARM_REFRESH=0` restores the loops' admission
 /// without b2.
 fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_RECEIVER_COLD_ARM_REFRESH").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_RECEIVER_COLD_ARM_REFRESH")
 }
 
 /// Negative controls (`PERRY_RECEIVER_COLD_ARM_SABOTAGE`): drop one step of
@@ -359,10 +357,10 @@ fn loop_writes(stmts: &[Stmt], controls: &[&Expr], out: &mut std::collections::H
 /// Every element read in the loop, with its receiver binding.
 fn candidate_reads<'a>(stmts: &'a [Stmt], controls: &[&'a Expr]) -> Vec<(u32, &'a Expr)> {
     fn walk<'a>(e: &'a Expr, out: &mut Vec<(u32, &'a Expr)>) {
-        if let Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } = e {
-            if let Expr::LocalGet(id) = object.as_ref() {
-                out.push((*id, e));
-            }
+        if let Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } = e
+            && let Expr::LocalGet(id) = object.as_ref()
+        {
+            out.push((*id, e));
         }
         perry_hir::walker::walk_expr_children(e, &mut |c| walk(c, out));
     }
@@ -455,9 +453,11 @@ pub(crate) fn install(ctx: &mut FnCtx<'_>, body: &[Stmt], controls: &[&Expr]) ->
         }
         match ctx.receiver_descriptors.materialize_cold_arm_array(
             id,
-            rooted,
-            handle,
-            source,
+            ArraySlots {
+                rooted_box_slot: rooted,
+                base_handle_slot: handle,
+                source_root: source,
+            },
             ReceiverArrayValidationKind::Plain,
             valid,
             &enders,

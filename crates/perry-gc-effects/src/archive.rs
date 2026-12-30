@@ -223,6 +223,22 @@ fn jump_table(
     }
     (!targets.is_empty()).then_some(targets)
 }
+// LLVM can outline just the dispatch through x0, leaving the TLVP relocation
+// at the caller. Only a direct BL to the unmodified two-instruction thunk
+// qualifies. The caller still has to prove what x0 holds.
+fn calls_x0_thunk(data: &[u8], site: u64, target: u64) -> bool {
+    let Some(call) = data.get(site as usize..).and_then(|b| b.get(..4)) else {
+        return false;
+    };
+    let Some(body) = data.get(target as usize..).and_then(|b| b.get(..8)) else {
+        return false;
+    };
+    // bl +0 (no inline addend), ldr x8, [x0], br x8
+    call == 0x94000000u32.to_le_bytes()
+        && body[..4] == 0xf9400008u32.to_le_bytes()
+        && body[4..] == 0xd61f0100u32.to_le_bytes()
+}
+
 fn parse_section(task: SectionTask<'_>, dis: &Disassembler) -> Vec<Node> {
     let SectionTask {
         obj: name,
@@ -277,10 +293,10 @@ fn parse_section(task: SectionTask<'_>, dis: &Disassembler) -> Vec<Node> {
                 .push((relocs[ri].1.clone(), relocs[ri].2.clone()));
             // A table addressed rip-relative: the rel32 field ends the
             // instruction, so the field's addend locates the table.
-            if relocs[ri].0 + 4 == addr + len as u64 {
-                if let Some(t) = tables.get(&relocs[ri].0) {
-                    ins.jump_table = Some(t.clone());
-                }
+            if relocs[ri].0 + 4 == addr + len as u64
+                && let Some(t) = tables.get(&relocs[ri].0)
+            {
+                ins.jump_table = Some(t.clone());
             }
             ri += 1;
         }
@@ -453,10 +469,10 @@ pub fn build_graph(archives: &[PathBuf]) -> Result<Graph> {
                     let Some(section) = symbol.section_index() else {
                         continue;
                     };
-                    if let object::SymbolFlags::MachO { n_desc, .. } = symbol.flags() {
-                        if n_desc.0 & object::macho::N_ALT_ENTRY.0 != 0 {
-                            alt_entries.insert(symbol.address());
-                        }
+                    if let object::SymbolFlags::MachO { n_desc, .. } = symbol.flags()
+                        && n_desc.0 & object::macho::N_ALT_ENTRY.0 != 0
+                    {
+                        alt_entries.insert(symbol.address());
                     }
                     if sym.is_empty()
                         || symbol.kind() == object::SymbolKind::Section && fmt != Format::Coff
@@ -562,6 +578,7 @@ pub fn build_graph(archives: &[PathBuf]) -> Result<Graph> {
                     }
                     let mut relocs = Vec::new();
                     let mut tables = HashMap::new();
+                    let mut thunks = HashMap::new();
                     for (offset, reloc) in section.relocations() {
                         if let Some(t) =
                             jump_table(&file, &pc32, section.index(), data.len(), &reloc)
@@ -574,6 +591,23 @@ pub fn build_graph(archives: &[PathBuf]) -> Result<Graph> {
                         let target = match reloc.target() {
                             RelocationTarget::Symbol(i) => {
                                 let s = file.symbol_by_index(i)?;
+                                if arch == Arch::Arm64
+                                    && matches!(
+                                        reloc.flags(),
+                                        RelocationFlags::MachO {
+                                            r_type: object::macho::ARM64_RELOC_BRANCH26,
+                                            ..
+                                        }
+                                    )
+                                    && s.is_local()
+                                    && s.section_index() == Some(section.index())
+                                    && reloc.addend() == 0
+                                    && s.address()
+                                        .checked_sub(base)
+                                        .is_some_and(|target| calls_x0_thunk(data, offset, target))
+                                {
+                                    thunks.insert(base + offset, s.address());
+                                }
                                 if s.kind() == object::SymbolKind::Section {
                                     s.section_index()
                                         .and_then(|i| {
@@ -593,6 +627,15 @@ pub fn build_graph(archives: &[PathBuf]) -> Result<Graph> {
                         relocs.push((base + offset, reloc_type(reloc.flags(), arch), target));
                     }
                     relocs.sort_by_key(|r| r.0);
+                    for (site, target) in thunks {
+                        let i = relocs.partition_point(|r| r.0 < site);
+                        let j = relocs.partition_point(|r| r.0 < target);
+                        if relocs.get(i + 1).is_none_or(|r| r.0 >= site + 4)
+                            && relocs.get(j).is_none_or(|r| r.0 >= target + 8)
+                        {
+                            relocs[i].1 = "BRANCH26_X0_THUNK".into();
+                        }
+                    }
                     batch.push((
                         index,
                         SectionTask {
@@ -749,6 +792,17 @@ mod tests {
         let a = Disassembler::new(Arch::Arm64).unwrap();
         let (_, branch) = a.instruction(&[0x04, 0x00, 0x00, 0x14], 32);
         assert_eq!(branch.ops, "0x30");
+    }
+    #[test]
+    fn outlined_dispatch_requires_the_exact_load_and_branch() {
+        let mut code = [0x94000000u32, 0xf9400008, 0xd61f0100].map(u32::to_le_bytes);
+        assert!(calls_x0_thunk(code.as_flattened(), 0, 4));
+        for i in 0..3 {
+            code[i][0] ^= 1;
+            assert!(!calls_x0_thunk(code.as_flattened(), 0, 4));
+            code[i][0] ^= 1;
+        }
+        assert!(!calls_x0_thunk(code.as_flattened(), 0, 8));
     }
     #[test]
     fn section_end_symbols_are_not_disassembled_nodes() {

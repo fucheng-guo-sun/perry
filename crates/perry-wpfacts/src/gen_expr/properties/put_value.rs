@@ -1,6 +1,8 @@
 //! PutValue of a computed reference (`o[k] = v` with a receiver).
 
 use crate::r#gen::{Fx, Gen, ReadSite};
+use crate::gen_expr::properties::stores::PhasedOwner;
+use crate::gen_expr::properties::stores::StoreParts;
 use crate::model::*;
 use perry_hir::Expr;
 
@@ -18,17 +20,16 @@ impl<'a> Gen<'a> {
             } => {
                 let t = self.expr(fx, target);
                 let k = self.key_expr(fx, key, true);
-                self.to_property_key(k);
+                self.convert_to_property_key(k);
                 if let (
                     Expr::Array(v, _),
                     Expr::String(_),
                     Expr::PutValueSet { element_offset, .. },
                 ) = (value.as_ref(), key.as_ref(), e)
+                    && *element_offset != 0
+                    && v.is_empty()
                 {
-                    if *element_offset != 0 && v.is_empty() {
-                        self.direct_arr =
-                            Some(crate::records::ArrBirth::Store(mi, *element_offset));
-                    }
+                    self.direct_arr = Some(crate::records::ArrBirth::Store(mi, *element_offset));
                 }
                 let v = self.expr_zs(fx, value);
                 self.direct_arr = None;
@@ -43,33 +44,36 @@ impl<'a> Gen<'a> {
                         ..
                     },
                 ) = (key.as_ref(), e)
+                    && *element_offset != 0
+                    && !s.starts_with('#')
                 {
-                    if *element_offset != 0 && !s.starts_with('#') {
-                        let a = self.m.atom(s);
-                        let uint_value = match value.as_ref() {
-                            Expr::Integer(n) => (0..=u32::MAX as i64).contains(n),
-                            Expr::Number(n) => {
-                                n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(n)
-                            }
-                            _ => false,
-                        };
-                        self.store_sites.push(ReadSite {
-                            global_get: false,
-                            module: mi,
-                            byte_offset: *element_offset,
-                            key: a,
-                            recv: rv,
-                            is_call: false,
-                            value_call: false,
-                            func: fx.f,
-                            access: crate::derive::Access::Set {
-                                strict: *strict,
-                                uint_value,
-                            },
-                        });
-                    }
+                    let a = self.m.atom(s);
+                    let uint_value = match value.as_ref() {
+                        Expr::Integer(n) => (0..=u32::MAX as i64).contains(n),
+                        Expr::Number(n) => n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(n),
+                        _ => false,
+                    };
+                    self.store_sites.push(ReadSite {
+                        global_get: false,
+                        module: mi,
+                        byte_offset: *element_offset,
+                        key: a,
+                        recv: rv,
+                        is_call: false,
+                        value_call: false,
+                        func: fx.f,
+                        access: crate::derive::Access::Set {
+                            strict: *strict,
+                            uint_value,
+                        },
+                    });
                 }
                 let owner = self.phase_owner(fx, e, target);
+                // R-RUN-OWN: the store may reach either object.
+                let run_own = match self.run_own(fx, target) {
+                    own if own == self.run_own(fx, receiver) => own,
+                    _ => RunOwn::No,
+                };
                 // Rule R-IDX-SELF: `a[i] = f(a[i])`.
                 let idx_self = self.idx_self_form(fx, target, receiver, key, value, v);
                 if let Some(kp) = self.for_in_key_of(fx.module, key) {
@@ -134,12 +138,17 @@ impl<'a> Gen<'a> {
                                 fx,
                                 e,
                                 target,
-                                o,
-                                key,
-                                v,
-                                what.into(),
-                                owner,
-                                Some(k),
+                                StoreParts {
+                                    recv: o,
+                                    key,
+                                    src: v,
+                                    desc: what.into(),
+                                },
+                                PhasedOwner {
+                                    owner,
+                                    key_value: Some(k),
+                                    run_own,
+                                },
                             );
                         }
                     }
@@ -157,8 +166,8 @@ impl<'a> Gen<'a> {
                     for (o, what) in [(t, "putvalue"), (rv, "putvalue-receiver")] {
                         let site = self.store_site(fx.module, fx.f, what.into(), owner, false);
                         self.mark_fn_phase(fx, e, target, site);
-                        self.mark_rooted(e, site);
                         self.m.stores[site as usize].key_value = Some(k);
+                        self.m.stores[site as usize].run_own = run_own;
                         if idx_self {
                             self.m.idx_self.sites.insert(site);
                         }

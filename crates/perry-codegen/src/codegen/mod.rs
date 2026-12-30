@@ -34,6 +34,15 @@ pub mod reach_report;
 pub(crate) mod realm_image;
 pub mod source_need;
 
+use crate::codegen::class_birth_tables::ClassMaps;
+use crate::codegen::class_key_tables::ImportedStubs;
+use crate::codegen::function::FnTables;
+use crate::codegen::method_abi_routes::MethodAbiCandidates;
+use crate::codegen::method_registry::MethodOwners;
+use crate::codegen::module_globals_emit::GlobalTraits;
+use crate::codegen::spec_abi_selection::SpecAbiTables;
+use crate::layout_desc::ModuleLayoutInputs;
+use crate::layout_desc::function_families::FamilySources;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,6 +65,8 @@ mod module_constants;
 pub use module_constants::platform_number;
 mod typed_clone_sets;
 pub(super) use compile_progress::CompileProgress;
+pub use compile_progress::{JobProgress, phase_lines, with_job_progress};
+pub(crate) use compile_progress::{note, report_job};
 
 #[cfg(test)]
 mod argument_shape_clone_tests;
@@ -101,6 +112,7 @@ mod declared_string_add_tests;
 mod emission_order_tests;
 mod entry;
 pub mod entry_outline;
+mod env_free;
 mod export_value_wrappers;
 pub(crate) mod facts_const_length;
 pub(crate) mod facts_int32_locals;
@@ -154,6 +166,7 @@ mod method_registry;
 mod method_trampolines;
 mod module_globals_emit;
 pub(crate) use module_globals_emit::module_global_runtime_type;
+pub use module_globals_emit::thread_refused_variables;
 pub(crate) mod namespace_value_getters;
 mod native_browser_entry;
 mod native_class_image;
@@ -523,14 +536,14 @@ fn lower_module(
     // call-dispatch throw path, but only under `--debug-symbols` (which sets
     // `opts.debug_locations` + `opts.module_source`). Off by default — no
     // source clone, no per-call emission.
-    if opts.debug_locations {
-        if let Some(src) = opts.module_source.clone() {
-            strings.set_debug_location_ctx(Some((hir.name.clone(), src)));
-            // #5247 (CJS-wrap coordinate skew): `src` is the WRAPPED source for
-            // a CommonJS module; subtract the wrapper-prefix line count when
-            // resolving offsets so the rendered line is in original coordinates.
-            strings.set_debug_source_line_offset(opts.debug_source_line_offset);
-        }
+    if opts.debug_locations
+        && let Some(src) = opts.module_source.clone()
+    {
+        strings.set_debug_location_ctx(Some((hir.name.clone(), src)));
+        // #5247 (CJS-wrap coordinate skew): `src` is the WRAPPED source for
+        // a CommonJS module; subtract the wrapper-prefix line count when
+        // resolving offsets so the rendered line is in original coordinates.
+        strings.set_debug_source_line_offset(opts.debug_source_line_offset);
     }
 
     // Class lookup table for `Expr::New`. Indexed by class name —
@@ -634,9 +647,11 @@ fn lower_module(
         &mut llmod,
         &mut strings,
         &class_ids,
-        &imported_class_stubs,
-        &imported_stub_prefixes,
-        &shadowed_parent_stubs,
+        ImportedStubs {
+            imported_class_stubs: &imported_class_stubs,
+            imported_stub_prefixes: &imported_stub_prefixes,
+            shadowed_parent_stubs: &shadowed_parent_stubs,
+        },
     );
 
     let platform_number = module_constants::platform_number(&triple);
@@ -777,9 +792,11 @@ fn lower_module(
         &class_table,
         &mut module_dispatch_facts,
         &mut typed_clone_rejection_records,
-        &nonnegative_index_methods,
-        guarded_undefined_method_candidates,
-        guarded_falsy_field_default_candidates,
+        MethodAbiCandidates {
+            nonnegative_index_methods: &nonnegative_index_methods,
+            guarded_undefined_method_candidates,
+            guarded_falsy_field_default_candidates,
+        },
     );
     let mut compiler_private_async_i32_control_locals = std::collections::HashSet::new();
     let mut compiler_private_async_i1_control_locals = std::collections::HashSet::new();
@@ -847,11 +864,13 @@ fn lower_module(
     } = class_birth_tables::build_class_birth_tables(
         hir,
         &opts,
-        &class_table,
-        &class_ids,
-        &class_keys_globals_map,
-        &class_field_counts_map,
-        &class_init_chains_map,
+        ClassMaps {
+            class_table: &class_table,
+            class_ids: &class_ids,
+            class_keys_globals_map: &class_keys_globals_map,
+            class_field_counts_map: &class_field_counts_map,
+            class_init_chains_map: &class_init_chains_map,
+        },
         &imported_class_stubs,
         &module_dispatch_facts,
         &module_prefix,
@@ -1184,6 +1203,7 @@ fn lower_module(
                         has_instance_fields: ic.has_instance_fields,
                         has_rest: ic.constructor_has_rest,
                         has_synthetic_arguments: ic.constructor_has_synthetic_arguments,
+                        reads_new_target: ic.constructor_reads_new_target,
                     },
                 )
             })
@@ -1286,6 +1306,7 @@ fn lower_module(
         pshape_arg_methods,
         pshape_tower_routable,
         typed_f64_closures: std::collections::HashSet::new(),
+        env_free_closures: std::collections::HashSet::new(),
         closure_signatures: std::collections::HashMap::new(),
         typed_i32_closures: std::collections::HashSet::new(),
         typed_i1_closures: std::collections::HashSet::new(),
@@ -1424,7 +1445,7 @@ fn lower_module(
         namespace_adopts_cjs_exports: opts.namespace_adopts_cjs_exports,
     };
 
-    if thread_guard::enabled(thread_agents, opts.program_has_worker, &triple) {
+    if thread_guard::enabled(thread_agents, &triple) {
         let executable =
             crate::expr::agent_ptr::program_tls_is_local_exec(&triple, &opts.output_type);
         thread_guard::install(&mut llmod, executable);
@@ -1432,6 +1453,9 @@ fn lower_module(
             let what = "a file-level variable of an imported module";
             llmod.guard_slot(slot, what, thread_guard::ReadGuard::Heap);
         }
+        let namespaces = cross_module.dynamic_import_path_to_prefix.values();
+        let namespaces = namespaces.chain(cross_module.namespace_source_prefixes.values());
+        deferred_namespace::guard_slots(&mut llmod, &module_prefix, namespaces);
     }
     cross_module.string_accumulator_locals = crate::collectors::string_accumulator_locals(hir);
     let module_globals_emit::ModuleGlobals {
@@ -1444,12 +1468,17 @@ fn lower_module(
         &mut llmod,
         hir,
         &opts.imported_classes,
+        &class_ids,
         &cross_module.compile_time_constants,
         &module_prefix,
-        &cjs_property_exports,
-        &cross_module.string_accumulator_locals,
-        global_transfer::enabled(thread_agents, opts.program_has_worker),
-        cteval::session_active() && !opts.is_entry_module && !opts.program_has_worker,
+        GlobalTraits {
+            cjs_property_exports: &cjs_property_exports,
+            string_appends: &cross_module.string_accumulator_locals,
+            thread_transfer: global_transfer::enabled(thread_agents, opts.program_has_worker),
+            cteval_weak: cteval::session_active()
+                && !opts.is_entry_module
+                && !opts.program_has_worker,
+        },
     );
     cross_module.module_global_proven_types = module_global_proven_types;
     cross_module.module_global_transfers = module_global_transfers;
@@ -1459,11 +1488,13 @@ fn lower_module(
     let mut method_names = method_registry::build_method_names(
         &mut llmod,
         hir,
-        &opts.imported_classes,
-        &class_table,
-        &class_ids,
-        &imported_class_prefix,
-        &imported_class_source_name,
+        MethodOwners {
+            imported_classes: &opts.imported_classes,
+            class_table: &class_table,
+            class_ids: &class_ids,
+            imported_class_prefix: &imported_class_prefix,
+            imported_class_source_name: &imported_class_source_name,
+        },
         &module_prefix,
     );
     inherited_accessors::register(
@@ -1625,14 +1656,15 @@ fn lower_module(
     crate::layout_desc::function_families::collect(
         hir,
         &cross_module.wpfacts.constructed,
-        &func_names,
-        &module_prefix,
-        &module_globals,
-        &closures,
-        &module_boxed_vars,
-        &cross_module.scope_map,
-        crate::layout_desc::layouts_enabled(permanent_image, &triple)
-            && crate::target_layout::inline_births_admitted(&triple),
+        FamilySources {
+            func_names: &func_names,
+            prefix_name: &module_prefix,
+            globals: &module_globals,
+            closures: &closures,
+            boxed: &module_boxed_vars,
+            scopes: &cross_module.scope_map,
+        },
+        permanent_image && crate::target_layout::inline_births_admitted(&triple),
     );
     if collect_births {
         crate::layout_desc::emit_module_layouts(
@@ -1640,11 +1672,13 @@ fn lower_module(
             &mut strings,
             hir,
             &module_prefix,
-            permanent_image,
-            &opts.program_layouts,
-            opts.is_entry_module,
-            &opts.namespace_entries,
-            cross_module.namespace_adopts_cjs_exports,
+            ModuleLayoutInputs {
+                permanent_image,
+                layouts: &opts.program_layouts,
+                is_entry_module: opts.is_entry_module,
+                namespace: &opts.namespace_entries,
+                adopts_cjs_exports: cross_module.namespace_adopts_cjs_exports,
+            },
         );
         return Ok(None);
     }
@@ -1714,6 +1748,9 @@ fn lower_module(
         &cross_module.scope_map,
     );
 
+    cross_module.env_free_closures =
+        env_free::env_free_closures(&closures, &module_globals, &cross_module.scope_map);
+
     // ---- Representation-selection Phase 2: specialized-ABI plan selection.
     // Runs AFTER the typed_abi clone sets so mutual exclusion is decidable;
     // the entries themselves are emitted below in the pre-public loop.
@@ -1726,11 +1763,13 @@ fn lower_module(
             &mut llmod,
             &mut typed_clone_rejection_records,
             &module_prefix,
-            &class_table,
-            &class_ids,
-            &func_names,
-            &func_synthetic_arguments,
-            &triple,
+            SpecAbiTables {
+                class_table: &class_table,
+                class_ids: &class_ids,
+                func_names: &func_names,
+                func_synthetic_arguments: &func_synthetic_arguments,
+                triple: &triple,
+            },
         );
     }
 
@@ -1804,21 +1843,23 @@ fn lower_module(
         compile_function(
             &mut llmod,
             f,
-            &func_names,
-            &mut strings,
-            &class_table,
-            &method_names,
-            &module_globals,
-            &module_global_types,
-            &opts.import_function_prefixes,
-            &enum_table,
-            &static_field_globals,
-            &class_ids,
-            &func_signatures,
-            &func_synthetic_arguments,
-            &module_boxed_vars,
-            &collected.closure_rest_params,
-            &cross_module,
+            FnTables {
+                func_names: &func_names,
+                strings: &mut strings,
+                classes: &class_table,
+                methods: &method_names,
+                module_globals: &module_globals,
+                module_global_types: &module_global_types,
+                import_function_prefixes: &opts.import_function_prefixes,
+                enums: &enum_table,
+                static_field_globals: &static_field_globals,
+                class_ids: &class_ids,
+                func_signatures: &func_signatures,
+                func_synthetic_arguments: &func_synthetic_arguments,
+                module_boxed_vars: &module_boxed_vars,
+                closure_rest_params: &collected.closure_rest_params,
+                cross_module: &cross_module,
+            },
             None,
             Some(&plan),
         )
@@ -1855,21 +1896,23 @@ fn lower_module(
             compile_function(
                 llmod,
                 f,
-                &func_names,
-                strings,
-                &class_table,
-                &method_names,
-                &module_globals,
-                &module_global_types,
-                &opts.import_function_prefixes,
-                &enum_table,
-                &static_field_globals,
-                &class_ids,
-                &func_signatures,
-                &func_synthetic_arguments,
-                &module_boxed_vars,
-                &collected.closure_rest_params,
-                &cross_module,
+                FnTables {
+                    func_names: &func_names,
+                    strings,
+                    classes: &class_table,
+                    methods: &method_names,
+                    module_globals: &module_globals,
+                    module_global_types: &module_global_types,
+                    import_function_prefixes: &opts.import_function_prefixes,
+                    enums: &enum_table,
+                    static_field_globals: &static_field_globals,
+                    class_ids: &class_ids,
+                    func_signatures: &func_signatures,
+                    func_synthetic_arguments: &func_synthetic_arguments,
+                    module_boxed_vars: &module_boxed_vars,
+                    closure_rest_params: &collected.closure_rest_params,
+                    cross_module: &cross_module,
+                },
                 typed_public_trampoline,
                 None,
             )
@@ -1880,6 +1923,7 @@ fn lower_module(
             if done == hir.functions.len() || done % function_bodies_progress_step == 0 {
                 progress.items(
                     "top-level function bodies",
+                    0.2..0.65,
                     done,
                     hir.functions.len(),
                     function_bodies_started,
@@ -1887,7 +1931,7 @@ fn lower_module(
             }
         },
     )?;
-    llmod.report_native_rep_retention(progress.enabled(), &hir.name);
+    llmod.report_native_rep_retention(progress.detailed(), &hir.name);
 
     // Closes #460: emit forwarding wrappers for `export { local as exported }`
     // renames where the exported name differs from the function's local HIR
@@ -1907,7 +1951,7 @@ fn lower_module(
             };
             // Publish the exported spelling through the same constructor used
             // by importers. The function registry owns the local body symbol.
-            let alias_sym = crate::symbol_names::function(&module_prefix, &exported_name);
+            let alias_sym = crate::symbol_names::function(&module_prefix, exported_name);
             let target_sym = match func_names.get(func_id) {
                 Some(s) => s.clone(),
                 None => continue,
@@ -2063,6 +2107,9 @@ fn lower_module(
 
     reclaimed_functions = llmod.function_count();
 
+    if llmod.has_thread_guards() {
+        thread_guard::emit_walker(&mut llmod, &module_prefix);
+    }
     // The graph's first prefix owns its only preparation callback. All launch
     // sites reference that symbol, including launches in other modules. With
     // no graph, only a local launcher emits a local-only callback. Neither path
@@ -2100,6 +2147,9 @@ fn lower_module(
             blk.call_void(&format!("__perry_prepare_agent_strings_{}", prefix), &[]);
         }
         blk.ret_void();
+        if llmod.has_thread_guards() {
+            thread_guard::emit_program_walker(&mut llmod, &module_prefix, &prefixes);
+        }
     }
 
     // One `JsFunctionInfo` per body a function object runs (`crate::fn_info`),

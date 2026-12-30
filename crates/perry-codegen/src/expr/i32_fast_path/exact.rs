@@ -41,12 +41,7 @@ use crate::types::{DOUBLE, I32, I64, LlvmType};
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_EXACT_SUM").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_EXACT_SUM"))
 }
 
 fn cap() -> u32 {
@@ -217,8 +212,8 @@ fn chain_bits(ctx: &FnCtx<'_>, e: &Expr) -> Option<u32> {
 /// `e` (an exact chain or leaf) reads an i64-slot local.
 fn has_wide(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     match e {
-        Expr::Binary { left, right, .. } if chain_bits(ctx, e).is_some() => {
-            has_wide(ctx, left) || has_wide(ctx, right)
+        Expr::Binary { .. } if chain_bits(ctx, e).is_some() => {
+            perry_hir::walker::any_expr_child(e, |child| has_wide(ctx, child))
         }
         Expr::LocalGet(id) => {
             ctx.i64_local_slots.contains_key(id) || ctx.exact_lane_locals.contains_key(id)
@@ -278,21 +273,20 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, e: &Expr, width: Width) -> Result<Strin
     if let Expr::Binary {
         op, left, right, ..
     } = e
+        && chain_bits(ctx, e).is_some()
     {
-        if chain_bits(ctx, e).is_some() {
-            let l = lower(ctx, left, width)?;
-            let r = lower(ctx, right, width)?;
-            crate::verify_facts::zero_sign::absorb_int(ctx, e, ty, &l, &r);
-            let name = match op {
-                BinaryOp::Add => "add",
-                BinaryOp::Sub => "sub",
-                _ => "mul",
-            };
-            let blk = ctx.block();
-            let dst = blk.fresh_reg();
-            blk.emit_raw(format!("{dst} = {name} nsw {ty} {l}, {r}"));
-            return Ok(dst);
-        }
+        let l = lower(ctx, left, width)?;
+        let r = lower(ctx, right, width)?;
+        crate::verify_facts::zero_sign::absorb_int(ctx, e, ty, &l, &r);
+        let name = match op {
+            BinaryOp::Add => "add",
+            BinaryOp::Sub => "sub",
+            _ => "mul",
+        };
+        let blk = ctx.block();
+        let dst = blk.fresh_reg();
+        blk.emit_raw(format!("{dst} = {name} nsw {ty} {l}, {r}"));
+        return Ok(dst);
     }
     let Some((kind, _)) = leaf(ctx, e) else {
         anyhow::bail!("exact_sum: not an exact leaf");
@@ -422,26 +416,25 @@ fn lower_pair(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, String)> {
     if let Expr::Binary {
         op, left, right, ..
     } = e
+        && chain_bits(ctx, e).is_some()
     {
-        if chain_bits(ctx, e).is_some() {
-            let (lk, ld) = lower_pair(ctx, left)?;
-            let (rk, rd) = lower_pair(ctx, right)?;
-            crate::verify_facts::zero_sign::absorb_int(ctx, e, I64, &lk, &rk);
-            let name = match op {
-                BinaryOp::Add => "add",
-                BinaryOp::Sub => "sub",
-                _ => "mul",
-            };
-            let blk = ctx.block();
-            let k = blk.fresh_reg();
-            blk.emit_raw(format!("{k} = {name} nsw i64 {lk}, {rk}"));
-            let d = match op {
-                BinaryOp::Add => blk.fadd(&ld, &rd),
-                BinaryOp::Sub => blk.fsub(&ld, &rd),
-                _ => blk.fmul(&ld, &rd),
-            };
-            return Ok((k, d));
-        }
+        let (lk, ld) = lower_pair(ctx, left)?;
+        let (rk, rd) = lower_pair(ctx, right)?;
+        crate::verify_facts::zero_sign::absorb_int(ctx, e, I64, &lk, &rk);
+        let name = match op {
+            BinaryOp::Add => "add",
+            BinaryOp::Sub => "sub",
+            _ => "mul",
+        };
+        let blk = ctx.block();
+        let k = blk.fresh_reg();
+        blk.emit_raw(format!("{k} = {name} nsw i64 {lk}, {rk}"));
+        let d = match op {
+            BinaryOp::Add => blk.fadd(&ld, &rd),
+            BinaryOp::Sub => blk.fsub(&ld, &rd),
+            _ => blk.fmul(&ld, &rd),
+        };
+        return Ok((k, d));
     }
     let Some((kind, _)) = leaf(ctx, e) else {
         anyhow::bail!("exact_sum: not an exact leaf");
@@ -518,7 +511,9 @@ pub(crate) fn never_neg_zero(ctx: &FnCtx<'_>, e: &Expr) -> bool {
             _ => false,
         },
         // A selection of operands none of which is -0.
-        Expr::MathMin(args) | Expr::MathMax(args) => args.iter().all(|a| never_neg_zero(ctx, a)),
+        Expr::MathMin(_) | Expr::MathMax(_) => {
+            perry_hir::walker::all_expr_children(e, |child| never_neg_zero(ctx, child))
+        }
         _ => false,
     }
 }
@@ -529,10 +524,8 @@ pub(crate) fn never_neg_zero(ctx: &FnCtx<'_>, e: &Expr) -> bool {
 /// would add an `fptosi` per leaf, more than the double sum it replaces.
 fn native_leaves(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     match e {
-        Expr::Binary {
-            op, left, right, ..
-        } if chain_bits(ctx, e).is_some() && is_sum_op(*op) => {
-            native_leaves(ctx, left) && native_leaves(ctx, right)
+        Expr::Binary { op, .. } if chain_bits(ctx, e).is_some() && is_sum_op(*op) => {
+            perry_hir::walker::all_expr_children(e, |child| native_leaves(ctx, child))
         }
         Expr::Integer(_) => true,
         Expr::LocalGet(id) if ctx.exact_lane_locals.contains_key(id) => true,
@@ -657,13 +650,17 @@ fn render(e: &Expr) -> String {
     match e {
         Expr::Integer(n) => n.to_string(),
         Expr::LocalGet(id) => format!("l{id}"),
-        Expr::Binary {
-            op, left, right, ..
-        } => format!("({} {op:?} {})", render(left), render(right)),
-        Expr::Compare {
-            op, left, right, ..
-        } => format!("({} {op:?} {})", render(left), render(right)),
-        Expr::IndexGet { object, index, .. } => format!("{}[{}]", render(object), render(index)),
+        Expr::Binary { .. } | Expr::Compare { .. } | Expr::IndexGet { .. } => {
+            let mut parts = Vec::with_capacity(2);
+            perry_hir::walker::walk_expr_children(e, &mut |child| parts.push(render(child)));
+            if let Expr::Binary { op, .. } = e {
+                format!("({} {op:?} {})", parts[0], parts[1])
+            } else if let Expr::Compare { op, .. } = e {
+                format!("({} {op:?} {})", parts[0], parts[1])
+            } else {
+                format!("{}[{}]", parts[0], parts[1])
+            }
+        }
         Expr::Call { .. } => "call".to_string(),
         _ => "?".to_string(),
     }

@@ -9,7 +9,7 @@
 //! `perry_runtime_manifest::families`. A family is live as soon as one rule
 //! fires, and the first rule that fires is the dump's reason:
 //!
-//! - **L0** the solve is incomplete (aborted, widened, per unit): every
+//! - **L0** the solve is incomplete (aborted): every
 //!   family.
 //! - **L1** an unknown world: interpreted code may run, a call of an unknown
 //!   function value was solved, some node holds ⊤ (every undeclared built-in
@@ -46,10 +46,7 @@ mod text;
 /// `PERRY_FACTS_FAMILY_REACH=0` (or `off`, `false`): the fact is not
 /// computed and not dumped; a reader treats every family as live.
 pub fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_FAMILY_REACH").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_FAMILY_REACH")
 }
 
 /// One family's verdict.
@@ -696,6 +693,16 @@ pub(crate) fn namespace(m: &mut Model, ns: BuiltinNs, name: Option<&str>) {
     observe_tok(m, t, key);
 }
 
+/// `namespace(m, ns, None)` for the token `t` of `ns`, which the caller
+/// holds: a kind has one token.
+#[inline]
+pub(crate) fn namespace_tok(m: &mut Model, t: Tok) {
+    if m.family_reach.on {
+        debug_assert_eq!(m.tok_index.get(&m.toks[t as usize]), Some(&t));
+        observe_named(m, t, "");
+    }
+}
+
 /// `observe_tok` for a member name that is no atom of the model.
 fn observe_named(m: &mut Model, t: Tok, name: &str) {
     if matches!(
@@ -863,18 +870,22 @@ impl Verdicts {
     }
 }
 
-/// L2 from the model's own tables: every token the solve minted is a value
-/// the program may hold.
+/// L2 from the model's own tables: every token the program may hold
+/// (`TokenValues::held`). A token only a question names, a prototype asked
+/// for a write of a key, is no value of the program.
 fn observe_tokens(m: &Model, v: &mut Verdicts) {
     let ix = index();
     for (t, kind) in m.toks.iter().enumerate() {
+        if !m.toks.held(t as Tok) {
+            continue;
+        }
         match kind {
             TokKind::Builtin(BuiltinNs::Other | BuiltinNs::GlobalThis) => {}
             TokKind::Builtin(_) => {
-                if let Some(shape) = m.native_shape(t as Tok) {
-                    if let Some(&set) = ix.holders.get(shape.name) {
-                        v.mark(set, || format!("L2:{} is held as a value", shape.name));
-                    }
+                if let Some(shape) = m.native_shape(t as Tok)
+                    && let Some(&set) = ix.holders.get(shape.name)
+                {
+                    v.mark(set, || format!("L2:{} is held as a value", shape.name));
                 }
             }
             TokKind::BuiltinFn(Native::Member { identity, .. }) => {
@@ -957,7 +968,7 @@ fn closed_world(g: &crate::r#gen::Gen, dynamic_code: Option<&str>) -> Verdicts {
     let keys = if v.full() {
         Vec::new()
     } else {
-        text::scan(g, &mut |set, why| v.mark(set, || why()))
+        text::scan(g, &mut |set, why| v.mark(set, why))
     };
     // L4: what a live family requires.
     loop {
@@ -982,25 +993,26 @@ fn closed_world(g: &crate::r#gen::Gen, dynamic_code: Option<&str>) -> Verdicts {
     }
 }
 
-/// The closed-world diagnostic is asked for.
-fn closed_requested(m: &Model) -> bool {
-    m.explain || std::env::var("PERRY_FACTS_FAMILY_REACH").as_deref() == Ok("closed")
+/// `PERRY_FACTS_FAMILY_REACH=closed`, read once: every unbounded ⊤ origin
+/// asks.
+fn closed_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_FAMILY_REACH").as_deref() == Ok("closed"))
 }
 
-/// The fact, after the fixpoint. `cfg.unit`: the modules are one unit of a
-/// larger program (L0). `cfg.dynamic_code`: the driver linked the
-/// interpreter (an input of the solve, reported as such).
+/// The closed-world diagnostic is asked for.
+fn closed_requested(m: &Model) -> bool {
+    m.explain || closed_env()
+}
+
+/// Derive family reach after the fixpoint.
 pub(crate) fn derive(g: &crate::r#gen::Gen, cfg: &crate::FactsConfig) -> FamilyReach {
-    let (unit, dynamic_code, sabotage) = (
-        cfg.unit,
-        cfg.dynamic_code.as_deref(),
-        cfg.sabotage.as_deref(),
-    );
+    let (dynamic_code, sabotage) = (cfg.dynamic_code.as_deref(), cfg.sabotage.as_deref());
     let m = &g.m;
     let mut v = Verdicts::new();
-    let diagnostic = closed_requested(m) && !unit && !m.aborted;
+    let diagnostic = closed_requested(m) && !m.aborted;
     let mut holds_lines = Vec::new();
-    if let Some(why) = unknown_world(m, unit) {
+    if let Some(why) = unknown_world(m) {
         // R-TOP-HOLDS: a family of `TOP_HOLDS_FAMILIES` is live by L1 only
         // when an unknown value may hold a value of it (or reach the global
         // object, run interpreted code, or come from an unbounded origin).
@@ -1049,10 +1061,10 @@ pub(crate) fn derive(g: &crate::r#gen::Gen, cfg: &crate::FactsConfig) -> FamilyR
     }
     // Test-only negative control (`PERRY_FACTS_SABOTAGE=famreach:<family>`):
     // the fact says `never` for a family whatever the rules found.
-    if let Some(family) = sabotage.and_then(|s| s.strip_prefix("famreach:")) {
-        if let Some(i) = families::family_index(family) {
-            v.why[i] = None;
-        }
+    if let Some(family) = sabotage.and_then(|s| s.strip_prefix("famreach:"))
+        && let Some(i) = families::family_index(family)
+    {
+        v.why[i] = None;
     }
     FamilyReach {
         families: v.verdicts(),
@@ -1069,16 +1081,9 @@ pub(crate) fn derive(g: &crate::r#gen::Gen, cfg: &crate::FactsConfig) -> FamilyR
     }
 }
 
-/// L0 and L1: the solve is incomplete, or the world is unknown; the first
-/// rule that fires is the reason. `unit`: the modules are one unit of a
-/// larger program.
-fn unknown_world(m: &Model, unit: bool) -> Option<String> {
-    if unit {
-        Some("L0:per-unit solve".into())
-    } else if m.aborted {
+fn unknown_world(m: &Model) -> Option<String> {
+    if m.aborted {
         Some("L0:solve aborted".into())
-    } else if m.widened {
-        Some("L0:solve widened".into())
     } else if m.top_calls > 0 {
         Some(format!(
             "L1:{} calls of unknown function values",
@@ -1252,17 +1257,18 @@ fn top_origin_slow(
         None => {
             let max = if s.top_unbounded.is_empty() {
                 1
-            } else if m.explain
-                || std::env::var("PERRY_FACTS_FAMILY_REACH").as_deref() == Ok("closed")
-            {
+            } else if closed_requested(m) {
                 32
             } else {
                 0
             };
             let s = &mut m.family_reach;
+            if s.top_unbounded.len() >= max {
+                return;
+            }
             let file = at.file().rsplit_once("src/").map_or(at.file(), |(_, f)| f);
             let w = format!("{file}:{}", at.line());
-            if s.top_unbounded.len() < max && !s.top_unbounded.contains(&w) {
+            if !s.top_unbounded.contains(&w) {
                 s.top_unbounded.push(w);
             }
         }
@@ -1272,9 +1278,7 @@ fn top_origin_slow(
 /// Whether an unbounded origin's reason is recorded (the closed-world
 /// diagnostic).
 pub(crate) fn want_unbounded_why(m: &Model, bound: Option<TopBound>) -> bool {
-    bound.is_none()
-        && m.family_reach.on
-        && std::env::var("PERRY_FACTS_FAMILY_REACH").as_deref() == Ok("closed")
+    bound.is_none() && m.family_reach.on && closed_env()
 }
 
 /// Record the reason of an unbounded origin at `at` (diagnostic).
@@ -1687,9 +1691,9 @@ impl NativeDispatch {
 /// assumption (the externs' own routes are not modeled). O3: a route the
 /// solve resolved that no site states ([`dispatch_route`]). O4: a
 /// HIR-specialized member op whose record states no receiver (`member_ops`).
-pub(crate) fn derive_dispatch(g: &crate::r#gen::Gen, cfg: &crate::FactsConfig) -> NativeDispatch {
+pub(crate) fn derive_dispatch(g: &crate::r#gen::Gen) -> NativeDispatch {
     let m = &g.m;
-    let open = unknown_world(m, cfg.unit)
+    let open = unknown_world(m)
         .map(|why| format!("O1:{why}"))
         .or_else(|| {
             (!m.native_extern_fired.is_empty()).then(|| "O2:native externs are assumed".to_owned())

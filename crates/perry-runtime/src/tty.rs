@@ -805,13 +805,13 @@ fn ensure_tty_prototypes() {
     );
     crate::object::class_prototype_object_root_store(CLASS_ID_TTY_READ_STREAM, read_proto);
 
-    let write_keys = b"constructor\0isTTY\0getColorDepth\0hasColors\0_refreshSize\0cursorTo\0moveCursor\0clearLine\0clearScreenDown\0getWindowSize\0write\0";
+    let write_keys = b"constructor\0isTTY\0getColorDepth\0hasColors\0_refreshSize\0cursorTo\0moveCursor\0clearLine\0clearScreenDown\0getWindowSize\0write\0end\0";
     let write_proto = crate::realm_decl! { birth crate::object::js_object_alloc_with_shape(
         0x7FFF_FF32,
-        11,
+        12,
         write_keys.as_ptr(),
         write_keys.len() as u32,
-    ); realm { "node:tty.WriteStream.prototype", extends = "node:net.Socket.prototype", members = { constructor; isTTY = true, attrs = writable | enumerable | configurable; getColorDepth, attrs = writable | enumerable | configurable; hasColors, attrs = writable | enumerable | configurable; _refreshSize, attrs = writable | enumerable | configurable; cursorTo, attrs = writable | enumerable | configurable; moveCursor, attrs = writable | enumerable | configurable; clearLine, attrs = writable | enumerable | configurable; clearScreenDown, attrs = writable | enumerable | configurable; getWindowSize, attrs = writable | enumerable | configurable; write, attrs = writable | enumerable | configurable; }; } };
+    ); realm { "node:tty.WriteStream.prototype", extends = "node:net.Socket.prototype", members = { constructor; isTTY = true, attrs = writable | enumerable | configurable; getColorDepth, attrs = writable | enumerable | configurable; hasColors, attrs = writable | enumerable | configurable; _refreshSize, attrs = writable | enumerable | configurable; cursorTo, attrs = writable | enumerable | configurable; moveCursor, attrs = writable | enumerable | configurable; clearLine, attrs = writable | enumerable | configurable; clearScreenDown, attrs = writable | enumerable | configurable; getWindowSize, attrs = writable | enumerable | configurable; write, attrs = writable | enumerable | configurable; end, attrs = writable | enumerable | configurable; }; } };
     crate::object::js_object_set_field(write_proto, 1, JSValue::from_bits(TAG_TRUE));
     crate::object::js_object_set_field(
         write_proto,
@@ -913,6 +913,11 @@ fn ensure_tty_prototypes() {
         write_proto,
         10,
         JSValue::from_bits(crate::os::process_stream_write_value().to_bits()),
+    );
+    crate::object::js_object_set_field(
+        write_proto,
+        11,
+        JSValue::from_bits(crate::os::process_streams::end::process_stream_end_value().to_bits()),
     );
     crate::object::class_prototype_object_root_store(CLASS_ID_TTY_WRITE_STREAM, write_proto);
 }
@@ -1041,7 +1046,7 @@ pub extern "C" fn js_tty_write_stream_new(fd: f64) -> f64 {
 }
 
 /// `write` of a constructed `tty.WriteStream`: writes to the fd captured at
-/// construction.
+/// construction. The default encoding of `process.stdout` is not its own.
 extern "C" fn js_tty_write_stream_write(
     closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
@@ -1050,7 +1055,7 @@ extern "C" fn js_tty_write_stream_write(
     arg3: f64,
 ) -> f64 {
     let fd = crate::closure::js_closure_get_capture_f64(closure, 0) as i32;
-    crate::os::write_chunk_to_fd(fd, chunk, arg2, arg3)
+    crate::os::write_chunk_in_encoding(fd, 0, chunk, arg2, arg3)
 }
 
 pub(crate) fn is_tty_stream_instance(value: f64, class_name: &str) -> bool {

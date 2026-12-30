@@ -177,8 +177,6 @@ impl DiagnosticCode {
             | Self::UnsupportedPropertyKey
             | Self::UnsupportedAssignmentTarget
             | Self::UnsupportedCalleeType
-            | Self::EvalUsage
-            | Self::NewFunctionUsage
             | Self::UndefinedVariable
             | Self::UndefinedFunction
             | Self::UnresolvedImport
@@ -190,6 +188,8 @@ impl DiagnosticCode {
             | Self::ImplicitAny
             | Self::UnsupportedType
             | Self::DynamicPropertyAccess
+            | Self::EvalUsage
+            | Self::NewFunctionUsage
             | Self::ReflectionUsage
             | Self::DynamicImport
             | Self::ImplicitCoercion
@@ -302,7 +302,10 @@ impl Diagnostic {
     }
 
     /// Create a diagnostic with the code's default severity.
-    pub fn new(code: DiagnosticCode, message: impl Into<String>) -> DiagnosticBuilder {
+    pub fn with_default_severity(
+        code: DiagnosticCode,
+        message: impl Into<String>,
+    ) -> DiagnosticBuilder {
         DiagnosticBuilder::new(code, code.default_severity(), message)
     }
 

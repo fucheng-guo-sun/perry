@@ -1,6 +1,7 @@
 //! Step 4b regions: bare accesses and fact trees inside an F-body.
 
 use super::*;
+use crate::expr::put_value_store_ic::IcStore;
 
 // ------------------------------------------------------- bare accesses
 
@@ -32,10 +33,10 @@ pub(super) fn region_handle(ctx: &mut FnCtx<'_>, r: Recv) -> Result<String> {
         .region_loop_facts
         .last()
         .and_then(|a| a.handles.iter().find(|h| h.0 == r).cloned());
-    if let Some((_, h, b0, i0)) = cached {
-        if nothing_collects_since(ctx, b0, i0) {
-            return Ok(h);
-        }
+    if let Some((_, h, b0, i0)) = cached
+        && nothing_collects_since(ctx, b0, i0)
+    {
+        return Ok(h);
     }
     let recv_box = lower_recv(ctx, r)?;
     let h = handle_of(ctx, &recv_box);
@@ -344,9 +345,11 @@ pub(crate) fn try_lower_bare_put(
             &val_double,
             &val_bits,
             "put.pic",
-            true,
-            None,
-            crate::expr::SlotStore::Overwrite,
+            IcStore {
+                value_is_scalar: true,
+                site: None,
+                store: crate::expr::SlotStore::Overwrite,
+            },
         );
         // GC_STORE_AUDIT(POINTER_FREE): a proven canonical raw double carries no pointer.
         ctx.block().store(DOUBLE, &val_double, &p);
@@ -361,9 +364,11 @@ pub(crate) fn try_lower_bare_put(
         &val_double,
         &val_bits,
         "put.pic",
-        false,
-        None,
-        crate::expr::SlotStore::Overwrite,
+        IcStore {
+            value_is_scalar: false,
+            site: None,
+            store: crate::expr::SlotStore::Overwrite,
+        },
     );
     // GC_STORE_AUDIT(BARRIERED): the obligations above ran before the store, from its bits.
     ctx.block().store(DOUBLE, &val_double, &p);
@@ -379,7 +384,7 @@ pub(crate) fn try_lower_bare_put(
 /// fails the tree's fold check so the generic arm reads `.length` with
 /// ordinary property semantics. No calls, so no JS has run when the fold is
 /// rejected.
-
+///
 /// `region_read_run`'s hook inside an F-body: a planned fact tree.
 pub(crate) fn try_lower_fact_add_tree(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<Option<String>> {
     let Some(a) = ctx.region_loop_facts.last() else {

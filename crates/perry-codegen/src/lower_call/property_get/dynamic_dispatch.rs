@@ -3,6 +3,10 @@
 //! Pure code move from `property_get.rs` — no behavior change.
 
 use super::*;
+use crate::lower_call::console_promise::SplitCallOperands;
+use crate::lower_call::console_promise::SplitCallTail;
+use crate::lower_call::method_override::DirectMethodCall;
+use crate::lower_call::property_get::dynamic_dispatch::tower::TowerOwner;
 
 use anyhow::Result;
 use perry_hir::Expr;
@@ -14,8 +18,6 @@ use crate::types::{DOUBLE, I32, I64};
 
 #[path = "dynamic_dispatch_class_switch.rs"]
 mod class_switch;
-#[path = "dynamic_dispatch_collapse.rs"]
-mod collapse;
 #[path = "dispatch_receiver_class.rs"]
 mod dispatch_receiver_class;
 #[path = "dynamic_dispatch_select.rs"]
@@ -26,8 +28,7 @@ pub(crate) use spread::{
     emit_function as lower_function_spread_call, emit_value as lower_value_spread_call,
 };
 #[path = "dynamic_dispatch_tower.rs"]
-mod tower;
-use collapse::method_dispatch_collapse_enabled;
+pub(crate) mod tower;
 use dispatch_receiver_class::*;
 use tower::{emit_tower_pshape_call, tower_layout_proven, tower_pshape_route};
 
@@ -63,6 +64,15 @@ struct TowerPshapeRoute {
     number_index: Option<(Vec<crate::lower_call::index_split::IndexArg>, Vec<u32>)>,
 }
 
+/// What the method takes beside its declared parameters.
+#[derive(Clone, Copy)]
+pub(crate) struct RestShape {
+    pub(crate) has_rest: bool,
+    pub(crate) has_synthetic_arguments: bool,
+    pub(crate) has_user_rest: bool,
+    pub(crate) arguments_length_only: bool,
+}
+
 /// Build the exact direct-call ABI for one concrete method implementation.
 /// Virtual towers cannot share this vector: sibling overrides may disagree on
 /// declared arity, user rest, or the compiler-synthesized `arguments` slot.
@@ -77,10 +87,12 @@ fn build_direct_method_args(
     ctx: &mut FnCtx<'_>,
     recv_box: &str,
     user_args: &[String],
-    has_rest: bool,
-    has_synthetic_arguments: bool,
-    has_user_rest: bool,
-    arguments_length_only: bool,
+    RestShape {
+        has_rest,
+        has_synthetic_arguments,
+        has_user_rest,
+        arguments_length_only,
+    }: RestShape,
     declared_count: usize,
     undefined_lit: &str,
 ) -> Vec<String> {
@@ -227,10 +239,12 @@ pub(crate) fn try_lower_proven_method_call(
         ctx,
         &recv_box,
         &user_args,
-        has_rest,
-        has_synthetic_arguments,
-        has_user_rest,
-        false,
+        RestShape {
+            has_rest,
+            has_synthetic_arguments,
+            has_user_rest,
+            arguments_length_only: false,
+        },
         decl,
         &undefined_lit,
     );
@@ -265,6 +279,20 @@ pub(crate) fn witness_proven_method(
     fname: &str,
     nullable: bool,
 ) {
+    let body = format!("{fname}__eclo");
+    witness_method_body(ctx, recv, property, fname, &body, nullable);
+}
+
+/// [`witness_proven_method`] for the callee `fname` whose function objects name
+/// the body `body` in their info.
+pub(crate) fn witness_method_body(
+    ctx: &mut FnCtx<'_>,
+    recv: &str,
+    property: &str,
+    fname: &str,
+    body: &str,
+    nullable: bool,
+) {
     crate::verify_facts::covered(
         crate::verify_facts::Fact::MethodCall,
         || serde_json::json!({ "key": property, "callee": fname, "nullable": nullable }),
@@ -272,7 +300,7 @@ pub(crate) fn witness_proven_method(
     let idx = ctx.strings.intern(property);
     let key_handle = format!("@{}", ctx.strings.entry(idx).handle_global);
     let key = ctx.block().load(DOUBLE, &key_handle);
-    let info = ctx.block().fn_info_ref(&format!("{fname}__eclo"));
+    let info = ctx.block().fn_info_ref(body);
     let info = ctx.block().ptrtoint(&info, I64);
     let what = format!("the receiver of .{property}() is an object whose {property} is {fname}");
     let site =
@@ -455,8 +483,10 @@ fn lower_instance_method_call(
             args,
             call_byte_offset,
             &[],
-            None,
-            None,
+            SplitCallTail {
+                optional: None,
+                continuation: None,
+            },
         )
         .map(Some);
     }
@@ -695,27 +725,26 @@ fn lower_instance_method_call(
         if let Some((map, _)) = proven.as_mut() {
             let reps: Vec<usize> = map.iter().map(|&(_, i)| i).collect();
             for (_, i) in map.iter_mut() {
-                if impl_owner[*i].is_none() {
-                    if let Some(&r) = reps.iter().find(|&&r| {
+                if impl_owner[*i].is_none()
+                    && let Some(&r) = reps.iter().find(|&&r| {
                         impl_owner[r].is_none() && implementors[r].1 == implementors[*i].1
-                    }) {
-                        *i = r;
-                    }
+                    })
+                {
+                    *i = r;
                 }
             }
         }
         // A typed receiver takes this route only when the facts close the
         // site over cased implementors; otherwise the guarded typed path
         // below is unchanged.
-        let typed_closed = typed_candidate
-            && !(crate::codegen::full_outline_ic_enabled() && method_dispatch_collapse_enabled())
-            && proven.is_some();
-        if proven.is_none() && spread.is_none() {
-            if let Some(value) =
+        let typed_closed =
+            typed_candidate && !crate::codegen::full_outline_ic_enabled() && proven.is_some();
+        if proven.is_none()
+            && spread.is_none()
+            && let Some(value) =
                 class_switch::try_lower(ctx, object, property, args, call_byte_offset, member)?
-            {
-                return Ok(Some(value));
-            }
+        {
+            return Ok(Some(value));
         }
         if !implementors.is_empty() && (needs_dynamic_dispatch || typed_closed) {
             // #9417: the receiver is lowered FIRST — JS evaluation order requires
@@ -747,7 +776,6 @@ fn lower_instance_method_call(
             // emitted after all source arguments (rest/`arguments` bundles or
             // debug call-location bookkeeping) extends every window.
             let collapse_dynamic = crate::codegen::full_outline_ic_enabled()
-                && method_dispatch_collapse_enabled()
                 && implementors
                     .iter()
                     .all(|(_, f)| !f.starts_with("perry_static_"));
@@ -842,7 +870,12 @@ fn lower_instance_method_call(
                 let claimed = ctx.block().icmp_ne(I32, &selected, "0");
                 crate::expr::calls::emit_call_location_at(ctx, call_byte_offset);
                 let lookup = crate::expr::method_site::emit_method_site_lookup_unless(
-                    ctx, property, &recv, &method_id, &claimed,
+                    ctx,
+                    property,
+                    &recv,
+                    &method_id,
+                    &[],
+                    &claimed,
                 );
                 let value = lookup.value.clone();
                 let any_arg_collects = crate::rooting::any_operand_may_collect(ctx, args.iter());
@@ -876,10 +909,10 @@ fn lower_instance_method_call(
                 .enumerate()
                 .filter(|&(i, _)| {
                     cased[i]
-                        && arms.as_ref().map_or(true, |a| a.contains(&i))
+                        && arms.as_ref().is_none_or(|a| a.contains(&i))
                         && proven
                             .as_ref()
-                            .map_or(true, |(map, _)| map.iter().any(|&(_, j)| j == i))
+                            .is_none_or(|(map, _)| map.iter().any(|&(_, j)| j == i))
                 })
                 .map(|(i, _)| (i, ctx.new_block(&format!("idispatch.case{i}"))))
                 .collect();
@@ -986,10 +1019,12 @@ fn lower_instance_method_call(
                     ctx,
                     &recv_box,
                     &static_user_args,
-                    has_rest,
-                    has_synth,
-                    has_user_rest,
-                    false,
+                    RestShape {
+                        has_rest,
+                        has_synthetic_arguments: has_synth,
+                        has_user_rest,
+                        arguments_length_only: false,
+                    },
                     decl,
                     &undefined_lit,
                 );
@@ -1026,8 +1061,10 @@ fn lower_instance_method_call(
                             &recv_handle,
                             &case_arg_slices,
                             layout_proven,
-                            owner,
-                            implementors[i].0,
+                            TowerOwner {
+                                owner,
+                                cid: implementors[i].0,
+                            },
                         )
                     }
                     None => {
@@ -1110,9 +1147,11 @@ fn lower_instance_method_call(
                         crate::lower_call::console_promise::emit_split_call_half(
                             ctx,
                             &lookup,
-                            &recv_box,
-                            &value,
-                            &static_user_args,
+                            SplitCallOperands {
+                                recv_box: &recv_box,
+                                value: &value,
+                                lowered_args: &static_user_args,
+                            },
                             property,
                             call_byte_offset,
                             &method_id,
@@ -1148,12 +1187,13 @@ fn lower_instance_method_call(
     if spread.is_some() {
         return Ok(None);
     }
-    if !is_global && !is_builtin_receiver && !(needs_dynamic_dispatch || typed_candidate) {
-        if let Some(value) =
+    if !is_global
+        && !is_builtin_receiver
+        && !(needs_dynamic_dispatch || typed_candidate)
+        && let Some(value) =
             class_switch::try_lower(ctx, object, property, args, call_byte_offset, member)?
-        {
-            return Ok(Some(value));
-        }
+    {
+        return Ok(Some(value));
     }
     if let Some(class_name) = receiver_class {
         // Step 1: walk parent chain for the static method name.
@@ -1256,7 +1296,6 @@ fn lower_instance_method_call(
             // lowering the receiver. Computing it emits no program IR, so JS
             // evaluation order remains receiver-then-arguments.
             let can_collapse_virtual = crate::codegen::full_outline_ic_enabled()
-                && method_dispatch_collapse_enabled()
                 && !overrides.is_empty()
                 && !fallback_fn.starts_with("perry_static_")
                 && overrides
@@ -1342,10 +1381,9 @@ fn lower_instance_method_call(
                     if let Some(&n) = ctx
                         .method_param_counts
                         .get(&(sub_name.clone(), property.to_string()))
+                        && n > max_explicit_arity
                     {
-                        if n > max_explicit_arity {
-                            max_explicit_arity = n;
-                        }
+                        max_explicit_arity = n;
                     }
                 }
             }
@@ -1567,8 +1605,10 @@ fn lower_instance_method_call(
                     args,
                     call_byte_offset,
                     &lanes,
-                    None,
-                    None,
+                    SplitCallTail {
+                        optional: None,
+                        continuation: None,
+                    },
                 )
                 .map(Some);
             }
@@ -1617,7 +1657,12 @@ fn lower_instance_method_call(
                     let claimed = ctx.block().icmp_ne(I32, &selected, "0");
                     crate::expr::calls::emit_call_location_at(ctx, call_byte_offset);
                     let lookup = crate::expr::method_site::emit_method_site_lookup_unless(
-                        ctx, property, &recv, &method_id, &claimed,
+                        ctx,
+                        property,
+                        &recv,
+                        &method_id,
+                        &[],
+                        &claimed,
                     );
                     let value = lookup.value.clone();
                     let value_root = roots.adopt_emitted(
@@ -1668,10 +1713,12 @@ fn lower_instance_method_call(
                 ctx,
                 &recv_box,
                 &fallback_user_args,
-                fallback_has_rest,
-                fallback_has_synthetic_arguments,
-                fallback_has_user_rest,
-                fallback_arguments_length_only,
+                RestShape {
+                    has_rest: fallback_has_rest,
+                    has_synthetic_arguments: fallback_has_synthetic_arguments,
+                    has_user_rest: fallback_has_user_rest,
+                    arguments_length_only: fallback_arguments_length_only,
+                },
                 fallback_decl_count,
                 &undefined_lit,
             );
@@ -2172,45 +2219,47 @@ fn lower_instance_method_call(
                     &recv_box,
                     &class_name,
                     property,
-                    &fallback_fn,
-                    arguments_length_direct_fn.as_deref(),
-                    &arg_slices,
-                    args,
-                    &fallback_user_args,
-                    if fallback_arguments_length_only {
-                        None
-                    } else {
-                        nonnegative_index_direct_name.as_deref()
+                    DirectMethodCall {
+                        direct_fn: &fallback_fn,
+                        direct_call_fn: arguments_length_direct_fn.as_deref(),
+                        direct_arg_slices: &arg_slices,
+                        source_args: args,
+                        fallback_user_args: &fallback_user_args,
+                        nonnegative_index_direct_fn: if fallback_arguments_length_only {
+                            None
+                        } else {
+                            nonnegative_index_direct_name.as_deref()
+                        },
+                        typed_direct_fn: if fallback_arguments_length_only {
+                            None
+                        } else {
+                            typed_direct
+                        },
+                        typed_f64_receiver_direct_fn: if fallback_arguments_length_only {
+                            None
+                        } else {
+                            typed_receiver_direct
+                        },
+                        typed_i32_direct_fn: if fallback_arguments_length_only {
+                            None
+                        } else {
+                            typed_i32_direct
+                        },
+                        typed_i1_direct_fn: if fallback_arguments_length_only {
+                            None
+                        } else {
+                            typed_i1_direct
+                        },
+                        typed_string_direct_fn: if fallback_arguments_length_only {
+                            None
+                        } else {
+                            typed_string_direct
+                        },
+                        shape_only_guard,
+                        subclass_arms: &subclass_arms,
+                        certificate: certificate.as_ref(),
+                        call_byte_offset,
                     },
-                    if fallback_arguments_length_only {
-                        None
-                    } else {
-                        typed_direct
-                    },
-                    if fallback_arguments_length_only {
-                        None
-                    } else {
-                        typed_receiver_direct
-                    },
-                    if fallback_arguments_length_only {
-                        None
-                    } else {
-                        typed_i32_direct
-                    },
-                    if fallback_arguments_length_only {
-                        None
-                    } else {
-                        typed_i1_direct
-                    },
-                    if fallback_arguments_length_only {
-                        None
-                    } else {
-                        typed_string_direct
-                    },
-                    shape_only_guard,
-                    &subclass_arms,
-                    certificate.as_ref(),
-                    call_byte_offset,
                 ) {
                     roots.release(ctx);
                     return Ok(Some(guarded));
@@ -2226,10 +2275,12 @@ fn lower_instance_method_call(
                     ctx,
                     &recv_box,
                     &fallback_user_args,
-                    fallback_has_rest,
-                    fallback_has_synthetic_arguments,
-                    fallback_has_user_rest,
-                    false,
+                    RestShape {
+                        has_rest: fallback_has_rest,
+                        has_synthetic_arguments: fallback_has_synthetic_arguments,
+                        has_user_rest: fallback_has_user_rest,
+                        arguments_length_only: false,
+                    },
                     fallback_decl_count,
                     &undefined_lit,
                 )
@@ -2421,10 +2472,12 @@ fn lower_instance_method_call(
                     ctx,
                     &recv_box,
                     &fallback_user_args,
-                    has_rest,
-                    has_synthetic_arguments,
-                    has_user_rest,
-                    false,
+                    RestShape {
+                        has_rest,
+                        has_synthetic_arguments,
+                        has_user_rest,
+                        arguments_length_only: false,
+                    },
                     declared_count,
                     &undefined_lit,
                 );

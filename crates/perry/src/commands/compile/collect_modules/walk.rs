@@ -8,27 +8,18 @@ use perry_parser::reads::AskPath;
 /// Collect all modules to compile (transitive closure of imports) in a
 /// single walk.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_modules(
-    entry_path: &PathBuf,
+    entry_path: &Path,
     ctx: &mut CompilationContext,
     visited: &mut HashSet<PathBuf>,
-    format: OutputFormat,
-    target: Option<&str>,
-    class_ids: &perry_hir::ClassIds,
-    skip_transforms: bool,
-    progress: &VerboseProgress,
+    mode: WalkMode<'_>,
     parse_cache: Option<&mut ParseCache>,
 ) -> Result<()> {
     collect_modules_with_sources(
         entry_path,
         ctx,
         visited,
-        format,
-        target,
-        class_ids,
-        skip_transforms,
-        progress,
+        mode,
         parse_cache,
         WalkSources::Keep(&mut super::source_prep::PreparedSources::default()),
     )
@@ -41,19 +32,15 @@ pub(crate) fn collect_modules(
 /// runs on this thread exactly as without them. `sources` says whether the
 /// walk keeps the sources it prepares for a later walk, or uses the ones an
 /// earlier walk kept.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_modules_with_sources(
-    entry_path: &PathBuf,
+    entry_path: &Path,
     ctx: &mut CompilationContext,
     visited: &mut HashSet<PathBuf>,
-    format: OutputFormat,
-    target: Option<&str>,
-    class_ids: &perry_hir::ClassIds,
-    skip_transforms: bool,
-    progress: &VerboseProgress,
+    mode: WalkMode<'_>,
     parse_cache: Option<&mut ParseCache>,
     mut sources: WalkSources,
 ) -> Result<()> {
+    let target = mode.target;
     sources.start(ctx, target);
     record::begin_walk(ctx);
     ctx.inline_pool = Default::default();
@@ -66,11 +53,7 @@ pub(crate) fn collect_modules_with_sources(
             entry_path,
             ctx,
             visited,
-            format,
-            target,
-            class_ids,
-            skip_transforms,
-            progress,
+            mode,
             parse_cache,
             None,
             &mut sources,
@@ -93,11 +76,7 @@ pub(crate) fn collect_modules_with_sources(
             entry_path,
             ctx,
             visited,
-            format,
-            target,
-            class_ids,
-            skip_transforms,
-            progress,
+            mode,
             parse_cache,
             Some(&prefetch),
             &mut sources,
@@ -108,20 +87,33 @@ pub(crate) fn collect_modules_with_sources(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// How a module walk reads, lowers and reports.
+#[derive(Clone, Copy)]
+pub(crate) struct WalkMode<'a> {
+    pub(crate) format: OutputFormat,
+    pub(crate) target: Option<&'a str>,
+    pub(crate) class_ids: &'a perry_hir::ClassIds,
+    /// Lower only: leave the transform passes out.
+    pub(crate) skip_transforms: bool,
+    pub(crate) progress: &'a VerboseProgress,
+}
+
 fn walk_modules(
-    entry_path: &PathBuf,
+    entry_path: &Path,
     ctx: &mut CompilationContext,
     visited: &mut HashSet<PathBuf>,
-    format: OutputFormat,
-    target: Option<&str>,
-    class_ids: &perry_hir::ClassIds,
-    skip_transforms: bool,
-    progress: &VerboseProgress,
+    mode: WalkMode<'_>,
     mut parse_cache: Option<&mut ParseCache>,
     prefetch: Option<&SourcePrefetch>,
     sources: &mut WalkSources,
 ) -> Result<()> {
+    let WalkMode {
+        format,
+        target,
+        class_ids,
+        skip_transforms,
+        progress,
+    } = mode;
     // Hand every path pushed onto the walk stack to the source-prep workers,
     // in push order (the last pushed is popped first). Skips paths already
     // collected; a path collected later is released when the walk pops it.
@@ -142,7 +134,8 @@ fn walk_modules(
     let entry_canonical = entry_path.ask_canonicalize()?;
     ctx.reexport_pruner.root(&entry_canonical);
     let mut states: HashMap<PathBuf, VisitState> = HashMap::new();
-    let mut stack = vec![WorkFrame::Enter(entry_path.clone())];
+    let mut failed = url_address::Failed::new();
+    let mut stack = vec![WorkFrame::Enter(entry_path.to_path_buf())];
     // Next.js wall 54 (part 2): a standalone `server.js` loads its page, route,
     // and turbopack chunk modules from `<entry_dir>/.next/server/**` by a path
     // computed at request time (`require(getPagePath(...))`, turbopack
@@ -245,13 +238,13 @@ fn walk_modules(
                 let of = Some((Stage::Enter, canonical.as_path()));
                 let mut discovered = ModuleWalk::run_counting(ctx, of, class_ids, |unit| {
                     collect_module_one(
-                        &next_path,
-                        canonical.clone(),
+                        DiscoveredPath {
+                            entry_path: &next_path,
+                            canonical: canonical.clone(),
+                        },
                         unit,
                         visited,
-                        format,
-                        target,
-                        progress,
+                        mode,
                         parse_cache.as_deref_mut(),
                         prefetch,
                         sources,
@@ -278,6 +271,13 @@ fn walk_modules(
                         );
                     }
                     states.insert(canonical, VisitState::Done);
+                    continue;
+                }
+                // Only an `import()` that names its file by URL may need this
+                // module; `drop_unlinkable` tells when the walk is over.
+                Err(error) if url_imports_seen(ctx, &stack) => {
+                    states.insert(canonical.clone(), VisitState::Done);
+                    failed.push((canonical, error));
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -315,7 +315,20 @@ fn walk_modules(
         submit(ctx, &stack, visited);
     }
     worker_url::link_accepted(ctx, format);
+    url_address::drop_unlinkable(ctx, &entry_canonical, failed, format)?;
     super::unresolved::report(ctx)
+}
+
+/// Whether a module collected so far, or one on the walk's stack, names a
+/// compiled file by URL.
+fn url_imports_seen(ctx: &CompilationContext, stack: &[WorkFrame]) -> bool {
+    let waiting = stack.iter().filter_map(|frame| match frame {
+        WorkFrame::Finish(prepared) => Some(&*prepared.hir_module),
+        _ => None,
+    });
+    waiting
+        .chain(ctx.native_modules.values())
+        .any(|module| !url_address::url_files(module).is_empty())
 }
 
 /// Write the CommonJS support module (`cjs_wrap::support`) once the walk has

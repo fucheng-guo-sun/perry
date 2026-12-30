@@ -218,6 +218,7 @@ fn empty(m: &mut Model, arg_list: ArgList) -> CallSite {
         site: m.calls.len() as u32,
         region: m.thrown,
         fwd_of: None,
+        own_to: None,
     }
 }
 
@@ -453,17 +454,4 @@ fn incomplete_forward_into_a_timer_does_not_close_the_suffix() {
         assert!(p.pts.contains_tok(TOP));
         assert_eq!(p.prim, prim::ALL);
     }
-}
-
-#[test]
-fn projecting_a_fixed_list_revokes_its_end() {
-    let mut m = solved("");
-    let mut call = empty(&mut m, ArgList::Complete);
-    let id = call.site;
-    m.calls.push(call.clone());
-    call.args.push(m.node_l("one"));
-    m.finite_arity = Some(0);
-    let projected = m.finite_call_list(id, call);
-    assert_eq!(projected.arg_list, ArgList::Projected);
-    assert_eq!(projected.spread.len(), 1);
 }

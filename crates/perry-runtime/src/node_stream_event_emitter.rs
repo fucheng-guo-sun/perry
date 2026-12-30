@@ -95,20 +95,34 @@ pub(super) extern "C" fn ns_readable_on(
     let stream = scope.root_nanbox_f64(super::emitter_this_value(closure, this));
     let proto = super::stream_prototype_value("Stream");
     let on = scope.root_nanbox_f64(crate::runtime_state_key!(b"on").read_value(proto));
-    let call = crate::runtime_state_key!(b"call").read_value(on.get_nanbox_f64());
-    let args = [
-        stream.get_nanbox_f64(),
-        event.get_nanbox_f64(),
-        cb.get_nanbox_f64(),
-    ];
-    let result = scope.root_nanbox_f64(unsafe {
-        crate::closure::native_call_value_this(
-            call,
-            crate::closure::JsThis::from_f64(on.get_nanbox_f64()),
-            args.as_ptr(),
-            args.len(),
+    // SAFETY: `on` is a live value.
+    let direct = unsafe { crate::object::call_enters(on.get_nanbox_f64(), ns_on2 as *const u8) };
+    let result = if direct {
+        // node's `Stream.prototype.on.call(this, ev, fn)` with neither part
+        // replaced: its own function, entered with this receiver.
+        ns_on2(
+            crate::value::JSValue::from_bits(on.get_nanbox_u64()).as_pointer(),
+            crate::closure::JsThis::from_f64(stream.get_nanbox_f64()),
+            event.get_nanbox_f64(),
+            cb.get_nanbox_f64(),
         )
-    });
+    } else {
+        let call = crate::runtime_state_key!(b"call").read_value(on.get_nanbox_f64());
+        let args = [
+            stream.get_nanbox_f64(),
+            event.get_nanbox_f64(),
+            cb.get_nanbox_f64(),
+        ];
+        unsafe {
+            crate::closure::native_call_value_this(
+                call,
+                crate::closure::JsThis::from_f64(on.get_nanbox_f64()),
+                args.as_ptr(),
+                args.len(),
+            )
+        }
+    };
+    let result = scope.root_nanbox_f64(result);
     listener_added(stream.get_nanbox_f64(), event.get_nanbox_f64());
     result.get_nanbox_f64()
 }
@@ -411,29 +425,7 @@ fn is_undefined(value: f64) -> bool {
     value.to_bits() == super::TAG_UNDEFINED
 }
 
-/// The bytes of a string value (heap or inline), handed to `f`; `None` for
-/// any other value (a symbol, a number to be coerced).
-fn with_string_bytes<R>(key: f64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let value = JSValue::from_bits(key.to_bits());
-    if value.is_string() {
-        let ptr = value.as_string_ptr();
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: a string value's pointer names a live string header whose
-        // payload follows it.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(crate::string::string_data(ptr), (*ptr).byte_len as usize)
-        };
-        return Some(f(bytes));
-    }
-    if value.is_short_string() {
-        let mut buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-        let n = value.short_string_to_buf(&mut buf);
-        return Some(f(&buf[..n]));
-    }
-    None
-}
+use crate::string::with_string_bytes;
 
 /// `target[name]` answered by the shapes: an ordinary data property on the
 /// chain, or a definite miss at a null `[[Prototype]]`. `None` when the
@@ -931,10 +923,10 @@ pub(super) fn call_method(
 }
 
 fn emit_via_method(target: f64, args: &[f64]) {
-    if call_method(target, crate::runtime_state_key!(b"emit"), args).is_none() {
-        if let Some((event, rest)) = args.split_first() {
-            let _ = emit_stream_event(target, *event, rest);
-        }
+    if call_method(target, crate::runtime_state_key!(b"emit"), args).is_none()
+        && let Some((event, rest)) = args.split_first()
+    {
+        let _ = emit_stream_event(target, *event, rest);
     }
 }
 
@@ -1552,10 +1544,8 @@ fn warn_listener_limit(target: f64, event: f64, list: f64, max: f64) {
 }
 
 /// node's `inspect(target, { depth: -1 })`, which is the constructor name in
-/// brackets and nothing else. Perry's `util.inspect` has no negative-depth
-/// mode (`builtins/console.rs`'s `decode_dir_depth_option` clamps any negative
-/// `depth` to 0, so it renders the object instead), so the value node's
-/// `getConstructorName` would find is read here directly.
+/// brackets and nothing else: the value node's `getConstructorName` would find,
+/// read directly.
 fn emitter_inspect_label(target: f64) -> String {
     let constructor = get_key(target, name_key(b"constructor"));
     if !is_callable_value(constructor) {
@@ -2022,6 +2012,12 @@ fn stream_listeners_array_for_event(
 }
 
 pub(super) fn call_listener_args(stream: f64, listener: f64, args: &[f64]) -> f64 {
+    // SAFETY: the caller's live arguments.
+    if let Some(result) = unsafe {
+        crate::closure::call_direct_body(listener, crate::closure::JsThis::from_f64(stream), args)
+    } {
+        return result;
+    }
     if !is_callable_value(listener) {
         return f64::from_bits(super::TAG_UNDEFINED);
     }
@@ -2114,7 +2110,6 @@ fn layout_symbol_set(
         let Some(layout) = super::instance_birth::instance_layout(obj) else {
             return false;
         };
-        let obj = obj as *mut crate::object::ObjectHeader;
         sym::store_own_data(obj, symbol, value.to_bits(), false)
             || sym::listed_slot(obj, symbol).is_some_and(|slot| {
                 super::instance_birth::create_absent(obj, (*layout).layout_id, slot, value)
@@ -2263,11 +2258,17 @@ pub(super) fn emit_stream_event_from_array(
     } else {
         crate::array::js_array_length(args_arr)
     };
-    let mut args = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        args.push(crate::array::js_array_get_f64(args_arr, i));
+    let mut args = [undefined_value(); 4];
+    if len as usize > args.len() {
+        let args: Vec<f64> = (0..len)
+            .map(|i| crate::array::js_array_get_f64(args_arr, i))
+            .collect();
+        return emit_stream_event(stream, event, &args);
     }
-    emit_stream_event(stream, event, &args)
+    for i in 0..len {
+        args[i as usize] = crate::array::js_array_get_f64(args_arr, i);
+    }
+    emit_stream_event(stream, event, &args[..len as usize])
 }
 
 #[path = "node_stream_event_emitter/listener_array.rs"]

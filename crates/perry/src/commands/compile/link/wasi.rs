@@ -8,7 +8,7 @@
 //! `wasi_snapshot_preview1`, carries no component-model adapter and so has no
 //! `cabi_realloc`, and is not wrapped into a component. It runs `wasm-ld`
 //! itself instead of the clang driver: the runtime archive bundles wasi-libc
-//! (`scripts/wasi_build_runtime.py`), so the link needs no wasi-sdk.
+//! (`scripts/wasi/wasi_build_runtime.py`), so the link needs no wasi-sdk.
 //!
 //! Both runtime archives also carry perry-stdlib and the Node module crates
 //! (`perry-runtime-static`'s `wasi-node-modules`); the linker keeps only what
@@ -254,6 +254,8 @@ pub(crate) fn feature_installer(
     flavour: Flavour,
     ctx: &super::super::CompilationContext,
     cli_features: &[String],
+    objects: &[PathBuf],
+    event_loop: bool,
     directory: &Path,
     verbose: u8,
 ) -> Result<PathBuf> {
@@ -272,6 +274,25 @@ pub(crate) fn feature_installer(
         .into_iter()
         .filter_map(|feature| feature.strip_prefix("perry-runtime/").map(str::to_string))
         .collect();
+    let mut selected: std::collections::BTreeSet<String> = selected;
+    // The host calls back into a program with an event loop, an addon or the
+    // stdlib, so the entries its code names do not bound it.
+    let entries = if event_loop || ctx.needs_stdlib || ctx.needs_ui || !cli_features.is_empty() {
+        None
+    } else {
+        super::primitive_program::object_entries(objects)
+    };
+    let holds_objects = entries.as_ref().is_none_or(|entries| !entries.is_empty());
+    if verbose > 0 {
+        eprintln!("  object support: linked={holds_objects}, for {entries:?}");
+    }
+    if holds_objects {
+        selected.insert("object-values".to_string());
+    } else {
+        // The one optional part that works on strings alone: `localeCompare`
+        // compares canonical equivalents through it.
+        selected.retain(|feature| feature == "string-normalize");
+    }
     let symbols = runtime_installer_callees(&FeatureInstalls::Selected(selected));
     // Both archives bundle perry-stdlib (`wasi-node-modules`); its installs are
     // the program's own features plus the adapters.
@@ -346,6 +367,39 @@ pub(crate) fn archive_library(
     Ok(())
 }
 
+/// Link a proven tiny program's one object, which defines `_start`, into a
+/// Preview 1 core module: no runtime archive and no libc.
+pub(crate) fn link_tiny(object: &Path, output: &Path, verbose: u8) -> Result<()> {
+    let sdk = find_wasi_sdk();
+    let (linker, linker_arg) = wasm_ld(sdk.as_deref())?;
+    let mut command = Command::new(&linker);
+    command
+        .args(linker_arg)
+        .args(["-m", "wasm32", "--fatal-warnings"]);
+    if std::env::var_os("PERRY_KEEP_SYMBOLS").is_none() {
+        command.arg("--strip-all");
+    }
+    command
+        .arg(object)
+        .args(super::link_pad_args())
+        .args(wasm_ld_extra_args(super::extra_link_args()))
+        .arg("-o")
+        .arg(output);
+    if verbose > 0 {
+        eprintln!("  tiny link: {command:?}");
+    }
+    let linked = command
+        .output()
+        .with_context(|| format!("running {}", linker.display()))?;
+    if !linked.status.success() {
+        bail!(
+            "tiny-program link failed:\n{}",
+            String::from_utf8_lossy(&linked.stderr).trim_end()
+        );
+    }
+    Ok(())
+}
+
 /// Link `objects` into the WASI command component (P2) or core module (P1) at
 /// `output`.
 pub(crate) fn link_wasi(
@@ -362,8 +416,8 @@ pub(crate) fn link_wasi(
     };
     // Match the native strip escape hatches. In particular, keep DWARF intact:
     // neither relocation compression nor wasm-opt may rewrite these offsets.
-    let keep_symbols =
-        std::env::var("PERRY_KEEP_SYMBOLS").is_ok() || std::env::var("PERRY_DEBUG_SYMBOLS").is_ok();
+    let keep_symbols = std::env::var("PERRY_KEEP_SYMBOLS").is_ok()
+        || perry_hir::compile_settings::get().debug_symbols;
     let optimizer = if keep_symbols {
         None
     } else {
@@ -477,7 +531,7 @@ pub(crate) fn link_wasi(
         let stderr = String::from_utf8_lossy(&out.stderr);
         let hint = if sdk.is_none() && stderr.contains("entry symbol not defined") {
             "\n\nThis wasm32-wasip1 runtime archive does not bundle wasi-libc: rebuild it with \
-             scripts/wasi_build_runtime.py, or set WASI_SDK_PATH to link wasi-sdk's."
+             scripts/wasi/wasi_build_runtime.py, or set WASI_SDK_PATH to link wasi-sdk's."
         } else if stderr.contains("undefined symbol") {
             "\n\nA symbol the WASI runtime does not provide: it bundles perry-stdlib's \
              http, fetch, zlib, crypto, events, streams and TLS modules, not the optional \

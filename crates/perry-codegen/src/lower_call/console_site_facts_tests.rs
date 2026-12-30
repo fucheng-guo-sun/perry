@@ -21,6 +21,17 @@ fn compile(body: Vec<Stmt>, proven: &[u32]) -> String {
 }
 
 fn compile_with_site(body: Vec<Stmt>, proven: &[u32], key: &str, flags: u16) -> String {
+    let site = perry_hir::folded_call::Site::Callee(SITE);
+    compile_at(body, proven, site, key, flags)
+}
+
+fn compile_at(
+    body: Vec<Stmt>,
+    proven: &[u32],
+    site: perry_hir::folded_call::Site,
+    key: &str,
+    flags: u16,
+) -> String {
     let mut hir = HirModule::new("console_site_facts");
     hir.functions.push(Function {
         byte_offset: 0,
@@ -41,11 +52,7 @@ fn compile_with_site(body: Vec<Stmt>, proven: &[u32], key: &str, flags: u16) -> 
         construct_only: false,
     });
     let elision = crate::ElisionFacts {
-        method_sites: [(
-            (perry_hir::folded_call::Site::Callee(SITE), key.to_owned()),
-            flags,
-        )]
-        .into(),
+        method_sites: [((site, key.to_owned()), flags)].into(),
         native_member_calls: proven.iter().copied().collect(),
         namespace_pair_arms: true.into(),
         ..Default::default()
@@ -382,6 +389,108 @@ fn native_dispatch_certificate_selects_direct_entries() {
     }
 }
 
+type MapCall = fn(Box<Expr>, Box<Expr>) -> Expr;
+
+/// `m.get(k)` on a local annotated `Map<K, V>` is a folded node. Where the
+/// facts prove every value of the local a realm-born Map with the built-in
+/// member, it is the kind-typed entry alone, as without the annotation. A
+/// proof of the values only, or of a receiver that may be nullish, keeps the
+/// guard.
+#[test]
+fn a_folded_map_call_with_a_proven_member_is_the_kind_typed_entry() {
+    use perry_hir::folded_call::{SITE_MAP, SITE_MAP_MEMBER_OR_NULLISH, Site};
+    const M: u32 = 1;
+    let map = || Box::new(Expr::LocalGet(M));
+    let key = || Box::new(Expr::Number(1.0));
+    let nodes: [(&str, &str, MapCall); 4] = [
+        ("get", "js_map_get__Map", |map, key| Expr::MapGet {
+            map,
+            key,
+        }),
+        ("has", "js_map_has__Map", |map, key| Expr::MapHas {
+            map,
+            key,
+        }),
+        ("delete", "js_map_delete__Map", |map, key| Expr::MapDelete {
+            map,
+            key,
+        }),
+        ("set", "js_map_set__Map", |map, key| Expr::MapSet {
+            map,
+            key,
+            value: Box::new(Expr::Number(2.0)),
+        }),
+    ];
+    for (method, entry, node) in nodes {
+        let compile = |flags| {
+            let body = vec![
+                Stmt::Let {
+                    lexical: false,
+                    byte_offset: 0,
+                    id: M,
+                    name: "m".into(),
+                    ty: Type::Generic {
+                        base: "Map".into(),
+                        type_args: vec![Type::Number, Type::Number],
+                    },
+                    mutable: false,
+                    init: Some(Expr::GlobalGet(0)),
+                },
+                Stmt::Expr(node(map(), key())),
+            ];
+            compile_at(body, &[], Site::Local(M), method, flags)
+        };
+        let ir = compile(SITE_MAP | SITE_MAP_MEMBER_OR_NULLISH);
+        let body = build_body(&ir);
+        assert!(calls(body, entry), "{method}: {body}");
+        for guard in ["ownoverride", "collection_recv", "collbrand"] {
+            assert!(!body.contains(guard), "{method} keeps {guard}: {body}");
+        }
+        for flags in [0, SITE_MAP, SITE_MAP_MEMBER_OR_NULLISH] {
+            let ir = compile(flags);
+            let body = build_body(&ir);
+            assert!(!calls(body, entry), "{method} {flags}: {body}");
+            assert!(body.contains("ownoverride"), "{method} {flags}: {body}");
+        }
+    }
+}
+
+/// `m.set(k, m.get(k))` looks its entry up once (`map_entry_fusion`). A
+/// proven receiver does not split the pair.
+#[test]
+fn a_proven_get_then_set_pair_keeps_its_one_lookup() {
+    use perry_hir::folded_call::{SITE_MAP, SITE_MAP_MEMBER_OR_NULLISH, Site};
+    const M: u32 = 1;
+    let key = || Box::new(Expr::Number(1.0));
+    let set = Expr::MapSet {
+        map: Box::new(Expr::LocalGet(M)),
+        key: key(),
+        value: Box::new(Expr::MapGet {
+            map: Box::new(Expr::LocalGet(M)),
+            key: key(),
+        }),
+    };
+    for method in ["get", "set"] {
+        let body = vec![
+            Stmt::Let {
+                lexical: false,
+                byte_offset: 0,
+                id: M,
+                name: "m".into(),
+                ty: Type::Any,
+                mutable: false,
+                init: Some(Expr::GlobalGet(0)),
+            },
+            Stmt::Expr(set.clone()),
+        ];
+        let flags = SITE_MAP | SITE_MAP_MEMBER_OR_NULLISH;
+        let ir = compile_at(body, &[], Site::Local(M), method, flags);
+        let body = build_body(&ir);
+        assert!(calls(body, "js_map_get_entry"), "{method}: {body}");
+        assert!(!calls(body, "js_map_set__Map"), "{method}: {body}");
+    }
+}
+
 /// MAPMIXED R-KIND-ARM: a site whose heap receivers of a non-ordinary cell
 /// kind are realm-born Maps (`SITE_DIRECT_MAP_ARM`) calls the kind-typed
 /// entry on that edge of the kind test; the primitive edge keeps the builtin
@@ -586,5 +695,50 @@ fn a_proven_string_or_set_member_has_no_other_arm() {
             .find("@js_date_now")
             .expect("the argument is evaluated");
         assert!(test < arg, "{key}: {body}");
+    }
+}
+
+/// Every method and arity `member_call::typed_array_entry` admits calls its
+/// runtime entry and nothing by name; one argument more than the method takes
+/// and a site without the fact are by name.
+#[test]
+fn a_proven_typed_array_member_calls_its_entry() {
+    use perry_hir::folded_call::{SITE_TYPED_ARRAY, SITE_TYPED_ARRAY_MEMBER_OR_NULLISH};
+    let lower = |key: &str, argc: usize, flags: u16| {
+        let receiver = Expr::PropertyGet {
+            object: Box::new(Expr::GlobalGet(0)),
+            property: "holder".into(),
+            byte_offset: 0,
+            byte_end: 0,
+        };
+        let args = (0..argc).map(|_| Expr::DateNow).collect();
+        let ir = compile_with_site(member_call(receiver, key, args), &[SITE], key, flags);
+        build_body(&ir).to_string()
+    };
+    for (key, most, entry) in [
+        ("set", 2, "js_typed_array_set_from"),
+        ("subarray", 2, "js_typed_array_subarray"),
+        ("slice", 2, "js_typed_array_slice_value"),
+        ("fill", 3, "js_typed_array_fill"),
+        ("copyWithin", 3, "js_typed_array_copy_within"),
+        ("sort", 1, "js_typed_array_sort_"),
+    ] {
+        for argc in 0..=most {
+            let nullish = lower(key, argc, SITE_TYPED_ARRAY_MEMBER_OR_NULLISH);
+            assert!(nullish.contains(entry), "{key}/{argc}: {nullish}");
+            assert_no_by_name(&nullish, key);
+            assert!(nullish.contains(".nullish."), "{key}/{argc}: {nullish}");
+            let exact = lower(
+                key,
+                argc,
+                SITE_TYPED_ARRAY | SITE_TYPED_ARRAY_MEMBER_OR_NULLISH,
+            );
+            assert!(exact.contains(entry), "{key}/{argc}: {exact}");
+            assert_no_by_name(&exact, key);
+            assert!(!exact.contains(".nullish."), "{key}/{argc}: {exact}");
+        }
+        let past = lower(key, most + 1, SITE_TYPED_ARRAY_MEMBER_OR_NULLISH);
+        assert!(!past.contains(entry), "{key}: {past}");
+        assert!(!lower(key, 1, 0).contains(entry), "{key}");
     }
 }

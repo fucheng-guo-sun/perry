@@ -11,6 +11,7 @@
 //! - everything else fails closed (operands escape, result ⊤).
 
 use crate::r#gen::{Fx, Gen, variant_name};
+use crate::gen_expr::properties::stores::StoreOwner;
 use crate::model::*;
 use perry_hir::{Expr, Stmt};
 
@@ -26,22 +27,12 @@ mod web;
 /// `PERRY_PUSH_METHOD_TIERS=0` (`off`, `false`): the native array push
 /// (`perry_hir::folded_call::native_array_push`) is an element store with no
 /// method call, as codegen then lowers it (no test of the receiver).
-fn push_method_tiers() -> bool {
-    !matches!(
-        std::env::var("PERRY_PUSH_METHOD_TIERS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
+use perry_hir::fact_flags::push_method_tiers;
 
 /// `PERRY_ARRAY_METHOD_TIERS=0` (`off`, `false`): `Expr::ArrayPop` is the
 /// builtin's own effects with no method call, as codegen then lowers it (the
 /// builtin runs whatever `pop` the receiver holds).
-fn array_method_tiers() -> bool {
-    !matches!(
-        std::env::var("PERRY_ARRAY_METHOD_TIERS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
+use perry_hir::fact_flags::array_method_tiers;
 
 fn kids(e: &Expr) -> Vec<&Expr> {
     let mut v = Vec::new();
@@ -49,15 +40,13 @@ fn kids(e: &Expr) -> Vec<&Expr> {
     v
 }
 
+type NewCallee<'e> = (&'e str, &'e [Expr], Option<usize>, Option<usize>);
+
 impl<'a> Gen<'a> {
     /// An accessor descriptor literal (`accessor_descriptor`): its class, its
     /// constructor arguments, and which of them its own `get` and `set` are
     /// (a literal shape's constructor stores parameter i under its key).
-    fn accessor_literal<'e>(
-        &self,
-        mi: u32,
-        d: &'e Expr,
-    ) -> Option<(&'e str, &'e [Expr], Option<usize>, Option<usize>)> {
+    fn accessor_literal<'e>(&self, mi: u32, d: &'e Expr) -> Option<NewCallee<'e>> {
         let Expr::New {
             class_name, args, ..
         } = d
@@ -173,7 +162,6 @@ impl<'a> Gen<'a> {
                 object,
                 method,
                 args,
-                byte_offset,
                 ..
             } => {
                 if let Some(result) =
@@ -210,13 +198,11 @@ impl<'a> Gen<'a> {
                         let key = self.m.atom(&key);
                         self.m.call_lit.insert(call, key);
                     }
-                    if method == "getBuiltinModule" {
-                        if let Some(Expr::String(specifier)) = args.first() {
-                            if crate::builtins::builtin_resolver_result(&mut self.m, specifier, ret)
-                            {
-                                process_ret = Some(ret);
-                            }
-                        }
+                    if method == "getBuiltinModule"
+                        && let Some(Expr::String(specifier)) = args.first()
+                        && crate::builtins::builtin_resolver_result(&mut self.m, specifier, ret)
+                    {
+                        process_ret = Some(ret);
                     }
                     if on {
                         crate::builtins::process_listener_registered(&mut self.m, call);
@@ -250,7 +236,7 @@ impl<'a> Gen<'a> {
                 } else if let Some(r) = process_ret {
                     r
                 } else if module == "__perry_runtime" {
-                    let r = self.runtime_glue(fx, method, o, a, args, *byte_offset);
+                    let r = self.runtime_glue(fx, method, o, a, args);
                     if let Some(p) = outer {
                         self.step_out = p;
                     }
@@ -323,7 +309,7 @@ impl<'a> Gen<'a> {
                         }
                         None => {
                             for v in a {
-                                self.to_sink(v, "argument of native module array.push");
+                                self.send_to_sink(v, "argument of native module array.push");
                             }
                         }
                     }
@@ -440,14 +426,14 @@ impl<'a> Gen<'a> {
                     if module == "vm" || module == "node:vm" {
                         self.interp_site("E14 node:vm");
                     }
-                    if module == "perry/ui" {
-                        if let Some(r) = self.ui_row_call(fx, o, method, args, &a) {
-                            return r;
-                        }
+                    if module == "perry/ui"
+                        && let Some(r) = self.ui_row_call(fx, o, method, args, &a)
+                    {
+                        return r;
                     }
                     let why = format!("argument of native module {module}.{method}");
                     for n in o.into_iter().chain(a.iter().copied()) {
-                        self.to_sink(n, &why);
+                        self.send_to_sink(n, &why);
                     }
                     self.native_success_result(module, object.is_some(), method, args, &a)
                 }
@@ -507,7 +493,17 @@ impl<'a> Gen<'a> {
                     let k = self.super_key(fx, key);
                     let r = self.expr(fx, receiver);
                     let v = self.expr(fx, value);
-                    self.store(fx, r, k, v, "super.x=".into(), None, false);
+                    self.store(
+                        fx,
+                        r,
+                        k,
+                        v,
+                        "super.x=".into(),
+                        StoreOwner {
+                            owner: None,
+                            birth: false,
+                        },
+                    );
                     let homes = self.expr(fx, home);
                     self.super_access(homes, r, k, ChainAct::Store(v, self.region()));
                     v
@@ -608,13 +604,11 @@ impl<'a> Gen<'a> {
             | Expr::OsUserInfo
             | Expr::OsLoadavg
             | Expr::RegExpExecGroups
-            | Expr::ForInKeys(..)
             | Expr::TaggedTemplateStrings { .. }
             | Expr::TemplateRaw(..) => {
-                // Own keys and enumeration run no lookup; the others read
-                // elements or dispatch through `@@split` / `@@match`.
+                // These read elements or dispatch through `@@split` /
+                // `@@match`.
                 let proto = match e {
-                    Expr::ForInKeys(..) => Protocol::OwnKeys,
                     // path.parse(p) ToString's its argument (validated as a
                     // string).
                     Expr::PathParse(..) => Protocol::ToPrimitive,
@@ -633,6 +627,29 @@ impl<'a> Gen<'a> {
                 // Arrays of records.
                 let nested = matches!(e, Expr::OsCpus | Expr::OsNetworkInterfaces);
                 self.primbox_kids(fx, e, "primitive container builtin", proto, nested)
+            }
+            // EnumerateObjectProperties (14.7.5.9): the own keys of the
+            // subject and of each object on its chain, the next one
+            // O.[[GetPrototypeOf]]() (`Model::proto_chain`). Only a Proxy
+            // there runs code: its `ownKeys`, `getOwnPropertyDescriptor`
+            // and `getPrototypeOf` traps, whether the body reads or not.
+            Expr::ForInKeys(o) => {
+                let v = self.expr(fx, o);
+                let links = self.m.proto_chain(v);
+                self.m.for_in_links.insert(links);
+                let reason = self.m.reason("primitive container builtin");
+                let region = self.sync_region();
+                for n in [v, links] {
+                    self.m.cons(
+                        n,
+                        Cons::Implicit {
+                            reason,
+                            proto: Protocol::OwnKeys,
+                            region,
+                        },
+                    );
+                }
+                self.primbox_kids_none(fx, "primitive container builtin", false)
             }
             // The calls they lower (`builtins` Object.keys, Reflect.ownKeys):
             // a fresh Array of the operand's own keys, no primitive.
@@ -679,8 +696,8 @@ impl<'a> Gen<'a> {
                     }
                     _ => self.m.add_prim(fa, prim::STR),
                 }
-                let n = self.new_ordinary_arr_from(mi, "keys", &[fa]);
-                n
+
+                self.new_ordinary_arr_from(mi, "keys", &[fa])
             }
             Expr::NamespacePatched(_) => self.prim_node(prim::BOOL),
             Expr::GlobalThisExpr => {
@@ -740,7 +757,7 @@ impl<'a> Gen<'a> {
                         .m
                         .reason("process event handler (called by the runtime)");
                     self.m.family_reach.top_call_reasons.insert(r);
-                    self.to_sink(h, "process event handler (called by the runtime)");
+                    self.send_to_sink(h, "process event handler (called by the runtime)");
                 }
                 match e {
                     // perry-runtime os/os_process_emitter.rs
@@ -1348,7 +1365,7 @@ impl<'a> Gen<'a> {
             | Expr::WebAssemblyModuleCustomSections { .. }
             | Expr::WebAssemblyInstantiate { .. }
             | Expr::WebAssemblyCallExport { .. }
-            | Expr::TextEncoderNew { .. }
+            | Expr::TextEncoderNew
             | Expr::TextDecoderNew { .. }
             | Expr::TextEncoderEncode { .. }
             | Expr::TextEncoderEncodeInto { .. }
@@ -1411,14 +1428,14 @@ impl<'a> Gen<'a> {
             | Expr::StructuredClone { .. }
             | Expr::LinkGeneratorPrototype { .. }
             | Expr::IterResultSet { .. }
-            | Expr::IterResultGetValue { .. }
+            | Expr::IterResultGetValue
             | Expr::AsyncStepChain { .. }
             | Expr::AsyncStepResumeNow { .. }
             | Expr::AsyncStepDeclined { .. }
             | Expr::AwaitSite { .. }
             | Expr::AsyncStepAdmitted { .. }
             | Expr::AsyncStepDone { .. }
-            | Expr::CurrentStepClosure { .. }
+            | Expr::CurrentStepClosure
             | Expr::AsyncFirstCall { .. }
             | Expr::AsyncGenResume { .. }
             | Expr::WebCryptoDigest { .. }
@@ -1580,13 +1597,10 @@ impl<'a> Gen<'a> {
             | Expr::ArrayReverseValue { .. }
             | Expr::ArrayCopyWithinValue { .. }
             | Expr::ArrayLikeMethod { .. }
-            | Expr::MapNew { .. }
-            | Expr::SetNew { .. }
+            | Expr::MapNew
+            | Expr::SetNew
             | Expr::MapNewFromArray { .. }
             | Expr::SetNewFromArray { .. }
-            | Expr::MapEntryKeyAt { .. }
-            | Expr::MapEntryValueAt { .. }
-            | Expr::SetValueAt { .. }
             | Expr::MapEntries { .. }
             | Expr::MapKeys { .. }
             | Expr::MapValues { .. }
@@ -1620,8 +1634,8 @@ impl<'a> Gen<'a> {
             | Expr::ReflectApply { .. }
             | Expr::ReflectConstruct { .. }
             | Expr::DynamicImport { .. }
-            | Expr::Undefined { .. }
-            | Expr::Null { .. }
+            | Expr::Undefined
+            | Expr::Null
             | Expr::Bool { .. }
             | Expr::Number { .. }
             | Expr::Integer { .. }
@@ -1664,7 +1678,7 @@ impl<'a> Gen<'a> {
             | Expr::ObjectSpread { .. }
             | Expr::ObjectAssign { .. }
             | Expr::LiteralChunks { .. }
-            | Expr::LiteralChunkObject { .. }
+            | Expr::LiteralChunkObject
             | Expr::LiteralSlotInit { .. }
             | Expr::Array { .. }
             | Expr::ArraySpread { .. }
@@ -1678,7 +1692,7 @@ impl<'a> Gen<'a> {
             | Expr::New { .. }
             | Expr::NewDynamic { .. }
             | Expr::NewDynamicSpread { .. }
-            | Expr::NewTarget { .. }
+            | Expr::NewTarget
             | Expr::ClassRef { .. }
             | Expr::EnumMember { .. }
             | Expr::EnumImage { .. }
@@ -1703,13 +1717,13 @@ impl<'a> Gen<'a> {
             | Expr::RegisterFunctionPrototypeMethod { .. }
             | Expr::GetFunctionPrototypeMethod { .. }
             | Expr::StaticMethodCall { .. }
-            | Expr::This { .. }
+            | Expr::This
             | Expr::SuperCall { .. }
             | Expr::SuperMethodCall { .. }
             | Expr::SuperMethodCallSpread { .. }
             | Expr::SuperPropertyGet { .. }
             | Expr::SuperPropertySet { .. }
-            | Expr::ModuleTopThis { .. }
+            | Expr::ModuleTopThis
             | Expr::Sequence { .. }
             | Expr::Delete { .. }
             | Expr::Closure { .. }

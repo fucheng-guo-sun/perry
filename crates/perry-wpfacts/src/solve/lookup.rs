@@ -17,6 +17,137 @@ impl Model {
         true
     }
 
+    /// Rule R-NULL-END (ECMA-262 10.1.8.1 OrdinaryGet step 2: a null
+    /// [[GetPrototypeOf]] ends the lookup with undefined; 10.1.2.1
+    /// OrdinarySetPrototypeOf, B.2.2.1.2, 13.2.5.5 `__proto__: null`): a
+    /// locked member of the receiver's intrinsic chain is found only while
+    /// the receiver's chain reaches it. May `t`'s own prototype be null?
+    pub(crate) fn proto_may_be_null(&self, t: Tok) -> bool {
+        self.proto_node.get(&t).is_some_and(|&pn| {
+            let n = &self.nodes[pn as usize];
+            n.dropped() || n.prim & prim::NULL != 0
+        }) || matches!(self.toks[t as usize], TokKind::ModNs(_))
+            || self.tmpl_of(t).is_some_and(|tm| {
+                let tp = &self.tmpls[tm as usize];
+                tp.null_proto
+                    || matches!(tp.kind, TmplKind::BObj { what, .. }
+                        if builtins::born_without_proto(what))
+            })
+    }
+
+    /// A read of `a` on `t` that the locked intrinsic chain answers
+    /// without `undefined` (rule R-NULL-END): filed, and its chain followed
+    /// to the end once the worklist is empty (`settle_null_end`). False when
+    /// the receiver's own prototype may be null already.
+    fn null_end_read(&mut self, t: Tok, a: Atom, dst: NodeId) -> bool {
+        if self.null_end_sabotage {
+            return true;
+        }
+        if self.proto_may_be_null(t) {
+            return false;
+        }
+        if self.null_end_seen.insert((t, a, dst)) {
+            self.null_end_reads.push((t, a, dst));
+        }
+        true
+    }
+
+    /// Rule R-NULL-END: may OrdinaryGet (10.1.8.1) of `a` on `t` end without
+    /// a holder? `t`'s birth chain defines `a` under a lock
+    /// (`builtins::locked_chain_defines`), but every link the chain may pass
+    /// is followed: an object with a sure own `a` ends the lookup there, a
+    /// prototype that may be null ends it with `undefined`, an intrinsic
+    /// prototype a link was born with answers where that link's chain
+    /// defines `a` under a lock, and a Proxy passes it on to its target where
+    /// its forward arm is open (10.5.8 step 6; a trap's result reaches the
+    /// read by itself). ⊤ may be any object. A prototype node still empty is
+    /// a link the solve has not reached: no path yet. Every answer only
+    /// turns from false to true as the solve grows.
+    fn chain_may_miss(&mut self, t: Tok, a: Atom) -> bool {
+        let mut seen: Vec<Tok> = vec![t];
+        let mut work: Vec<Tok> = vec![t];
+        while let Some(o) = work.pop() {
+            if o == TOP {
+                return true;
+            }
+            let links = if let TokKind::Proxy(p) = self.toks[o as usize] {
+                self.proxy_forward(p, "get", None)
+            } else {
+                if o != t && (self.stops_at(o, Key::Named(a)) || self.surely_own_data(o, a)) {
+                    continue;
+                }
+                self.proto_node(o)
+            };
+            if !matches!(self.toks[o as usize], TokKind::Proxy(_)) && self.proto_may_be_null(o) {
+                return true;
+            }
+            for p in self.nodes[links as usize].pts.to_sorted() {
+                if self.collapsed_end(o, p) {
+                    if o == t || builtins::locked_chain_defines(self, o, a) {
+                        continue;
+                    }
+                    if matches!(self.toks[p as usize], TokKind::ObjectProto) {
+                        if self.ends_at_object_proto(o)
+                            && builtins::object_final_read(&self.atoms[a as usize])
+                            && !builtins::object_proto_lacks(&self.atoms[a as usize])
+                        {
+                            continue;
+                        }
+                        return true;
+                    }
+                }
+                if !seen.contains(&p) {
+                    seen.push(p);
+                    work.push(p);
+                }
+            }
+        }
+        false
+    }
+
+    /// Does `ObjectProto` on the chain of link `o` stand for a chain that
+    /// passes `%Object.prototype%`? An ordinary object's or a class
+    /// prototype's does, and an intrinsic prototype's whose [[Prototype]] the
+    /// realm declares; a built-in object the model does not describe may
+    /// have any chain.
+    fn ends_at_object_proto(&self, o: Tok) -> bool {
+        match self.toks[o as usize] {
+            TokKind::Obj(tm, _) => !matches!(self.tmpls[tm as usize].kind, TmplKind::BObj { .. }),
+            TokKind::Proto(_) | TokKind::Func(..) | TokKind::ClassObj(_) => true,
+            TokKind::NativeProto(..) => self.birth_protos.contains_key(&o),
+            _ => false,
+        }
+    }
+
+    /// Once the worklist is empty: the reads rule R-NULL-END filed whose
+    /// chain may now end without the member read `undefined`. True when that
+    /// made new work.
+    pub(crate) fn settle_null_end(&mut self) -> bool {
+        if self.null_end_reads.is_empty() {
+            return false;
+        }
+        let reads = std::mem::take(&mut self.null_end_reads);
+        let mut kept = Vec::with_capacity(reads.len());
+        let mut miss: crate::pts::FxHashMap<(Tok, Atom), bool> = Default::default();
+        for (t, a, dst) in reads {
+            let m = match miss.get(&(t, a)) {
+                Some(&m) => m,
+                None => {
+                    let m = self.chain_may_miss(t, a);
+                    miss.insert((t, a), m);
+                    m
+                }
+            };
+            if m {
+                self.add_prim(dst, prim::UNDEF);
+            } else {
+                kept.push((t, a, dst));
+            }
+        }
+        self.null_end_reads = kept;
+        !self.wl.is_empty()
+    }
+
     /// EvaluateCall's GetV then Call (ECMA-262 13.3.6.1, 7.3.20) of the
     /// method call `call` on object `t` under `key`: it calls what [[Get]]
     /// of the key on `t` reads, with `t` as `this`.
@@ -105,15 +236,15 @@ impl Model {
             return;
         }
         self.symbol_access(origin, t, key, ChainAct::Load(dst, self.read_region()));
-        self.mark_use(t, crate::model::MARK_READ);
         // A class private field on an object this unit does not own: what
         // the class's code stored (`private_field`).
-        if let Key::Named(a) = key {
-            if self.is_private_atom(a) && !self.owns_private(t) {
-                let p = self.private_field(a);
-                self.edge(p, dst);
-                return;
-            }
+        if let Key::Named(a) = key
+            && self.is_private_atom(a)
+            && !self.owns_private(t)
+        {
+            let p = self.private_field(a);
+            self.edge(p, dst);
+            return;
         }
         // HOSTINDEX: a legacy platform object's indexed and named
         // properties (WebIDL §3.9.1), beside the ordinary lookup below.
@@ -144,11 +275,10 @@ impl Model {
                 // #iter follow the iterator protocol separately. Array-like
                 // consumers such as Array.from also issue their own #elem.
                 TokKind::Obj(tm, _)
-                    if !self.is_marker(t)
-                        && matches!(
-                            self.tmpls[tm as usize].kind,
-                            TmplKind::BObj { what: "json", .. }
-                        ) =>
+                    if matches!(
+                        self.tmpls[tm as usize].kind,
+                        TmplKind::BObj { what: "json", .. }
+                    ) =>
                 {
                     return;
                 }
@@ -209,7 +339,6 @@ impl Model {
             // length (23.1.2.1). A JSON record can have such properties,
             // but its other named data are never array elements.
             if t != TOP
-                && !self.is_marker(t)
                 && (self.is_arr(t)
                     || self.tmpl_of(t).is_some_and(|tm| {
                         matches!(
@@ -251,9 +380,8 @@ impl Model {
             // number-named own fields (`num_fields`: numeric keys, the
             // element key, what a computed store wrote) and, along its
             // chain, only number-named members and accessors (`plain_key`),
-            // never an identifier-named method. A marker's fields are its
-            // reach markers, and another value (the global object, a
-            // namespace) keeps the computed read.
+            // never an identifier-named method. A global object or namespace keeps
+            // the computed read.
             // Rule SPREAD-FN-ELEMS: so does a function value. The element
             // read of a spread or an array-like argument list (7.3.18
             // CreateListFromArrayLike; a bound function's list, which holds
@@ -262,7 +390,7 @@ impl Model {
             // member of `%Function.prototype%` or `%Object.prototype%`
             // (20.2.3, 20.1.3): no `Object.prototype` method.
             if origin == t
-                && (matches!(self.toks[t as usize], TokKind::Obj(..)) && !self.is_marker(t)
+                && (matches!(self.toks[t as usize], TokKind::Obj(..))
                     || matches!(
                         self.toks[t as usize],
                         TokKind::Func(..) | TokKind::Bound(_) | TokKind::ClassObj(_)
@@ -288,7 +416,8 @@ impl Model {
                 // `constructor` read is the handle readers' (perry-runtime
                 // ic_miss.rs, get_field_by_name_tail.rs,
                 // http_handle_prototype.rs `constructor_or_stub`): the
-                // registered constructor or dispatcher value, else the
+                // registered constructor or dispatcher value, else the one
+                // its prototype has (⊤ as the prototype is), else the
                 // realm's one empty stub object (`null_stub_value`).
                 let stub = builtins::unresolved_namespace(self);
                 self.add_tok(dst, stub);
@@ -302,9 +431,15 @@ impl Model {
         }
         // Rule C1 (`ta_length_getter`): the getter's Number, and no own field
         // until one may exist (`ta_len_open`).
-        if matches!(key, Key::Named(a) if self.atoms[a as usize] == "length")
-            && self.ta_length_getter(t)
-        {
+        let ta_len = matches!(key, Key::Named(a) if self.atoms[a as usize] == "length")
+            && self.typed_array_elements(t);
+        // Rule R-TALEN-CHAIN: the stage this read is answered at, filed so
+        // that a later stage answers it again (`settle_ta_len_chain`).
+        let ta_stage = if ta_len { self.ta_len_stage(t) } else { 0 };
+        if ta_len {
+            self.ta_len_read(origin, t, dst, ta_stage);
+        }
+        if ta_len && ta_stage == 0 {
             self.len_u32_into(dst);
             let g = self.ta_len_gate(t);
             self.edge(g, dst);
@@ -314,13 +449,7 @@ impl Model {
             return;
         }
         // An absent key reads `undefined`: only a definite birth key of a
-        // fact unit is known to be present. A closed marker holds no value
-        // of its own: every value its parameter can hold is beside it, and
-        // each of those reads its own absence (CHB3), so the marker adds
-        // none (as `judge` skips it). Only a parameter marker's own
-        // closedness (`closed_param`): it settles nothing and never turns
-        // off, while an argument marker's depends on members that may still
-        // join after this load (CHB5).
+        // fact unit is known to be present.
         // Rule R-NS-GET (ECMA-262 10.4.6.8): a module namespace's [[Get]] of
         // a name that resolves to one binding (`derive::ns_binding`) is that
         // binding's value: no `undefined` (the name is bound; a binding read
@@ -328,6 +457,24 @@ impl Model {
         // in `link_exports`), no prototype (null, 10.4.6.1), no accessor.
         // Every other namespace load (a computed key, an absent, ambiguous
         // or unknown name) takes the path below.
+        // Rule R-NS-TAG (10.4.6.8 step 2: a Symbol key is OrdinaryGet;
+        // 28.3.1): the namespace's own `@@toStringTag` is the String it is
+        // born with, present for life and not writable: that field alone,
+        // no `undefined`, no chain. (A string export of the same spelling
+        // shares the atom: its binding is read too.)
+        if let Key::Named(a) = key
+            && matches!(self.toks[t as usize], TokKind::ModNs(_))
+            && !self.ns_tag_sabotage
+            && &*self.atoms[a as usize] == crate::model::WK_TO_STRING_TAG
+        {
+            let f = self.field_r(t, a);
+            self.edge(f, dst);
+            if let Some(b) = crate::derive::ns_binding(self, t, a) {
+                let f = self.field_r(b, a);
+                self.edge(f, dst);
+            }
+            return;
+        }
         if let Key::Named(a) = key
             && let Some(b) = crate::derive::ns_binding(self, t, a)
         {
@@ -336,28 +483,26 @@ impl Model {
             return;
         }
         self.note_chain_miss(t, key);
-        let closed = self.closed_param(t);
-        let present = closed
-            || match (key, self.tmpl_of(t)) {
-                (Key::Named(a), Some(tm)) => {
-                    let sure = (self.tmpls[tm as usize].kind.is_fact_unit()
-                        || self.realm_born.contains(&tm))
-                        && !self.keys_unsure.contains(&tm)
-                        && (self.tmpls[tm as usize].definite.contains(&a)
-                            || self.spread_sure(tm, a)
-                            || self.inert_sure(tm, a));
-                    let exports =
-                        !sure && self.exports_load == Some((key, dst)) && self.exports_sure(tm, a);
-                    if (sure || exports) && self.present_seen.insert((tm, a, dst)) {
-                        self.present_reads
-                            .entry(tm)
-                            .or_default()
-                            .push((a, dst, exports));
-                    }
-                    sure || exports
+        let present = match (key, self.tmpl_of(t)) {
+            (Key::Named(a), Some(tm)) => {
+                let sure = (self.tmpls[tm as usize].kind.is_fact_unit()
+                    || self.realm_born.contains(&tm))
+                    && !self.keys_unsure.contains(&tm)
+                    && (self.tmpls[tm as usize].definite.contains(&a)
+                        || self.spread_sure(tm, a)
+                        || self.inert_sure(tm, a));
+                let exports =
+                    !sure && self.exports_load == Some((key, dst)) && self.exports_sure(tm, a);
+                if (sure || exports) && self.present_seen.insert((tm, a, dst)) {
+                    self.present_reads
+                        .entry(tm)
+                        .or_default()
+                        .push((a, dst, exports));
                 }
-                _ => false,
-            };
+                sure || exports
+            }
+            _ => false,
+        };
         // A class private field (`Model::private_atom`) is never read
         // absent: its class's guard throws on an object without it first
         // (ECMA-262 PrivateGet).
@@ -378,7 +523,6 @@ impl Model {
         // receiver's birth on; what the chain holds (a stored `undefined`
         // too) reaches the read as it is.
         let first = !present
-            && !closed
             && match key {
                 Key::Named(a) => self.proto_first_read(t, a, dst),
                 Key::Any(_) => false,
@@ -390,24 +534,28 @@ impl Model {
         // (`builtins::locked_chain_defines`: the locked member can be
         // neither replaced nor deleted) finds that member past every own
         // key; what an own key holds reaches the read through its field.
-        let chain_defined =
-            matches!(key, Key::Named(a) if builtins::locked_chain_defines(self, t, a));
+        // Rule R-NULL-END: only while the receiver's chain reaches it
+        // (`null_end_read` files the read: its chain is followed later).
+        let chain_defined = match key {
+            Key::Named(a) => {
+                !present
+                    && !private
+                    && !realm
+                    && !first
+                    && !ctor_proto
+                    // Rule R-TALEN-CHAIN: a typed array on another chain
+                    // than its birth one finds `length` only where that
+                    // chain holds one.
+                    && ta_stage < 2
+                    && builtins::locked_chain_defines(self, t, a)
+                    && self.null_end_read(t, a, dst)
+            }
+            Key::Any(_) => false,
+        };
         if !present && !private && !realm && !first && !ctor_proto && !chain_defined {
             self.add_prim(dst, prim::UNDEF);
         }
-        // What a closed marker's own load gives (its classes' chain through
-        // `virt_load`, its keyed reach) carries no `undefined` either: the
-        // values beside it read their own (CHB3).
-        let own = |m: &mut Self, src: NodeId| match closed {
-            true => m.defined_from(src, dst),
-            false => m.edge(src, dst),
-        };
-        // The own field of an ordinary object: rule R-SHARED-RELAY
-        // (`solve/load_relay.rs`).
-        let own_field = |m: &mut Self, src: NodeId| match closed {
-            true => m.defined_from(src, dst),
-            false => m.load_relay_edge(origin, t, key, src, dst),
-        };
+        let own_field = |m: &mut Self, src: NodeId| m.load_relay_edge(origin, t, key, src, dst);
         match key {
             Key::Named(a) if stop => {
                 let f = self.field_r(t, a);
@@ -417,22 +565,10 @@ impl Model {
             }
             // A method key on a published receiver finds the class chain's
             // value, not the receiver's unknown own field (DECISIONS 59).
-            Key::Named(a) => match self.virt_load(t, a) {
-                Some(v) => {
-                    own(self, v);
-                    // A key another unit's subclass defines: a read finds an
-                    // unknown own value (only a call through the receiver
-                    // is that subclass's method, `virt_call`, DECISIONS 97).
-                    if !self.virt_overriders(t, a).is_empty() {
-                        let f = self.field_r(t, a);
-                        own(self, f);
-                    }
-                }
-                None => {
-                    let f = self.field_r(t, a);
-                    own_field(self, f);
-                }
-            },
+            Key::Named(a) => {
+                let f = self.field_r(t, a);
+                own_field(self, f);
+            }
             Key::Any(_) => {
                 let all = self.key_fields(t, key);
                 own_field(self, all);
@@ -443,23 +579,13 @@ impl Model {
         if private {
             return;
         }
-        // A marker is use tracking, not a value (DECISIONS 111): a load from
-        // it reads its fields only. A parameter marker has no prototype here
-        // (DECISIONS 119): what
-        // its argument inherits is the reader's, which replays the load on
-        // it (the keyed reach above); values beside a marker walk their own
-        // chains. A receiver marker's chain is its classes' (`virt_protos`).
-        if self.is_marker(t) && !self.virt_protos.contains_key(&t) {
-            return;
-        }
         // DECISIONS 217: `__proto__` is Object.prototype's accessor, found on
-        // every chain: it reads the receiver's prototype, as a value.
+        // every chain: it reads the Receiver's prototype, as a value (B.2.2.1.1
+        // step 2, O.[[GetPrototypeOf]]() with O the `this` of the getter: a
+        // Proxy whose [[Get]] the target `t` forwards, not `t`).
         if self.is_proto_key(key) {
-            self.proto_value(t, dst);
+            self.proto_value(origin, dst);
         }
-        // DECISIONS 124: a receiver marker with values beside it stands for
-        // instances of its classes, whose builtin members are the chain's
-        // (`cv` below reaches Object.prototype): no builtin object's.
         // An own data key the object surely holds stops the lookup at the
         // object: the chain's end, where a key no link defines reads
         // `undefined`, is never reached. Its values stay (a superset).
@@ -478,8 +604,7 @@ impl Model {
         // members of `t`'s own kind.
         let shadow_key = self.shadow_key(t, key);
         let shadow = shadow_key.is_some();
-        let own_members = !(self.is_marker(t) && self.beside_values(t));
-        if own_members && !shadow {
+        if !shadow {
             if self.json_key_optimistic(t, key) {
                 // OPTIMISTIC (`json_key_optimistic`): no built-in member,
                 // only what a store into ⊤ may have written on the chain.
@@ -490,7 +615,7 @@ impl Model {
             }
         }
         if let Some(a) = shadow_key {
-            self.note_shadowed(t, a, ChainAct::Load(dst, self.read_region()), own_members);
+            self.note_shadowed(t, a, ChainAct::Load(dst, self.read_region()));
         }
         if matches!(self.toks[t as usize], TokKind::ObjectProto) && !self.is_proto_key(key) {
             self.with_b(|m| builtins::intrinsic_proto_own(m, key, dst));
@@ -601,12 +726,21 @@ impl Model {
     /// class prototype is its layout, no object (`Cons::ProtoValues`);
     /// `ObjectProto` is %Object.prototype%, whose prototype is null (rule
     /// OPROTO); a module record's (`module.exports` or a namespace) may be null.
+    /// A Proxy's [[GetPrototypeOf]] is 10.5.1: its trap and the forward
+    /// (`proxy_proto_trap`).
     pub fn proto_value(&mut self, t: Tok, dst: NodeId) {
+        if let TokKind::Proxy(p) = self.toks[t as usize] {
+            let pn = self.proxy_proto_trap(p);
+            if pn != dst {
+                self.edge(pn, dst);
+            }
+            return;
+        }
         // A bound value's [[Prototype]] is its root target's
         // (BoundFunctionCreate, ECMA-262 10.4.1.3 step 1); its prototype
         // node holds the root's (`proto_node`).
         let r = builtins::bound_root(self, t);
-        if !self.unit_mode && builtins::builtin_function(self, r) {
+        if builtins::builtin_function(self, r) {
             let key = Key::Named(self.atom("__proto__"));
             self.builtin_field_use(r, key, ChainAct::Load(dst, self.read_region()));
         }
@@ -634,6 +768,15 @@ impl Model {
                 };
                 self.add_tok(dst, p);
                 return;
+            }
+        }
+        if let TokKind::Obj(tm, _) = self.toks[t as usize] {
+            let error = matches!(
+                self.tmpls[tm as usize].kind,
+                TmplKind::BObj { what: "Error", .. }
+            );
+            if error && !self.err_proto_sabotage {
+                self.with_b(|m| builtins::error_kind_proto_values(m, dst));
             }
         }
         match builtins::chain_ns(self, t) {
@@ -674,7 +817,7 @@ impl Model {
     /// `plain_key` with receiver `origin` (rule PXRECV): `this` of the
     /// accessors it runs, the receiver passed to a Proxy on `t`'s chain.
     pub(crate) fn plain_key_from(&mut self, origin: Tok, t: Tok, act: ChainAct) {
-        if t == TOP || (self.is_marker(t) && !self.virt_protos.contains_key(&t)) {
+        if t == TOP {
             return;
         }
         let cp = self.cp(t);
@@ -711,7 +854,7 @@ impl Model {
     /// accessor, the visit waits for it (`add_accessor_atom`), as
     /// `plain_key`'s does.
     pub(crate) fn native_index_access(&mut self, t: Tok, elems: NodeId) {
-        if t == TOP || (self.is_marker(t) && !self.virt_protos.contains_key(&t)) {
+        if t == TOP {
             return;
         }
         // The [[Get]] of a hole reads the chain's data too (`plain_key`).
@@ -745,7 +888,6 @@ impl Model {
         if t == TOP || matches!(self.toks[t as usize], TokKind::BuiltinFn(_)) {
             return self.load_from(origin, t, Key::Named(a), dst);
         }
-        self.mark_use(t, crate::model::MARK_READ);
         self.add_prim(dst, prim::UNDEF);
         let f = self.field_r(t, a);
         self.edge(f, dst);
@@ -778,7 +920,6 @@ impl Model {
     /// `PERRY_FACTS_SABOTAGE=globget`: the sentinel keeps its own table.
     pub(crate) fn global_holder(&mut self, t: Tok) -> Tok {
         if t == TOP
-            || self.unit_mode
             || self.globget_sabotage
             || !matches!(self.toks[t as usize], TokKind::Builtin(BuiltinNs::Other))
         {
@@ -795,12 +936,12 @@ impl Model {
         // global object, which is also its receiver (`global_holder`).
         let (origin, t) = (self.global_holder(origin), self.global_holder(t));
         self.symbol_access(origin, t, key, act);
-        if !self.symbol_descriptors.is_empty() {
-            if let Key::Named(a) = key {
-                if !self.accessor_atoms.contains(&a) && self.overlaps_global_symbol(key) {
-                    self.add_accessor_atom(a);
-                }
-            }
+        if !self.symbol_descriptors.is_empty()
+            && let Key::Named(a) = key
+            && !self.accessor_atoms.contains(&a)
+            && self.overlaps_global_symbol(key)
+        {
+            self.add_accessor_atom(a);
         }
         // A computed key keeps its shape: a [[Get]]/[[Set]] of key P runs
         // only an accessor defined under P (ECMA-262 10.1.8.1 OrdinaryGet,
@@ -877,10 +1018,10 @@ impl Model {
     /// or a `JSON.parse` object (ECMA-262 25.5.1 ParseJSON /
     /// InternalizeJSONProperty: an ordinary object whose own properties are
     /// all CreateDataProperty-made, so enumerable; its arrays are `Arr`).
-    /// Not a marker, not another builtin-made object (`BObj`), not a
+    /// Not not another builtin-made object (`BObj`), not a
     /// generator's step closure (it stands for the generator object).
     pub(crate) fn enum_obj(&self, t: Tok) -> bool {
-        if t == TOP || self.is_marker(t) {
+        if t == TOP {
             return false;
         }
         match &self.toks[t as usize] {
@@ -1025,11 +1166,10 @@ impl Model {
 
     pub fn is_array_like(&self, t: Tok) -> bool {
         match self.toks[t as usize] {
-            TokKind::Obj(tm, _) => match self.tmpls[tm as usize].kind {
-                TmplKind::Arr { .. } | TmplKind::Args { .. } => true,
-                TmplKind::BObj { .. } => true,
-                _ => false,
-            },
+            TokKind::Obj(tm, _) => matches!(
+                self.tmpls[tm as usize].kind,
+                TmplKind::Arr { .. } | TmplKind::Args { .. } | TmplKind::BObj { .. }
+            ),
             _ => false,
         }
     }

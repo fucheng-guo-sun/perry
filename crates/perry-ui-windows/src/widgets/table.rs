@@ -51,9 +51,7 @@ enum CellContent {
 }
 
 struct TableEntry {
-    handle: i64,
     row_count: i64,
-    col_count: i64,
     render: Callback,
     on_select: Option<Callback>,
     on_sort: Option<Callback>,
@@ -126,12 +124,12 @@ fn render_cell(handle: i64, row: i64, col: i64) -> CellContent {
 fn detach_widget_cells(contents: impl IntoIterator<Item = CellContent>) {
     let parking = super::get_parking_hwnd();
     for content in contents {
-        if let CellContent::Widget(widget_handle) = content {
-            if let Some(child_hwnd) = super::get_hwnd_safe(widget_handle) {
-                unsafe {
-                    let _ = ShowWindow(child_hwnd, SW_HIDE);
-                    let _ = SetParent(child_hwnd, Some(parking));
-                }
+        if let CellContent::Widget(widget_handle) = content
+            && let Some(child_hwnd) = super::get_hwnd_safe(widget_handle)
+        {
+            unsafe {
+                let _ = ShowWindow(child_hwnd, SW_HIDE);
+                let _ = SetParent(child_hwnd, Some(parking));
             }
         }
     }
@@ -325,11 +323,11 @@ pub fn create(row_count: f64, col_count: f64, render: f64) -> i64 {
     unsafe {
         // INITCOMMONCONTROLSEX is required to load the common-controls
         // window class. Idempotent.
-        let mut iccex = INITCOMMONCONTROLSEX {
+        let iccex = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES,
         };
-        let _ = InitCommonControlsEx(&mut iccex);
+        let _ = InitCommonControlsEx(&iccex);
 
         let hinstance = GetModuleHandleW(None).unwrap();
         let hwnd = CreateWindowExW(
@@ -341,10 +339,10 @@ pub fn create(row_count: f64, col_count: f64, render: f64) -> i64 {
                     | WS_VISIBLE.0
                     | WS_TABSTOP.0
                     | WS_CLIPCHILDREN.0
-                    | LVS_REPORT as u32
-                    | LVS_OWNERDATA as u32
-                    | LVS_SHOWSELALWAYS as u32
-                    | LVS_SINGLESEL as u32,
+                    | LVS_REPORT
+                    | LVS_OWNERDATA
+                    | LVS_SHOWSELALWAYS
+                    | LVS_SINGLESEL,
             ),
             0,
             0,
@@ -411,9 +409,7 @@ pub fn create(row_count: f64, col_count: f64, render: f64) -> i64 {
             t.borrow_mut().insert(
                 table_handle,
                 TableEntry {
-                    handle: table_handle,
                     row_count,
-                    col_count,
                     render,
                     on_select: None,
                     on_sort: None,
@@ -536,9 +532,9 @@ pub fn set_allows_multiple_selection(handle: i64, allow: bool) {
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
             let new_style = if allow {
-                style & !(LVS_SINGLESEL as u32)
+                style & !LVS_SINGLESEL
             } else {
-                style | LVS_SINGLESEL as u32
+                style | LVS_SINGLESEL
             };
             SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
         }
@@ -677,9 +673,7 @@ pub fn handle_dispinfo(handle: i64, lparam: LPARAM) {
     let copy_len = wide.len().min(cap.saturating_sub(1));
     unsafe {
         let dst = std::slice::from_raw_parts_mut(info.item.psz_text, cap);
-        for i in 0..copy_len {
-            dst[i] = wide[i];
-        }
+        dst[..copy_len].copy_from_slice(&wide[..copy_len]);
         dst[copy_len] = 0;
     }
 }
@@ -778,9 +772,7 @@ mod tests {
             tables.borrow_mut().insert(
                 handle,
                 TableEntry {
-                    handle,
                     row_count: 1,
-                    col_count: 2,
                     render: Callback::new(0.0),
                     on_select: None,
                     on_sort: None,

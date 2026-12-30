@@ -1,6 +1,8 @@
 //! Named property reads, stores and updates (`o.k`).
 
 use crate::r#gen::{Fx, Gen, ReadSite};
+use crate::gen_expr::properties::stores::PhasedOwner;
+use crate::gen_expr::properties::stores::StoreParts;
 use crate::model::*;
 use perry_hir::Expr;
 
@@ -27,10 +29,7 @@ impl<'a> Gen<'a> {
             return None;
         }
         let mi = fx.module;
-        let e = match self.ns_member(mi, inner, p, false) {
-            Some(e) => e,
-            None => self.expr(fx, inner),
-        };
+        let e = self.expr(fx, inner);
         let pa = self.member_atom(inner, p);
         self.read_sites.push(ReadSite {
             global_get: false,
@@ -85,10 +84,7 @@ impl<'a> Gen<'a> {
                     self.m.cons(e, Cons::ProtoKey { key: a, dst });
                     return dst;
                 }
-                let o = match self.ns_member(mi, object, property, false) {
-                    Some(o) => o,
-                    None => self.expr(fx, object),
-                };
+                let o = self.expr(fx, object);
                 let a = self.member_atom(object, property);
                 if !component {
                     self.read_sites.push(ReadSite {
@@ -179,12 +175,17 @@ impl<'a> Gen<'a> {
                     fx,
                     e,
                     object,
-                    o,
-                    Key::Named(a),
-                    v,
-                    format!(".{property}="),
-                    owner,
-                    None,
+                    StoreParts {
+                        recv: o,
+                        key: Key::Named(a),
+                        src: v,
+                        desc: format!(".{property}="),
+                    },
+                    PhasedOwner {
+                        owner,
+                        key_value: None,
+                        run_own: self.run_own(fx, object),
+                    },
                 );
                 v
             }
@@ -229,12 +230,17 @@ impl<'a> Gen<'a> {
                     fx,
                     e,
                     object,
-                    o,
-                    Key::Named(a),
-                    nv2,
-                    format!(".{property}++"),
-                    owner,
-                    None,
+                    StoreParts {
+                        recv: o,
+                        key: Key::Named(a),
+                        src: nv2,
+                        desc: format!(".{property}++"),
+                    },
+                    PhasedOwner {
+                        owner,
+                        key_value: None,
+                        run_own: self.run_own(fx, object),
+                    },
                 );
                 nv2
             }

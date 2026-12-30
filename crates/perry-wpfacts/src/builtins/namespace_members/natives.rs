@@ -21,7 +21,7 @@ pub(crate) fn namespace_owns(m: &Model, t: Tok, a: Atom) -> bool {
     let TokKind::Builtin(ns) = m.toks[t as usize] else {
         return false;
     };
-    if m.unit_mode || global_object(m, t) {
+    if global_object(m, t) {
         return false;
     }
     let name = m.atoms[a as usize].as_str();
@@ -85,9 +85,6 @@ pub(crate) fn namespace_native(m: &Model, t: Tok, ns: BuiltinNs, name: &str) -> 
 /// (`loads::ns_load`). A unit sees no other unit's writes
 /// (`declared_global_load` tracks none in unit mode): never there.
 pub(crate) fn declared_present(m: &Model, t: Tok, a: Atom) -> bool {
-    if m.unit_mode {
-        return false;
-    }
     let n = m.atoms[a as usize].as_str();
     match m.toks[t as usize] {
         TokKind::Builtin(BuiltinNs::Other) => ns_by_name(n).is_some(),
@@ -167,9 +164,6 @@ pub(crate) fn native_namespace_call(
     call: CallId,
     this_tok: Option<Tok>,
 ) -> bool {
-    if m.unit_mode {
-        return false;
-    }
     let Some((ns, name)) = m.native_coordinates(t).and_then(|c| c.namespace) else {
         return false;
     };
@@ -181,12 +175,12 @@ pub(crate) fn native_namespace_call(
         // (`from.call(C, ..)`) runs them once per value that reaches it
         // (`Cons::NativeThis`), as a method call does; a primitive is no
         // constructor (step 2 throws).
-        if let (None, ThisArg::Node(n)) = (this_tok, m.calls[call as usize].this.clone()) {
-            if constructs_this(m, t) {
-                m.diagnostic_callee(call, t);
-                m.cons(n, Cons::NativeThis { call, f: t });
-                return true;
-            }
+        if let (None, ThisArg::Node(n)) = (this_tok, m.calls[call as usize].this.clone())
+            && constructs_this(m, t)
+        {
+            m.diagnostic_callee(call, t);
+            m.cons(n, Cons::NativeThis { call, f: t });
+            return true;
         }
         m.diagnostic_callee(call, t);
         let prev = std::mem::replace(&mut m.cur_this, this_tok);
@@ -279,7 +273,7 @@ pub(crate) fn ns_pure_member(m: &Model, t: Tok, ns: BuiltinNs, a: Atom) -> bool 
 /// `LockHolder`): the runtime admits every replacement, so the caller adds
 /// that no unknown or interpreted code runs. Whole-program solves only.
 pub(crate) fn ns_native(m: &Model, t: Tok, ns: BuiltinNs, a: Atom, call: bool) -> bool {
-    if m.unit_mode || members::is_host(ns) {
+    if members::is_host(ns) {
         return false;
     }
     let name = &m.atoms[a as usize];

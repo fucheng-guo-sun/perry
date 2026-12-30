@@ -203,10 +203,10 @@ thread_local! {
 
 fn source_walk_enabled() -> bool {
     #[cfg(test)]
-    if SOURCE_WALK_OFF.with(|c| c.get()) {
-        return false;
-    }
-    true
+    let off = SOURCE_WALK_OFF.with(|c| c.get());
+    #[cfg(not(test))]
+    let off = false;
+    !off
 }
 
 /// The most body source bytes the general rewrite duplicates. Each arm lowers
@@ -244,8 +244,8 @@ fn source_for_of(
     if !source_walk_enabled() || has_own_route(stmt.right.as_ref()) {
         return Ok(None);
     }
-    // A source annotated Map or Set has one loop of its own, whatever the
-    // value turns out to be (`collection_walk`).
+    // A source annotated Map or Set is no array: its loop is the
+    // IteratorRecord's alone, which steps the collection itself.
     let annotated = super::resolve_for_of_iterable_type(ctx, &stmt.right);
     if ["Map", "Set"]
         .iter()
@@ -402,11 +402,11 @@ fn source_for_of(
             });
         }
         let mut fallback = stmt.clone();
-        fallback.right = Box::new(ast::Expr::Ident(ast::Ident::new(
+        *fallback.right = ast::Expr::Ident(ast::Ident::new(
             protocol_source.as_str().into(),
             DUMMY_SP,
             Default::default(),
-        )));
+        ));
         protocol.extend(lower_fallback(ctx, &fallback)?);
 
         // The IteratorRecord's own array-mode proof: an ordinary array whose
@@ -649,7 +649,7 @@ fn literal_for_of(
         // The IteratorRecord loop over the same values, for a program that
         // may have patched iteration.
         let mut fallback = stmt.clone();
-        fallback.right = Box::new(ast::Expr::Array(ast::ArrayLit {
+        *fallback.right = ast::Expr::Array(ast::ArrayLit {
             span: lit.span,
             elems: temps
                 .iter()
@@ -664,7 +664,7 @@ fn literal_for_of(
                     })
                 })
                 .collect(),
-        }));
+        });
         let protocol = lower_fallback(ctx, &fallback)?;
 
         out.push(Stmt::If {

@@ -455,11 +455,11 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
 
     // Check if this is actually a Set (type unknown at compile time)
     if !src.is_null() && crate::set::is_registered_set(src as usize) {
-        return crate::set::js_set_to_array(src as *const crate::set::SetHeader);
+        return crate::collection_hook_slots::js_set_to_array(src as *const crate::set::SetHeader);
     }
     // Check if this is a Map (for Array.from(map) → array of [key, value] pairs)
     if !src.is_null() && crate::map::is_registered_map(src as usize) {
-        return crate::map::js_map_entries(src as *const crate::map::MapHeader);
+        return crate::collection_hook_slots::js_map_entries(src as *const crate::map::MapHeader);
     }
 
     // `Array.from({length: N, 0: ..., 1: ...})` (array-like object) per
@@ -591,8 +591,7 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
         let array =
             crate::value::js_nanbox_get_pointer(result_h.get_nanbox_f64()) as *mut ArrayHeader;
         if len > 0 {
-            let src_elements =
-                crate::array::array_elements_ptr(src as *const ArrayHeader) as *const f64;
+            let src_elements = crate::array::array_elements_ptr(src) as *const f64;
             let dst_elements =
                 crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut f64;
             // GC_STORE_AUDIT(BARRIERED): clone bulk copy is followed by exact layout/barrier rebuild.
@@ -622,11 +621,15 @@ pub extern "C" fn js_array_entries(arr: *const ArrayHeader) -> *mut ArrayHeader 
         // reinterpreting its buffer as an Array (#321 effect Context/Layer).
         match receiver_gc_type(arr) {
             t if t == crate::gc::GC_TYPE_MAP => {
-                return crate::map::js_map_entries(arr as *const crate::map::MapHeader);
+                return crate::collection_hook_slots::js_map_entries(
+                    arr as *const crate::map::MapHeader,
+                );
             }
             t if t == crate::gc::GC_TYPE_SET => {
                 // Set entries yield `[value, value]` pairs in JS.
-                let values = crate::set::js_set_to_array(arr as *const crate::set::SetHeader);
+                let values = crate::collection_hook_slots::js_set_to_array(
+                    arr as *const crate::set::SetHeader,
+                );
                 let len = (*values).length;
                 let array = js_array_alloc(len);
                 (*array).length = len;
@@ -650,8 +653,7 @@ pub extern "C" fn js_array_entries(arr: *const ArrayHeader) -> *mut ArrayHeader 
         let array = js_array_alloc(len);
         (*array).length = len;
         clear_array_numeric_layout(array);
-        let src_elements =
-            crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
+        let src_elements = crate::array::array_elements_ptr(arr) as *const f64;
         let dst_elements =
             crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut f64;
         for i in 0..len as usize {
@@ -691,7 +693,9 @@ pub extern "C" fn js_array_keys(arr: *const ArrayHeader) -> *mut ArrayHeader {
             }
             t if t == crate::gc::GC_TYPE_SET => {
                 // Set `.keys()` is an alias for `.values()`.
-                return crate::set::js_set_to_array(arr as *const crate::set::SetHeader);
+                return crate::collection_hook_slots::js_set_to_array(
+                    arr as *const crate::set::SetHeader,
+                );
             }
             _ => {}
         }
@@ -725,7 +729,9 @@ pub extern "C" fn js_array_values(arr: *const ArrayHeader) -> *mut ArrayHeader {
                 return crate::map::js_map_values(arr as *const crate::map::MapHeader);
             }
             t if t == crate::gc::GC_TYPE_SET => {
-                return crate::set::js_set_to_array(arr as *const crate::set::SetHeader);
+                return crate::collection_hook_slots::js_set_to_array(
+                    arr as *const crate::set::SetHeader,
+                );
             }
             _ => {}
         }
@@ -740,8 +746,7 @@ pub extern "C" fn js_array_values(arr: *const ArrayHeader) -> *mut ArrayHeader {
         let array =
             crate::value::js_nanbox_get_pointer(result_h.get_nanbox_f64()) as *mut ArrayHeader;
         if len > 0 {
-            let src_elements =
-                crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
+            let src_elements = crate::array::array_elements_ptr(arr) as *const f64;
             let dst_elements =
                 crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut f64;
             // GC_STORE_AUDIT(BARRIERED): values bulk copy is followed by layout/barrier rebuild.

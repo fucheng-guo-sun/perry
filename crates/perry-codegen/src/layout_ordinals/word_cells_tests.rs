@@ -1,5 +1,6 @@
 use super::*;
 use crate::codegen::BirthProto;
+use crate::stubs::SeedImage;
 use std::sync::Arc;
 
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
@@ -89,11 +90,13 @@ fn seed_ir(plan: &ProgramLayoutOrdinals) -> String {
         plan,
         true,
         Some(TRIPLE),
-        true,
-        None,
-        &[],
-        None,
-        Default::default(),
+        SeedImage {
+            permanent_image: true,
+            layouts: None,
+            desc_rows: &[],
+            seed_image: None,
+            row_colours: Default::default(),
+        },
     )
 }
 
@@ -128,7 +131,7 @@ fn the_default_mode_spells_immediates_and_no_cell() {
 #[test]
 fn a_coff_debug_unit_keeps_the_immediate() {
     const COFF: &str = "x86_64-pc-windows-msvc";
-    let debug = |triple| super::super::build_names_words_by_cell(true, Some("0"), triple);
+    let debug = |triple| super::super::build_names_words_by_cell(true, true, triple);
     assert!(debug(TRIPLE));
     assert!(debug("arm64-apple-macosx15.0.0"));
     let plan = plan(0, debug(COFF));
@@ -267,7 +270,7 @@ fn the_fix_function_exists_only_with_cells() {
 /// them, and the list of word fields with them.
 #[test]
 fn a_workers_word_field_keeps_its_global_through_the_merge() {
-    let mut names = crate::codegen::callable_reloc::Relocations::new("m", 5, 0, 0);
+    let mut names = crate::codegen::callable_reloc::Relocations::new("m", 5, 0);
     let mut symbols = Default::default();
     names.add_site("candidate__1", &mut symbols);
     names.symbols = symbols;
@@ -312,6 +315,8 @@ fn changed(
     crate::read_log::changed_read(reads, &opts, &Default::default())
 }
 
+type Site<'a> = &'a dyn Fn(&mut LlBlock);
+
 #[test]
 fn a_moved_word_is_another_answer_only_where_its_number_is_used() {
     use crate::read_log::Query;
@@ -348,7 +353,7 @@ fn a_moved_word_is_another_answer_only_where_its_number_is_used() {
         let (first, count) = family_block();
         blk.sub(I32, &first.to_string(), &count.to_string());
     };
-    let uses: [(&dyn Fn(&mut LlBlock), Query); 2] = [(&phi, cell()), (&bounds, Query::FamilyBlock)];
+    let uses: [(Site<'_>, Query); 2] = [(&phi, cell()), (&bounds, Query::FamilyBlock)];
     for (site, query) in uses {
         let (mut reads, ir) = told(&plan(0, true), site);
         assert_eq!(changed(&reads, plan(0, true)), None);

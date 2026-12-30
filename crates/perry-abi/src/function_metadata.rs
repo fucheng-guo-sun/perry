@@ -132,17 +132,18 @@ mod tests {
     #[test]
     fn identity_follows_every_licensed_optional_tail() {
         static OWNER: FunctionMetadataOwner = FunctionMetadataOwner::native();
-        for source_tail in [0, 8, 16] {
+        for (source_tail, framed) in [(0, false), (8, false), (8, true)] {
             for name in [false, true] {
                 for constructor in [false, true] {
                     for call in [false, true] {
                         let mut storage = [0u64; 24];
-                        let mut info = unsafe { JsFunctionInfo::from_code(1 as *const u8, 0) }
-                            .with_flags(FN_HAS_METADATA);
+                        let mut info =
+                            unsafe { JsFunctionInfo::from_code(core::ptr::dangling::<u8>(), 0) }
+                                .with_flags(FN_HAS_METADATA);
                         if source_tail != 0 {
                             info.flags |= crate::FN_HAS_SOURCE;
-                            info.versioned_code = 1 as *const u8;
-                            if source_tail == 16 {
+                            info.versioned_code = core::ptr::dangling::<u8>();
+                            if framed {
                                 info.flags |= crate::FN_SOURCE_BLOCKS;
                             }
                         }
@@ -209,14 +210,14 @@ mod tests {
         );
         static OWNER: FunctionMetadataOwner = FunctionMetadataOwner::native();
         let mut native = NativeFunctionInfo::new(
-            unsafe { JsFunctionInfo::from_code(1 as *const u8, 0) },
+            unsafe { JsFunctionInfo::from_code(core::ptr::dangling::<u8>(), 0) },
             &OWNER,
         );
         assert_eq!(native.info.metadata_identity().unwrap().ordinal, 0);
         native.identity.ordinal = 1;
         assert!(native.info.metadata_identity().is_none());
         assert!(
-            unsafe { JsFunctionInfo::from_code(1 as *const u8, 0) }
+            unsafe { JsFunctionInfo::from_code(core::ptr::dangling::<u8>(), 0) }
                 .metadata_identity()
                 .is_none()
         );

@@ -35,8 +35,10 @@
 pub(crate) mod for_in_live;
 pub(crate) mod for_in_slot;
 
+use crate::expr::NumberKeyFallback;
+use crate::expr::NumberKeySelected;
 use anyhow::{Result, bail};
-use perry_hir::{Expr, ObjectPart};
+use perry_hir::Expr;
 
 use crate::lower_conditional::lower_logical;
 use crate::nanbox::{TAG_UNDEFINED, double_literal};
@@ -207,10 +209,12 @@ fn guarded_map_number_key_delete(ctx: &mut FnCtx<'_>, map_handle: &str, key_box:
         "MapDelete",
         "collection_number_key.map_delete",
         &key_raw,
-        "map",
-        "number_key_helper",
-        "js_map_delete_number_key",
-        "key",
+        NumberKeySelected {
+            receiver_kind: "map",
+            fact_suffix: "number_key_helper",
+            helper: "js_map_delete_number_key",
+            key_label: "key",
+        },
     );
     let after_fast = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -228,11 +232,13 @@ fn guarded_map_number_key_delete(ctx: &mut FnCtx<'_>, map_handle: &str, key_box:
         "MapDelete",
         "collection_number_key.map_delete_generic",
         key_box,
-        "map",
-        "number_key_helper",
-        "js_map_delete",
-        "runtime_key_guard_failed",
-        "key",
+        NumberKeyFallback {
+            receiver_kind: "map",
+            fact_suffix: "number_key_helper",
+            helper: "js_map_delete",
+            reason: "runtime_key_guard_failed",
+            key_label: "key",
+        },
     );
     let after_fallback = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -728,7 +734,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
                 // bound is read from this slot (`let __n`), not their length.
                 let in_place = ctx.for_in_keys_locals.values().any(|r| r == obj_id);
                 let len = if in_place {
-                    let s = match ctx.for_in.lens.get(obj_id) {
+                    match ctx.for_in.lens.get(obj_id) {
                         Some(s) => s.clone(),
                         None => {
                             let s = ctx.func.alloca_entry(I64);
@@ -736,8 +742,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
                             ctx.for_in.lens.insert(*obj_id, s.clone());
                             s
                         }
-                    };
-                    s
+                    }
                 } else {
                     "null".to_string()
                 };
@@ -1108,107 +1113,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
             })
         }
 
-        // -------- ObjectSpread literal --------
-        Expr::ObjectSpread { parts } => {
-            // A leading spread births its result directly. Otherwise the
-            // source-ordered prefix is built before the spread expression is
-            // evaluated. The fresh accumulator cannot escape during building.
-            let initial = if matches!(parts.first(), Some(ObjectPart::Spread(_))) {
-                double_literal(f64::from_bits(TAG_UNDEFINED))
-            } else {
-                let count = parts
-                    .iter()
-                    .filter(|part| part.defines_key())
-                    .count()
-                    .to_string();
-                let handle = ctx
-                    .block()
-                    .call(I64, "js_object_alloc_plain", &[(I32, &count)]);
-                nanbox_pointer_inline(ctx.block(), &handle)
-            };
-            rooting::with_rooted_accumulator(
-                ctx,
-                Repr::Boxed,
-                &initial,
-                true,
-                |ctx, acc| {
-                    for (index, part) in parts.iter().enumerate() {
-                        match part {
-                            ObjectPart::Define(key, value_expr) => {
-                                let value = lower_expr(ctx, value_expr)?;
-                                let key_idx = ctx.strings.intern(key);
-                                let global =
-                                    format!("@{}", ctx.strings.entry(key_idx).handle_global);
-                                let key_box = ctx.block().load(DOUBLE, &global);
-                                acc.call(
-                                    ctx,
-                                    DOUBLE,
-                                    "js_object_literal_define",
-                                    &[Arg::Plain(DOUBLE, &key_box), Arg::Plain(DOUBLE, &value)],
-                                );
-                            }
-                            ObjectPart::Computed {
-                                key,
-                                value: value_expr,
-                            } => {
-                                // `[key]: value`: the key, its ONE ToPropertyKey
-                                // (a user `toString` / `Symbol.toPrimitive` runs
-                                // here, before the value), the value, then the
-                                // definition on the path static keys take. The
-                                // property key (a string or a symbol) is rooted
-                                // across the value's lowering.
-                                let key_value = lower_expr(ctx, key)?;
-                                let property_key = ctx.block().call(
-                                    DOUBLE,
-                                    "js_object_literal_to_property_key",
-                                    &[(DOUBLE, &key_value)],
-                                );
-                                rooting::with_rooted_accumulator(
-                                    ctx,
-                                    Repr::Boxed,
-                                    &property_key,
-                                    true,
-                                    |ctx, pk| {
-                                        let value = lower_expr(ctx, value_expr)?;
-                                        acc.call(
-                                            ctx,
-                                            DOUBLE,
-                                            "js_object_literal_define",
-                                            &[pk.as_arg(), Arg::Plain(DOUBLE, &value)],
-                                        );
-                                        Ok(())
-                                    },
-                                    |_ctx, _| Ok(()),
-                                )?;
-                            }
-                            ObjectPart::Spread(value_expr) => {
-                                let value = lower_expr(ctx, value_expr)?;
-                                // The helper returns the current (possibly new or
-                                // evacuated) accumulator; publish it in the root.
-                                // It is born with room for the keys the literal
-                                // defines after this part, static or computed.
-                                let tail = parts[index + 1..]
-                                    .iter()
-                                    .filter(|part| part.defines_key())
-                                    .count()
-                                    .to_string();
-                                acc.advance(
-                                    ctx,
-                                    if index == 0 {
-                                        "js_object_spread_fresh_leading"
-                                    } else {
-                                        "js_object_spread_fresh"
-                                    },
-                                    &[Arg::Plain(DOUBLE, &value), Arg::Plain(I32, &tail)],
-                                );
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-                |_ctx, value| Ok(value.to_string()),
-            )
-        }
+        Expr::ObjectSpread { parts } => super::object_spread::lower_object_spread(ctx, parts),
 
         // -------- Object.assign(target, ...sources) --------
         // Per ECMAScript spec, Object.assign mutates `target` by copying each

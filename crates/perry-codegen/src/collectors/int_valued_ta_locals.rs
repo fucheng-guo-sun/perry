@@ -99,10 +99,7 @@ use crate::expr::ta_element_read::element_offset_of;
 /// disables the analysis (returns an empty set), reverting the affected locals
 /// to the f64 representation. Mirrors the sibling codegen fast-path env gates.
 pub fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_INT_VALUED_LOCALS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_INT_VALUED_LOCALS")
 }
 
 /// Integer typed-array element kinds whose value round-trips through a signed
@@ -221,10 +218,10 @@ fn constructed_kinds(
                 let class = w.and_then(|e| crate::codegen::module_global_runtime_type(e, false))?;
                 type_kind(&class)
             });
-        if let Some(Some(kind)) = constructions.next() {
-            if constructions.all(|k| k == Some(kind)) {
-                kinds.insert(*id, kind);
-            }
+        if let Some(Some(kind)) = constructions.next()
+            && constructions.all(|k| k == Some(kind))
+        {
+            kinds.insert(*id, kind);
         }
     }
     kinds
@@ -447,12 +444,9 @@ fn additive_write_admissible(
     types: &HashMap<u32, HirType>,
     ta_lens: &HashMap<u32, i64>,
     pool: &HashSet<u32>,
-    numeric_locals: &HashSet<u32>,
     not_bigint: &NotBigIntFacts,
 ) -> bool {
-    let admissible = |sub: &Expr| {
-        additive_write_admissible(sub, types, ta_lens, pool, numeric_locals, not_bigint)
-    };
+    let admissible = |sub: &Expr| additive_write_admissible(sub, types, ta_lens, pool, not_bigint);
     match e {
         Expr::Integer(n) => super::i32_locals::integer_literal_fits_i32(*n),
         Expr::LocalGet(id) => pool.contains(id),
@@ -478,8 +472,11 @@ fn additive_write_admissible(
         } => not_bigint.bitwise_result_is_number(e) || admissible(operand),
         Expr::MathImul(_, _) => true,
         Expr::Binary {
-            op, left, right, ..
-        } if matches!(op, BinaryOp::Add | BinaryOp::Sub) => admissible(left) && admissible(right),
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+            ..
+        } => admissible(left) && admissible(right),
         _ => false,
     }
 }
@@ -503,7 +500,6 @@ pub(super) fn write_establishes_number(
     types: &HashMap<u32, HirType>,
     ta_lens: &HashMap<u32, i64>,
     numberish: &HashSet<u32>,
-    numeric_locals: &HashSet<u32>,
 ) -> bool {
     match e {
         Expr::Integer(_) | Expr::Number(_) => true,
@@ -526,10 +522,13 @@ pub(super) fn write_establishes_number(
         }
         Expr::LocalGet(id) => numberish.contains(id),
         Expr::Binary {
-            op, left, right, ..
-        } if matches!(op, BinaryOp::Add | BinaryOp::Sub) => {
-            write_establishes_number(left, types, ta_lens, numberish, numeric_locals)
-                && write_establishes_number(right, types, ta_lens, numberish, numeric_locals)
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+            ..
+        } => {
+            write_establishes_number(left, types, ta_lens, numberish)
+                && write_establishes_number(right, types, ta_lens, numberish)
         }
         _ => false,
     }
@@ -543,8 +542,11 @@ fn additive_spine_locals_numberish(e: &Expr, numberish: &HashSet<u32>) -> bool {
     match e {
         Expr::LocalGet(id) => numberish.contains(id),
         Expr::Binary {
-            op, left, right, ..
-        } if matches!(op, BinaryOp::Add | BinaryOp::Sub) => {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+            ..
+        } => {
             additive_spine_locals_numberish(left, numberish)
                 && additive_spine_locals_numberish(right, numberish)
         }
@@ -774,7 +776,7 @@ fn additive_flow_expr_write(
     {
         invalid.insert(target);
     }
-    if write_establishes_number(rhs, types, ta_lens, numberish, numeric_locals) {
+    if write_establishes_number(rhs, types, ta_lens, numberish) {
         numberish.insert(target);
     } else {
         numberish.remove(&target);
@@ -813,20 +815,34 @@ fn additive_flow_expr(
     }
 }
 
+/// What is known of the typed arrays and numbers of a body.
+pub struct IntTaInputs<'a> {
+    pub extra_ta_lens: &'a HashMap<u32, i64>,
+    pub guarded_number_arrays: &'a HashSet<u32>,
+    pub numeric_store_keys: &'a dyn crate::read_log::AskedIds,
+    /// What proves a typed-array receiver ([`Proofs`]).
+    pub spec_ta_params: &'a HashSet<u32>,
+    pub module_global_proven_types: &'a HashMap<u32, HirType>,
+    pub written_elsewhere: &'a HashSet<u32>,
+    pub ta_site_kinds: &'a std::collections::BTreeMap<u32, u8>,
+    /// #10418: which bitwise writes are Numbers rather than possible BigInts.
+    pub not_bigint: &'a NotBigIntFacts,
+}
+
 pub fn collect_int_valued_ta_locals(
     stmts: &[Stmt],
     params: &[Param],
     binding_types: &HashMap<u32, HirType>,
-    extra_ta_lens: &HashMap<u32, i64>,
-    guarded_number_arrays: &HashSet<u32>,
-    numeric_store_keys: &dyn crate::read_log::AskedIds,
-    // What proves a typed-array receiver ([`Proofs`]).
-    spec_ta_params: &HashSet<u32>,
-    module_global_proven_types: &HashMap<u32, HirType>,
-    written_elsewhere: &HashSet<u32>,
-    ta_site_kinds: &std::collections::BTreeMap<u32, u8>,
-    // #10418: which bitwise writes are Numbers rather than possible BigInts.
-    not_bigint: &NotBigIntFacts,
+    IntTaInputs {
+        extra_ta_lens,
+        guarded_number_arrays,
+        numeric_store_keys,
+        spec_ta_params,
+        module_global_proven_types,
+        written_elsewhere,
+        ta_site_kinds,
+        not_bigint,
+    }: IntTaInputs<'_>,
 ) -> HashSet<u32> {
     // Declared-type map (params + let bindings), used to classify typed-array
     // receivers. Params are included so `lr: Int32Array` resolves.
@@ -912,14 +928,7 @@ pub fn collect_int_valued_ta_locals(
                 write_is_i32_number_safe(w, &types, proofs, &numeric_locals, &snapshot, not_bigint)
                     || ((!in_loop || loop_reseeded.contains(id))
                         && !additive_invalid.contains(id)
-                        && additive_write_admissible(
-                            w,
-                            &types,
-                            &ta_lens,
-                            &snapshot,
-                            &numeric_locals,
-                            not_bigint,
-                        ))
+                        && additive_write_admissible(w, &types, &ta_lens, &snapshot, not_bigint))
             })
         });
         if pool.len() == before {
@@ -1000,14 +1009,7 @@ pub fn collect_int_valued_ta_locals(
                         not_bigint,
                     ) || (!in_loop
                         && !additive_invalid.contains(id)
-                        && additive_write_admissible(
-                            w,
-                            &types,
-                            &ta_lens,
-                            &snapshot,
-                            &numeric_locals,
-                            not_bigint,
-                        ))
+                        && additive_write_admissible(w, &types, &ta_lens, &snapshot, not_bigint))
                 })
             });
             changed = candidates.len() != before;
@@ -1177,8 +1179,8 @@ fn collect_facts<'a>(
 /// The motivating shape is bcryptjs `_encipher`, this module's own subject:
 /// `n = S[l >>> 24]` re-seeds every round, followed by at most two `+=` before
 /// a bitwise write, so `|n| < 2^33`.
-fn collect_loop_reseeded_locals<'a>(
-    stmts: &'a [Stmt],
+fn collect_loop_reseeded_locals(
+    stmts: &[Stmt],
     types: &HashMap<u32, HirType>,
     proofs: &Proofs<'_>,
     inside_loop: bool,
@@ -1186,12 +1188,11 @@ fn collect_loop_reseeded_locals<'a>(
 ) {
     for stmt in stmts {
         // Only a TOP-LEVEL `x = <rhs>` in a loop body counts as a re-seed.
-        if inside_loop {
-            if let Stmt::Expr(Expr::LocalSet(id, rhs)) = stmt {
-                if write_is_i32_producing_safe(rhs, types, proofs, &HashSet::new()) {
-                    out.insert(*id);
-                }
-            }
+        if inside_loop
+            && let Stmt::Expr(Expr::LocalSet(id, rhs)) = stmt
+            && write_is_i32_producing_safe(rhs, types, proofs, &HashSet::new())
+        {
+            out.insert(*id);
         }
         match stmt {
             Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
@@ -1327,10 +1328,8 @@ fn collect_closure_refs_stmt(s: &Stmt, out: &mut HashSet<u32>) {
             }
         }
         Stmt::Expr(e) | Stmt::Throw(e) => collect_closure_refs(e, out),
-        Stmt::Return(opt, _) => {
-            if let Some(e) = opt {
-                collect_closure_refs(e, out);
-            }
+        Stmt::Return(Some(e), _) => {
+            collect_closure_refs(e, out);
         }
         Stmt::If {
             condition,
@@ -1438,24 +1437,23 @@ fn observe_stmts(
 ) {
     for s in stmts {
         match s {
-            Stmt::Let { id, init, .. } => {
-                if let Some(e) = init {
-                    // Same additive blessing as the `LocalSet` arm — a
-                    // candidate's Let-init may be an admissible additive tree.
-                    if cands.contains(id)
-                        && additive_write_admissible(
-                            e,
-                            types,
-                            additive.ta_lens,
-                            additive.pool,
-                            additive.numeric_locals,
-                            additive.not_bigint,
-                        )
-                    {
-                        observe_additive_rhs(e, cands, types, additive, exact_i32, disq);
-                    } else {
-                        observe(e, false, cands, types, additive, exact_i32, disq);
-                    }
+            Stmt::Let {
+                id, init: Some(e), ..
+            } => {
+                // Same additive blessing as the `LocalSet` arm — a
+                // candidate's Let-init may be an admissible additive tree.
+                if cands.contains(id)
+                    && additive_write_admissible(
+                        e,
+                        types,
+                        additive.ta_lens,
+                        additive.pool,
+                        additive.not_bigint,
+                    )
+                {
+                    observe_additive_rhs(e, cands, types, additive, exact_i32, disq);
+                } else {
+                    observe(e, false, cands, types, additive, exact_i32, disq);
                 }
             }
             Stmt::Expr(e) => {
@@ -1466,26 +1464,22 @@ fn observe_stmts(
                 // not establish this fact: break/continue/throw could bypass
                 // them.  The precomputed set guarantees every write after
                 // the seed is exact, so the fact cannot subsequently be lost.
-                if root_body {
-                    if let Expr::LocalSet(id, value) = e {
-                        if additive.exact_after_root_normalization.contains(id)
-                            && write_establishes_exact_i32(
-                                value,
-                                types,
-                                additive.ta_lens,
-                                additive.numeric_locals,
-                            )
-                        {
-                            exact_i32.insert(*id);
-                        }
-                    }
+                if root_body
+                    && let Expr::LocalSet(id, value) = e
+                    && additive.exact_after_root_normalization.contains(id)
+                    && write_establishes_exact_i32(
+                        value,
+                        types,
+                        additive.ta_lens,
+                        additive.numeric_locals,
+                    )
+                {
+                    exact_i32.insert(*id);
                 }
             }
             Stmt::Throw(e) => observe(e, false, cands, types, additive, exact_i32, disq),
-            Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    observe(e, false, cands, types, additive, exact_i32, disq);
-                }
+            Stmt::Return(Some(e), _) => {
+                observe(e, false, cands, types, additive, exact_i32, disq);
             }
             Stmt::If {
                 condition,
@@ -1646,7 +1640,6 @@ fn observe(
                     types,
                     additive.ta_lens,
                     additive.pool,
-                    additive.numeric_locals,
                     additive.not_bigint,
                 )
             {
@@ -1776,8 +1769,11 @@ fn observe_additive_rhs(
         // — no constraint either way).
         Expr::LocalGet(_) | Expr::Integer(_) | Expr::Number(_) => {}
         Expr::Binary {
-            op, left, right, ..
-        } if matches!(op, BinaryOp::Add | BinaryOp::Sub) => {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+            ..
+        } => {
             observe_additive_rhs(left, cands, types, additive, exact_i32, disq);
             observe_additive_rhs(right, cands, types, additive, exact_i32, disq);
         }

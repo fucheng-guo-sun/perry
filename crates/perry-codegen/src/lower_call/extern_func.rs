@@ -2,6 +2,8 @@
 //! tables, V8 fallback bridges, and generic `perry_fn_<src>__<name>` calls.
 
 use super::builtin_table_gate::callee_is_from_perry_module;
+use crate::expr::record_value::ValueRecord;
+use crate::native_value::rep::BufferViewShape;
 use anyhow::{Result, anyhow};
 use perry_api_manifest::{
     NativeAbiType, NativeHandleAbi, NativeHandleOwnership, NativeHandleThreadAffinity, NativePodAbi,
@@ -18,7 +20,7 @@ use crate::native_value::{
     llvm_type_for_native_rep, materialize_js_value, materialize_native_handle_to_js_value,
     materialize_promise_boundary_to_js_value, record_runtime_native_handle_box_transition,
 };
-use crate::type_analysis::{is_array_expr, is_string_expr};
+use crate::type_analysis::{is_array_expr, is_array_type, is_string_expr};
 use crate::types::{DOUBLE, F32, I1, I8, I16, I32, I64, PTR, VOID};
 
 use super::{
@@ -28,6 +30,41 @@ use super::{
 
 mod pod_params;
 pub(super) use pod_params::{lower_manifest_pod_param, lower_manifest_pod_view_param};
+
+/// The heap value a parameter of a declared native function takes as a pointer.
+#[derive(Clone, Copy, PartialEq)]
+enum PointerForm {
+    Text,
+    Array,
+}
+
+/// The type the declaration gives the argument at `idx`.
+fn declared_type(params: &[HirType], idx: usize) -> Option<&HirType> {
+    match params.last() {
+        Some(HirType::Generic { base, type_args })
+            if base == perry_hir::types::REST_PARAMETER && idx + 1 >= params.len() =>
+        {
+            type_args.first()
+        }
+        _ => params.get(idx),
+    }
+}
+
+/// What a parameter declared as `ty` takes, also when it may be left out.
+fn declared_form(ty: &HirType) -> Option<PointerForm> {
+    match ty {
+        HirType::String | HirType::StringLiteral(_) => Some(PointerForm::Text),
+        HirType::Union(members) => {
+            let mut present = members
+                .iter()
+                .filter(|m| !matches!(m, HirType::Void | HirType::Null))
+                .map(declared_form);
+            let form = present.next()??;
+            present.all(|other| other == Some(form)).then_some(form)
+        }
+        _ => is_array_type(ty).then_some(PointerForm::Array),
+    }
+}
 
 fn record_native_abi_param(
     ctx: &mut FnCtx<'_>,
@@ -84,16 +121,18 @@ fn materialize_checked_integer_return(
         None,
         "native_library.checked_integer_return",
         &lowered,
-        None,
-        None,
-        Some(MaterializationReason::ReturnAbi),
-        false,
-        false,
-        vec![
-            format!("descriptor={}", descriptor.canonical_kind()),
-            format!("guard={helper}"),
-            "requirement=exact_js_safe_integer".to_string(),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: Some(MaterializationReason::ReturnAbi),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("descriptor={}", descriptor.canonical_kind()),
+                format!("guard={helper}"),
+                "requirement=exact_js_safe_integer".to_string(),
+            ],
+        },
     );
     value
 }
@@ -175,13 +214,15 @@ pub(super) fn lower_buffer_and_len_param(
     let ptr_value = LoweredValue::buffer_view(
         data_ptr.clone(),
         byte_len.clone(),
-        BufferElem::U8,
-        1,
-        BufferIndexUnit::Byte,
-        None,
-        0,
-        BoundsState::Unknown,
-        AliasState::Unknown,
+        BufferViewShape {
+            elem: BufferElem::U8,
+            element_width_bytes: 1,
+            index_unit: BufferIndexUnit::Byte,
+            view_byte_offset: None,
+            length_offset_from_data: 0,
+            bounds: BoundsState::Unknown,
+            alias: AliasState::Unknown,
+        },
     );
     record_native_abi_param(
         ctx,
@@ -236,12 +277,21 @@ fn handle_debug_name_global(ctx: &mut FnCtx<'_>, handle: &NativeHandleAbi) -> (S
     )
 }
 
+/// An argument's place in the call and in the ABI.
+#[derive(Clone, Copy)]
+pub(crate) struct ArgIndex {
+    pub(crate) js_argument_index: usize,
+    pub(crate) abi_slot_index: usize,
+}
+
 fn lower_native_handle_param(
     ctx: &mut FnCtx<'_>,
     descriptor: &NativeAbiType,
     handle: &NativeHandleAbi,
-    js_argument_index: usize,
-    abi_slot_index: usize,
+    ArgIndex {
+        js_argument_index,
+        abi_slot_index,
+    }: ArgIndex,
     val: &str,
     lowered: &mut Vec<String>,
     arg_types: &mut Vec<crate::types::LlvmType>,
@@ -348,8 +398,10 @@ fn flat_string_argument(ctx: &mut FnCtx<'_>, val: &str) -> String {
 pub(super) fn lower_manifest_param(
     ctx: &mut FnCtx<'_>,
     descriptor: &NativeAbiType,
-    js_argument_index: usize,
-    abi_slot_index: usize,
+    ArgIndex {
+        js_argument_index,
+        abi_slot_index,
+    }: ArgIndex,
     val: &str,
     coerced_ptr: Option<&str>,
     lowered: &mut Vec<String>,
@@ -693,8 +745,10 @@ pub(super) fn lower_manifest_param(
                 ctx,
                 descriptor,
                 handle,
-                js_argument_index,
-                abi_slot_index,
+                ArgIndex {
+                    js_argument_index,
+                    abi_slot_index,
+                },
                 val,
                 lowered,
                 arg_types,
@@ -786,8 +840,8 @@ pub fn try_lower_extern_func_call(
     // resolves the symbol when the .o files are linked together.
     let Expr::ExternFuncRef {
         name,
+        param_types: ext_param_types,
         return_type: ext_return_type,
-        ..
     } = callee
     else {
         return Ok(None);
@@ -827,7 +881,7 @@ pub fn try_lower_extern_func_call(
     // Timers (`setTimeout`/`setInterval`/`setImmediate` and their `clear*`
     // siblings) live in `extern_timers.rs`. Split out under #7210, when the GC
     // rooting fix for their trailing-argument staging buffers pushed this file
-    // over the 2000-line cap (`scripts/check_file_size.sh`). Dispatched HERE,
+    // over the 2000-line cap (`scripts/check/check_file_size.sh`). Dispatched HERE,
     // immediately above the match, because they were its first arms: arm order
     // is observable (`"setTimeout" if args.len() == 1` must still beat the
     // generic consumer-prefix path at the bottom), and every guard they carry
@@ -978,27 +1032,27 @@ pub fn try_lower_extern_func_call(
     //
     // Issue #6087: gated on the *import source*, not the bare name — see
     // `callee_is_from_perry_module`.
-    if callee_is_from_perry_module(ctx, name, "perry/system") {
-        if let Some(sig) = perry_system_table_lookup(name) {
-            return Ok(Some(lower_perry_ui_table_call(ctx, sig, args)?));
-        }
+    if callee_is_from_perry_module(ctx, name, "perry/system")
+        && let Some(sig) = perry_system_table_lookup(name)
+    {
+        return Ok(Some(lower_perry_ui_table_call(ctx, sig, args)?));
     }
     // perry/updater dispatch: same shape as perry/system. Imports from
     // `perry/updater` arrive as ExternFuncRef; route by name to the
     // perry_updater_* runtime symbols in `perry-updater`.
-    if callee_is_from_perry_module(ctx, name, "perry/updater") {
-        if let Some(sig) = perry_updater_table_lookup(name) {
-            return Ok(Some(lower_perry_ui_table_call(ctx, sig, args)?));
-        }
+    if callee_is_from_perry_module(ctx, name, "perry/updater")
+        && let Some(sig) = perry_updater_table_lookup(name)
+    {
+        return Ok(Some(lower_perry_ui_table_call(ctx, sig, args)?));
     }
     // perry/background dispatch (issue #538): registerTask / schedule /
     // cancel from `perry/background`. Backed by perry_background_* in
     // libperry_ui_*.a (real impls on iOS + Android, no-op stubs
     // elsewhere). Same calling convention as perry/system.
-    if callee_is_from_perry_module(ctx, name, "perry/background") {
-        if let Some(sig) = perry_background_table_lookup(name) {
-            return Ok(Some(lower_perry_ui_table_call(ctx, sig, args)?));
-        }
+    if callee_is_from_perry_module(ctx, name, "perry/background")
+        && let Some(sig) = perry_background_table_lookup(name)
+    {
+        return Ok(Some(lower_perry_ui_table_call(ctx, sig, args)?));
     }
     // Built-in runtime extern functions (`js_weakmap_set`,
     // `js_regexp_exec`, etc.) that start with `js_` are resolved
@@ -1086,6 +1140,35 @@ pub fn try_lower_extern_func_call(
         // garbage value out of x0/x1 since Perry put the handle in
         // d-registers.
         let manifest_sig = ctx.ffi_signatures.get(name).cloned();
+        if manifest_sig.is_none()
+            && let Some(row) = super::ui_tables::declared_runtime_symbol_lookup(name)
+        {
+            let padded = super::ui_tables::pad_declared_call(row, args);
+            let result = lower_perry_ui_table_call(ctx, row, padded.as_deref().unwrap_or(args))?;
+            return Ok(Some(match row.ret {
+                perry_dispatch::ReturnKind::Void => {
+                    double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))
+                }
+                _ => result,
+            }));
+        }
+        // The declaration decides the ABI form of a text or an array. The
+        // argument's proven type cannot: it differs between the bodies one
+        // function compiles to.
+        let forms: Vec<Option<PointerForm>> = args
+            .iter()
+            .enumerate()
+            .map(|(idx, arg)| {
+                let declared = declared_type(ext_param_types, idx).and_then(declared_form);
+                declared.or_else(|| {
+                    if is_string_expr(ctx, arg) {
+                        Some(PointerForm::Text)
+                    } else {
+                        is_array_expr(ctx, arg).then_some(PointerForm::Array)
+                    }
+                })
+            })
+            .collect();
         let mut lowered: Vec<String> = Vec::with_capacity(args.len());
         let mut arg_types: Vec<crate::types::LlvmType> = Vec::with_capacity(args.len());
         let mut abi_slot_index = 0usize;
@@ -1108,19 +1191,24 @@ pub fn try_lower_extern_func_call(
             CheckString,
             Json,
             Unified,
+            Array,
         }
         let coercions: Vec<Option<Coercion>> = args
             .iter()
             .enumerate()
             .map(|(idx, a)| {
-                if matches!(a, Expr::String(_)) {
+                let array = forms[idx] == Some(PointerForm::Array);
+                if matches!(a, Expr::String(_)) && !array {
                     return None;
                 }
                 match manifest_sig.as_ref().and_then(|(p, _)| p.get(idx)) {
                     Some(NativeAbiType::String) => Some(Coercion::CheckString),
                     Some(NativeAbiType::Json) => Some(Coercion::Json),
                     Some(_) => None,
-                    None => is_string_expr(ctx, a).then_some(Coercion::Unified),
+                    None => forms[idx].map(|form| match form {
+                        PointerForm::Text => Coercion::Unified,
+                        PointerForm::Array => Coercion::Array,
+                    }),
                 }
             })
             .collect();
@@ -1136,8 +1224,10 @@ pub fn try_lower_extern_func_call(
                     ctx,
                     descriptor,
                     pod,
-                    idx,
-                    abi_slot_index,
+                    ArgIndex {
+                        js_argument_index: idx,
+                        abi_slot_index,
+                    },
                     a,
                     &mut pod_lowered,
                     &mut pod_types,
@@ -1153,8 +1243,10 @@ pub fn try_lower_extern_func_call(
                     ctx,
                     descriptor,
                     pod,
-                    idx,
-                    abi_slot_index,
+                    ArgIndex {
+                        js_argument_index: idx,
+                        abi_slot_index,
+                    },
                     a,
                     &mut pod_lowered,
                     &mut pod_types,
@@ -1185,6 +1277,7 @@ pub fn try_lower_extern_func_call(
                         Coercion::CheckString => ("js_native_abi_check_string_ptr", None),
                         Coercion::Json => ("js_json_stringify", Some("0")),
                         Coercion::Unified => ("js_get_string_pointer_unified", None),
+                        Coercion::Array => ("js_native_declared_array", None),
                     };
                     Some(arg_group.coerce_to_ptr(ctx, *root, pending > 0, |ctx, v| {
                         let blk = ctx.block();
@@ -1199,7 +1292,6 @@ pub fn try_lower_extern_func_call(
         }
         abi_slot_index = 0;
         for (idx, ((stage, slot_index), coerced)) in staged.into_iter().zip(coerced).enumerate() {
-            let a = &args[idx];
             let manifest_kind: Option<&NativeAbiType> =
                 manifest_sig.as_ref().and_then(|(p, _)| p.get(idx));
             let root = match stage {
@@ -1220,15 +1312,17 @@ pub fn try_lower_extern_func_call(
                 lower_manifest_param(
                     ctx,
                     descriptor,
-                    idx,
-                    slot_index,
+                    ArgIndex {
+                        js_argument_index: idx,
+                        abi_slot_index: slot_index,
+                    },
                     &val,
                     coerced_ptr.as_deref(),
                     &mut lowered,
                     &mut arg_types,
                 );
                 abi_slot_index = slot_index + descriptor.abi_slot_count();
-            } else if is_string_expr(ctx, a) {
+            } else if forms[idx] == Some(PointerForm::Text) {
                 let blk = ctx.block();
                 let raw_ptr = match coerced_ptr {
                     Some(ptr) => ptr,
@@ -1238,16 +1332,10 @@ pub fn try_lower_extern_func_call(
                 lowered.push(ptr_val);
                 arg_types.push(PTR);
                 abi_slot_index = slot_index + 1;
-            } else if is_array_expr(ctx, a) {
-                let blk = ctx.block();
-                let bits = blk.bitcast_double_to_i64(&val);
-                let header_handle = blk.and(I64, &bits, POINTER_MASK_I64);
-                let header_ptr = blk.inttoptr(I64, &header_handle);
-                // Skip 8-byte ArrayHeader (u32 length + u32 capacity)
-                // to reach the inline f64 data.
-                let eight = "8".to_string();
-                let data_ptr = blk.gep(I8, &header_ptr, &[(I64, &eight)]);
-                lowered.push(data_ptr);
+            } else if let Some(array) = coerced_ptr {
+                // The first element, taken after the last step that collects.
+                let data = "js_native_declared_array_data";
+                lowered.push(ctx.block().call(PTR, data, &[(I64, &array)]));
                 arg_types.push(PTR);
                 abi_slot_index = slot_index + 1;
             } else {
@@ -1621,7 +1709,7 @@ pub fn try_lower_extern_func_call(
     // (`render`). Look up the actual origin suffix before forming the
     // extern.
     let origin_suffix = crate::expr::import_origin_suffix(ctx.import_function_origin_names, name);
-    let fname = crate::symbol_names::function(&source_prefix, &origin_suffix);
+    let fname = crate::symbol_names::function(&source_prefix, origin_suffix);
     // The module records the symbol for a `declare` line once the function
     // borrow is released, deduplicated by name.
     let callee = super::imported_call::ImportedCallee::named(ctx, name, fname);

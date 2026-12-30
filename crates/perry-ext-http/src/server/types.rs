@@ -13,7 +13,9 @@ pub const STRING_TAG: u64 = 0x7FFF_0000_0000_0000;
 
 // Runtime symbols not yet wrapped by perry-ffi — declared locally.
 unsafe extern "C" {
-    pub fn js_promise_run_microtasks() -> i32;
+    /// The ticks and promise jobs after a callback into the program. It runs no
+    /// timer and no immediate: other requests of the same poll come first, as in
+    /// Node, and the event loop has phases of its own for those.
     pub fn js_promise_run_microtasks_await_loop() -> i32;
     /// #6710 — clear every per-handle JS-property side table (string expando +
     /// symbol props/attrs/accessors) for a recycled handle id, so a reused
@@ -144,6 +146,8 @@ pub struct ListenArgs {
 pub struct ListenTarget {
     pub port: u16,
     pub host: String,
+    /// An IPv6 listener takes no IPv4 client.
+    pub ipv6_only: bool,
 }
 
 impl ListenArgs {
@@ -166,17 +170,18 @@ impl ListenArgs {
                 park_callback(self.callback);
             }
             let v = JsValue::from_bits(self.opts.to_bits());
-            let (port, opts_host) = if v.is_pointer() {
+            let (port, opts_host, ipv6_only) = if v.is_pointer() {
                 let parsed = options_json(v);
                 (
                     parsed.as_ref().and_then(json_port).unwrap_or(default_port),
                     parsed.as_ref().and_then(json_host),
+                    parsed.is_some_and(|options| options["ipv6Only"] == true),
                 )
             } else {
                 let host = (v.is_string() || v.is_short_string())
                     .then(|| jsvalue_to_owned_string(self.opts))
                     .flatten();
-                (extract_port(self.opts, default_port), host)
+                (extract_port(self.opts, default_port), host, false)
             };
             ListenTarget {
                 port,
@@ -184,6 +189,7 @@ impl ListenArgs {
                     .host
                     .or(opts_host)
                     .unwrap_or_else(|| "0.0.0.0".to_string()),
+                ipv6_only,
             }
         }
     }
@@ -247,10 +253,10 @@ pub(super) unsafe fn parse_listen_values(values: impl IntoIterator<Item = f64>) 
                 out.opts = f64::from_bits(bits);
                 continue;
             }
-            if v.is_string() || v.is_short_string() {
-                if let Some(s) = jsvalue_to_owned_string(f64::from_bits(bits)) {
-                    out.host = Some(s);
-                }
+            if (v.is_string() || v.is_short_string())
+                && let Some(s) = jsvalue_to_owned_string(f64::from_bits(bits))
+            {
+                out.host = Some(s);
             }
             // A numeric backlog (or anything else) at i > 0 is ignored.
         }

@@ -4,6 +4,7 @@
 //! Pure mechanical move — match arm bodies are verbatim copies, called from
 //! `lower_expr`'s outer dispatch.
 
+use crate::expr::record_value::ValueRecord;
 use anyhow::{Result, anyhow};
 use perry_hir::Expr;
 
@@ -21,10 +22,14 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             class_name,
             is_static,
         } => {
-            // Inside an inlined constructor the running closure is the
-            // function around the `new`, not a member of this class.
+            // Only the owner argument of a member holds the class in capture 0.
+            // The running closure can also be an arrow that calls `super()` and
+            // so runs the initializers: its captures are values of the program.
+            // Inside an inlined constructor the owner is that of the function
+            // around the `new`.
             let inlined = !ctx.inline_new_leaf.is_empty() || !ctx.scalar_ctor_target.is_empty();
-            let callee = if inlined {
+            let is_member = ctx.current_closure_ptr.as_deref() == Some("%generator_owner");
+            let callee = if inlined || !is_member {
                 None
             } else {
                 super::shadow_slot::try_current_closure_ptr_value(ctx)
@@ -199,12 +204,11 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // An instance method's own home binding: the class's prototype.
             if let (Expr::LocalGet(id), Expr::String(method), Expr::This) =
                 (home.as_ref(), key.as_ref(), receiver.as_ref())
+                && ctx.method_home_local.map(|(h, _)| h) == Some(*id)
             {
-                if ctx.method_home_local.map(|(h, _)| h) == Some(*id) {
-                    match super_target(ctx, method) {
-                        Ok(target) => return lower_proven_super_call(ctx, method, args, target),
-                        Err(reason) => record_super_site(ctx, method, "super_generic", reason),
-                    }
+                match super_target(ctx, method) {
+                    Ok(target) => return lower_proven_super_call(ctx, method, args, target),
+                    Err(reason) => record_super_site(ctx, method, "super_generic", reason),
                 }
             }
             let name = constant_key(ctx, key);
@@ -697,15 +701,17 @@ fn record_super_site(ctx: &mut FnCtx<'_>, method: &str, consumer: &str, why: &st
         None,
         consumer,
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            format!("super_method={method}"),
-            format!("super_lowering={why}"),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("super_method={method}"),
+                format!("super_lowering={why}"),
+            ],
+        },
     );
 }
 

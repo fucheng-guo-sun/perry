@@ -1,4 +1,5 @@
 use super::*;
+use crate::builtins::collections::calls::CbArgs;
 
 pub(super) fn run_block(
     m: &mut Model,
@@ -72,7 +73,7 @@ pub(super) fn run_block(
                         Cons::Implicit {
                             reason,
                             proto: Protocol::ToPrimitive,
-                            region: m.thrown,
+                            region: run.throws(m),
                         },
                     );
                     m.cons(operand, rule);
@@ -93,7 +94,7 @@ pub(super) fn run_block(
                     Cons::Implicit {
                         reason,
                         proto: Protocol::ToPrimitive,
-                        region: m.thrown,
+                        region: run.throws(m),
                     },
                 );
                 let dst = m.node_l("native-numeric-step");
@@ -125,9 +126,8 @@ pub(super) fn run_block(
                 let mut frame = run.clone();
                 frame.locals[usize::from(*local)] = narrowed;
                 let native = m
-                    .native_callees
-                    .last()
-                    .and_then(|&(c, function, _)| (c == call).then_some(function));
+                    .cur_native_callee
+                    .and_then(|(c, function)| (c == call).then_some(function));
                 m.declared_arm(
                     bound,
                     *kind,
@@ -170,7 +170,7 @@ pub(super) fn run_block(
                                     Cons::Load {
                                         key: ek,
                                         dst,
-                                        region: m.thrown,
+                                        region: run.throws(m),
                                     },
                                 );
                             }
@@ -221,7 +221,7 @@ pub(super) fn run_block(
                         Cons::Load {
                             key: Key::Named(a),
                             dst: b,
-                            region: m.thrown,
+                            region: run.throws(m),
                         },
                     );
                     let rb = m.reason(&format!("B3 {} transfers a viewed buffer", run.name));
@@ -323,6 +323,7 @@ pub(super) fn run_block(
                 construct: true,
                 ..
             } => {
+                let mut raised = run.throws(m);
                 let ret = match run.node(m, callee) {
                     Some(ctor) => {
                         let args: Vec<NodeId> = args
@@ -338,11 +339,13 @@ pub(super) fn run_block(
                             true => m.host_report,
                             false => m.extent_region(m.calls[call as usize].region),
                         };
+                        raised = thrown;
                         super::collections::cb_construct_in(m, call, ctor, args, thrown)
                     }
                     None => run.unpassed_returned(m),
                 };
                 run.returned.push(ret);
+                run.raised.push(raised);
             }
             RealmEffect::Calls {
                 callee,
@@ -387,13 +390,14 @@ pub(super) fn run_block(
                         Cons::Load {
                             key,
                             dst: method,
-                            region: m.thrown,
+                            region: run.throws(m),
                         },
                     );
                     Some(method)
                 } else {
                     run.node(m, callee)
                 };
+                let mut raised = run.throws(m);
                 let ret = match target {
                     Some(cb) => {
                         let this = run.this_arg(m, this);
@@ -439,15 +443,18 @@ pub(super) fn run_block(
                                 true => m.host_report,
                                 false => m.extent_region(m.calls[call as usize].region),
                             };
+                            raised = thrown;
                             cb_call_spread_in(
                                 m,
                                 call,
                                 cb,
-                                this,
-                                args,
-                                // An effect can describe a prefix only.
-                                ArgList::Unstated,
-                                spread,
+                                CbArgs {
+                                    this,
+                                    args,
+                                    // An effect can describe a prefix only.
+                                    arg_list: ArgList::Unstated,
+                                    spread,
+                                },
                                 thrown,
                                 first_literal,
                             )
@@ -456,6 +463,7 @@ pub(super) fn run_block(
                     None => run.unpassed_returned(m),
                 };
                 run.returned.push(ret);
+                run.raised.push(raised);
             }
             // A store under a key: into the objects of the slot the last
             // step is taken in (`islot(islot(this, signal), reason)`: the
@@ -525,12 +533,11 @@ pub(super) fn run_block(
                 );
                 if let (RealmSlotRoot::Callee, [], RealmSlotStep::Internal(k)) =
                     (dst.root, inner, st)
+                    && k != CALLEE_SELF
                 {
-                    if k != CALLEE_SELF {
-                        let at = run.callee_slot(m, k);
-                        m.edge(value, at);
-                        continue;
-                    }
+                    let at = run.callee_slot(m, k);
+                    m.edge(value, at);
+                    continue;
                 }
                 let base = if inner.is_empty() {
                     run.root(m, dst.root).nodes
@@ -553,7 +560,7 @@ pub(super) fn run_block(
                                 src: value,
                                 site,
                                 shape: 0,
-                                region: m.thrown,
+                                region: run.throws(m),
                             },
                         );
                     }
@@ -594,7 +601,7 @@ pub(super) fn run_block(
                             key,
                             src: value,
                             site,
-                            region: m.thrown,
+                            region: run.throws(m),
                         },
                     );
                 }
@@ -756,19 +763,20 @@ pub(crate) fn strkey_set(
         })
     })?;
     for f in entry.effects.iter() {
-        if let RealmEffect::Coerce { slot, protocol: p } = f {
-            if slot.root == arg && slot.steps.is_empty() {
-                let reason = m.reason(&format!("{} coerces its {}", entry.name, slot_text(slot)));
-                let proto = protocol(*p);
-                m.cons(
-                    src,
-                    Cons::Implicit {
-                        reason,
-                        proto,
-                        region: m.thrown,
-                    },
-                );
-            }
+        if let RealmEffect::Coerce { slot, protocol: p } = f
+            && slot.root == arg
+            && slot.steps.is_empty()
+        {
+            let reason = m.reason(&format!("{} coerces its {}", entry.name, slot_text(slot)));
+            let proto = protocol(*p);
+            m.cons(
+                src,
+                Cons::Implicit {
+                    reason,
+                    proto,
+                    region: m.thrown,
+                },
+            );
         }
     }
     let names: Vec<String> = holder

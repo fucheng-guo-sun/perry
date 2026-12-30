@@ -413,6 +413,7 @@ fn key_stable_for_nested_type_hashmap_order() {
         has_own_constructor: false,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec![],
         proven_this_method_names: vec![],
@@ -432,6 +433,7 @@ fn key_stable_for_nested_type_hashmap_order() {
         getter_return_types: vec![],
         setter_names: vec![],
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["row".into()],
         unlisted_fields: vec![],
         field_types: vec![field_type],
@@ -487,6 +489,7 @@ fn key_changes_with_imported_class_signature() {
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec!["bar".into()],
         proven_this_method_names: vec![],
@@ -506,6 +509,7 @@ fn key_changes_with_imported_class_signature() {
         getter_return_types: vec![],
         setter_names: vec![],
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["x".into()],
         unlisted_fields: vec![],
         field_types: vec![],
@@ -523,6 +527,7 @@ fn key_changes_with_imported_class_signature() {
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec!["bar".into()],
         proven_this_method_names: vec![],
@@ -542,6 +547,7 @@ fn key_changes_with_imported_class_signature() {
         getter_return_types: vec![],
         setter_names: vec![],
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["x".into()],
         unlisted_fields: vec![],
         field_types: vec![],
@@ -567,6 +573,7 @@ fn key_changes_with_imported_class_codegen_surface() {
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec!["bar".into()],
         proven_this_method_names: vec![],
@@ -586,6 +593,7 @@ fn key_changes_with_imported_class_codegen_surface() {
         getter_return_types: vec![perry_hir::types::Type::Number],
         setter_names: vec![],
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["x".into()],
         unlisted_fields: vec![],
         field_types: vec![perry_hir::types::Type::Number],
@@ -1667,6 +1675,13 @@ fn kept_entries_are_those_of_the_file_as_it_is() {
 
     // A write of the same length by another process.
     other_process.remember(1, &entry("b"));
+    // Only the time tells the two apart where a file has no inode.
+    let file = fs::File::options()
+        .write(true)
+        .open(cache.told_path_for(1).unwrap())
+        .unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+    file.set_modified(later).unwrap();
     assert_eq!(units(1), ["b"]);
 
     // Another key of the module, and the file gone.

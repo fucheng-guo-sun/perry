@@ -4,6 +4,7 @@
 //! Pure mechanical move — match arm bodies are verbatim copies, called from
 //! `lower_expr`'s outer dispatch.
 
+use crate::expr::record_value::ValueRecord;
 use anyhow::Result;
 use perry_hir::{Expr, UnaryOp};
 
@@ -938,6 +939,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 } => value,
                 _ => value,
             };
+            if let Some(cells) = ctx.step_cells.clone() {
+                return super::step_cells::set(ctx, &cells, value, *done);
+            }
             let done_str = if *done { "1" } else { "0" };
             if let Some(raw) = lower_iter_result_i1_payload(ctx, value)? {
                 let value_i32 = ctx.block().zext(I1, &raw.value, I32);
@@ -951,12 +955,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     None,
                     "compiler_private_async_iter_result_set_i1",
                     &raw,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec!["slot_kind=raw_i1_proven".to_string()],
+                    ValueRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        materialization_reason: None,
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec!["slot_kind=raw_i1_proven".to_string()],
+                    },
                 );
                 Ok(result)
             } else if let Some(raw) = lower_iter_result_i32_payload(ctx, value)? {
@@ -970,12 +976,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     None,
                     "compiler_private_async_iter_result_set_i32",
                     &raw,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec!["slot_kind=raw_i32_proven".to_string()],
+                    ValueRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        materialization_reason: None,
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec!["slot_kind=raw_i32_proven".to_string()],
+                    },
                 );
                 Ok(result)
             } else if expr_produces_canonical_raw_f64(ctx, value) {
@@ -995,12 +1003,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     None,
                     "compiler_private_async_iter_result_set_f64",
                     &raw,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec!["slot_kind=raw_f64_proven".to_string()],
+                    ValueRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        materialization_reason: None,
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec!["slot_kind=raw_f64_proven".to_string()],
+                    },
                 );
                 Ok(result)
             } else {
@@ -1013,8 +1023,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 ))
             }
         }
-        Expr::IterResultGetValue => Ok(ctx.block().call(DOUBLE, "js_iter_result_get_value", &[])),
+        Expr::IterResultGetValue => Ok(match ctx.step_cells.clone() {
+            Some(cells) => super::step_cells::value(ctx, &cells),
+            None => ctx.block().call(DOUBLE, "js_iter_result_get_value", &[]),
+        }),
         Expr::IterResultGetDone => {
+            if let Some(cells) = ctx.step_cells.clone() {
+                return Ok(super::step_cells::done(ctx, &cells));
+            }
             // Returns NaN-boxed bool (TAG_TRUE / TAG_FALSE) directly,
             // so it can be used in any conditional / property context
             // without a separate bool-to-JSValue conversion.
@@ -1128,10 +1144,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // -------- #691 Phase 2: current step closure (self-ref) ----
         // Reads the live step closure pointer from INLINE_TRAP.current_step
         // TLS and NaN-boxes it. Only safe inside a step body or any
-        // code wrapped by js_async_first_call.
+        // code wrapped by js_async_first_call. A plain-async step reads it
+        // from its own closure slot: the running closure is the step.
         Expr::CurrentStepClosure => {
+            let own = match ctx.step_cells {
+                Some(_) => super::try_current_closure_ptr_value(ctx),
+                None => None,
+            };
             let blk = ctx.block();
-            let step_handle = blk.call(I64, "js_get_current_step_closure", &[]);
+            let step_handle =
+                own.unwrap_or_else(|| blk.call(I64, "js_get_current_step_closure", &[]));
             Ok(nanbox_pointer_inline(blk, &step_handle))
         }
 
@@ -1302,6 +1324,41 @@ fn get_only_descriptor_getter<'e>(
     matches!(args[enumerable_idx], Expr::Bool(true)).then(|| &args[get_idx])
 }
 
+/// `process.stdout.on(event, handler)`: registers a `resize` callback (#347
+/// Phase 3). Its value is `process.stdout`, read only when the program uses
+/// it: a `discarded` call (`js_process_stdout_on_discard`) births no stream
+/// (R-STDOUT-WRITE-UNBORN).
+pub(crate) fn lower_process_stdout_on(
+    ctx: &mut FnCtx<'_>,
+    event: &Expr,
+    handler: &Expr,
+    discarded: bool,
+) -> Result<String> {
+    if !discarded {
+        crate::lower_call::unborn_site::require_stdio_reach(ctx, "process.stdout")?;
+    }
+    let rooted_operands: [&perry_hir::Expr; 2] = [event, handler];
+    let (rooted_values, rooted_group) =
+        crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
+    let event_box = rooted_values[0].clone();
+    let handler_box = rooted_values[1].clone();
+    let blk = ctx.block();
+    let event_handle = unbox_str_handle(blk, &event_box);
+    let handler_handle = unbox_to_i64(blk, &handler_box);
+    let entry = if discarded {
+        "js_process_stdout_on_discard"
+    } else {
+        "js_process_stdout_on"
+    };
+    let rooted_result = blk.call(
+        DOUBLE,
+        entry,
+        &[(I64, &event_handle), (I64, &handler_handle)],
+    );
+    rooted_group.release(ctx);
+    Ok(rooted_result)
+}
+
 #[cfg(test)]
 mod define_get_accessor_tests {
     use super::*;
@@ -1460,39 +1517,4 @@ mod define_get_accessor_tests {
             );
         }
     }
-}
-
-/// `process.stdout.on(event, handler)`: registers a `resize` callback (#347
-/// Phase 3). Its value is `process.stdout`, read only when the program uses
-/// it: a `discarded` call (`js_process_stdout_on_discard`) births no stream
-/// (R-STDOUT-WRITE-UNBORN).
-pub(crate) fn lower_process_stdout_on(
-    ctx: &mut FnCtx<'_>,
-    event: &Expr,
-    handler: &Expr,
-    discarded: bool,
-) -> Result<String> {
-    if !discarded {
-        crate::lower_call::unborn_site::require_stdio_reach(ctx, "process.stdout")?;
-    }
-    let rooted_operands: [&perry_hir::Expr; 2] = [event, handler];
-    let (rooted_values, rooted_group) =
-        crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
-    let event_box = rooted_values[0].clone();
-    let handler_box = rooted_values[1].clone();
-    let blk = ctx.block();
-    let event_handle = unbox_str_handle(blk, &event_box);
-    let handler_handle = unbox_to_i64(blk, &handler_box);
-    let entry = if discarded {
-        "js_process_stdout_on_discard"
-    } else {
-        "js_process_stdout_on"
-    };
-    let rooted_result = blk.call(
-        DOUBLE,
-        entry,
-        &[(I64, &event_handle), (I64, &handler_handle)],
-    );
-    rooted_group.release(ctx);
-    Ok(rooted_result)
 }

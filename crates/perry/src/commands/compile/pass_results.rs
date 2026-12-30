@@ -20,7 +20,7 @@ use super::collect_modules::feature_detect::FeaturePass;
 use super::dev_session::verify_requested;
 use super::kept_build::KeptBuild;
 use super::object_cache::KeptEntries;
-use super::run_pipeline::{AtomCensuses, BirthsPass, KeptTables};
+use super::run_pipeline::{AtomCensuses, BirthsPass, KeptCensus, KeptDynamicImports, KeptTables};
 
 /// What a session keeps of the passes, from its last build.
 #[derive(Default)]
@@ -34,6 +34,8 @@ pub(crate) struct KeptPasses {
     pub(super) build: KeptBuild,
     pub(super) facts: KeptFacts,
     pub(super) exports: KeptTables,
+    pub(super) dynamic_imports: KeptDynamicImports,
+    pub(super) census: KeptCensus,
     pub(super) cache_entries: KeptEntries,
 }
 
@@ -42,15 +44,18 @@ pub(crate) struct KeptPasses {
 #[derive(Default)]
 pub(crate) struct KeptFacts {
     pub(super) methods: FactsOf<(MethodNames, MethodNames)>,
-    pub(super) literals: FactsOf<(
-        HashMap<String, perry_codegen::ExportedObjectLiteralCapability>,
-        Vec<(String, String)>,
-    )>,
+    pub(super) literals: FactsOf<LiteralFacts>,
     pub(super) return_shapes: FactsOf<HashMap<String, String>>,
     pub(super) realm: FactsOf<perry_hir::realm_reach::RealmReach>,
 }
 
 type MethodNames = HashMap<String, Vec<String>>;
+
+/// The exported literals, and the names exported again from another module.
+type LiteralFacts = (
+    HashMap<String, perry_codegen::ExportedObjectLiteralCapability>,
+    Vec<(String, String)>,
+);
 
 /// Kept by the module's content and its source positions.
 pub(crate) type FactsOf<Facts> = PassResults<(u64, u64), (), Facts>;
@@ -144,9 +149,12 @@ impl Identities {
     }
 }
 
+type ResultsByModule<Input, Questions, Output> =
+    HashMap<PathBuf, (Input, PassResult<Questions, Output>)>;
+
 /// One pass's results, by module.
 pub(crate) struct PassResults<Input, Questions, Output> {
-    modules: Mutex<HashMap<PathBuf, (Input, PassResult<Questions, Output>)>>,
+    modules: Mutex<ResultsByModule<Input, Questions, Output>>,
     taken_over: AtomicUsize,
 }
 
@@ -168,7 +176,7 @@ impl<Input, Questions, Output> Default for PassResults<Input, Questions, Output>
 impl<Input: PartialEq, Questions: PartialEq + Debug, Output: Clone + PartialEq + Debug>
     PassResults<Input, Questions, Output>
 {
-    fn modules(&self) -> MutexGuard<'_, HashMap<PathBuf, (Input, PassResult<Questions, Output>)>> {
+    fn modules(&self) -> MutexGuard<'_, ResultsByModule<Input, Questions, Output>> {
         self.modules.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

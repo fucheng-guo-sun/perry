@@ -54,16 +54,7 @@ pub(super) struct ModuleOptionsEnv<'a> {
         perry_api_manifest::NativeAbiType,
     )>,
     pub(super) gc_effects: &'a std::sync::Arc<perry_codegen::GcEffects>,
-    pub(super) i18n_snapshot: &'a Option<
-        std::sync::Arc<(
-            Vec<String>,
-            usize,
-            usize,
-            Vec<String>,
-            usize,
-            Vec<(String, String)>,
-        )>,
-    >,
+    pub(super) i18n_snapshot: &'a Option<codegen_inputs::I18nSnapshot>,
     pub(super) js_module_specifiers: &'a Vec<String>,
     /// Empty when no module of the program has top-level await.
     pub(super) modules_reaching_tla: &'a HashSet<PathBuf>,
@@ -100,7 +91,7 @@ fn prepare_module(
 
     class_closure::close(env, hir_module, &mut routes.imported_classes);
 
-    if env.args.native_class_id_start.is_some()
+    if env.args.native_host.native_class_id_start.is_some()
         && routes
             .imported_classes
             .iter()
@@ -211,27 +202,20 @@ fn imports(ctx: &CompilationContext, entry: &PathBuf) -> bool {
 /// complete HIR graph is still available. The births pre-pass left them with
 /// the constructor contracts and the program's layouts. `PERRY_DEV_VERIFY`
 /// prepares each once more and compares.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_all(
     env: &ModuleOptionsEnv<'_>,
-    constructor_contracts: &perry_codegen::ResolvedConstructorContracts,
-    program_layouts: &std::sync::Arc<perry_codegen::ProgramLayouts>,
-    module_pool: &rayon::ThreadPool,
+    tables: &static_shapes::ProgramTables<'_, impl static_shapes::AccessorSymbol>,
     codegen_modules: &[PathBuf],
     mut options: PreparedOptions,
-    program_facts: &Option<std::sync::Arc<perry_wpfacts::ProgramFacts>>,
-    accessor_symbol: &(
-         impl Fn(
-        &str,
-        u32,
-        u32,
-        &str,
-        super::super::program_facts::Member,
-    ) -> Option<(String, perry_codegen::DirectAbi)>
-         + Sync
-     ),
     realm_reach: &std::sync::Arc<perry_hir::realm_reach::RealmReach>,
 ) -> Vec<Result<perry_codegen::CompileOptions, String>> {
+    let &static_shapes::ProgramTables {
+        module_pool,
+        constructor_contracts,
+        program_layouts,
+        program_facts,
+        accessor_symbol,
+    } = tables;
     let ctx = env.ctx;
     let verify = super::super::dev_session::verify_requested();
     let entry_is_imported = std::sync::OnceLock::new();
@@ -253,13 +237,13 @@ pub(super) fn prepare_all(
                     check_prepared(env, path, &opts, constructor_contracts, program_layouts)?;
                 }
                 opts.program_facts =
-                    super::super::program_facts::view_for(&program_facts, path, &accessor_symbol);
+                    super::super::program_facts::view_for(program_facts, path, &accessor_symbol);
                 opts.program_facts.dynamic_code_reach =
                     ctx.patched_builtins.dynamic_code_reach.clone();
                 std::sync::Arc::make_mut(&mut opts.program_facts.elision).namespace_pair_arms =
                     ctx.patched_builtins.namespace_pairs_by_verdict().into();
                 if opts.is_entry_module {
-                    opts.program_facts.realm_reach = Some(std::sync::Arc::clone(&realm_reach));
+                    opts.program_facts.realm_reach = Some(std::sync::Arc::clone(realm_reach));
                 }
                 // An array that entry code makes is made at run time
                 // (codegen `expr::fixed_owner`), unless a module that may be

@@ -183,3 +183,98 @@ fn proxy_layout_never_proves_an_array_builtin() {
         assert!(!crate::object::builtin_proto::receiver_pristine(proxy));
     }
 }
+
+/// A program without objects converts its operands and runs the body again:
+/// the answer is the one of the by-name path.
+#[test]
+fn converted_primitive_operands_answer_as_the_by_name_path() {
+    let _lock = crate::gc::global_side_table_test_lock();
+    let _no_move = crate::gc::GcSuppressScope::new();
+    let show = |v: f64| unsafe {
+        if is_string(v) {
+            text(v)
+        } else {
+            format!("{:x}", v.to_bits())
+        }
+    };
+    unsafe {
+        let recv = s("a1undefinedtrue1a");
+        let null = f64::from_bits(crate::value::TAG_NULL);
+        let yes = f64::from_bits(JSValue::bool(true).bits());
+        let operands = [UNDEFINED, null, yes, 1.0, s("1"), s("2"), s("a"), s("true")];
+        let bodies: [(&[u8], Body2); 9] = [
+            (b"slice", js_string_b_slice2),
+            (b"substring", js_string_b_substring2),
+            (b"substr", js_string_b_substr2),
+            (b"indexOf", js_string_b_indexOf2),
+            (b"lastIndexOf", js_string_b_lastIndexOf2),
+            (b"includes", js_string_b_includes2),
+            (b"startsWith", js_string_b_startsWith2),
+            (b"endsWith", js_string_b_endsWith2),
+            (b"padStart", js_string_b_padStart2),
+        ];
+        for (name, body) in bodies {
+            for a in operands {
+                for b in operands {
+                    let expected = string_by_name(recv, name, &[a, b]);
+                    let (recv, [x, y]) = primitive_operands(recv, name, [a, b]);
+                    assert_eq!(
+                        show(body(recv, x, y)),
+                        show(expected),
+                        "{}({}, {})",
+                        String::from_utf8_lossy(name),
+                        show(a),
+                        show(b)
+                    );
+                }
+            }
+        }
+        let (end, [last, absent]) = primitive_operands(recv, b"endsWith", [s("1a"), UNDEFINED]);
+        assert_eq!(
+            js_string_b_endsWith2(end, last, absent).to_bits(),
+            yes.to_bits()
+        );
+        let single: [(&[u8], Body1); 6] = [
+            (b"charAt", js_string_b_charAt1),
+            (b"charCodeAt", js_string_b_charCodeAt1),
+            (b"codePointAt", js_string_b_codePointAt1),
+            (b"at", js_string_b_at1),
+            (b"concat", js_string_b_concat1),
+            (b"localeCompare", js_string_b_localeCompare1),
+        ];
+        for (name, body) in single {
+            for a in operands {
+                let expected = string_by_name(recv, name, &[a]);
+                let (recv, [x]) = primitive_operands(recv, name, [a]);
+                let name = String::from_utf8_lossy(name);
+                assert_eq!(show(body(recv, x)), show(expected), "{name}({})", show(a));
+            }
+        }
+    }
+}
+
+/// A short ASCII operand is read where it is: it needs no heap header, and the
+/// one it gets equals that of its heap copy.
+#[test]
+fn a_short_operand_takes_the_fast_path_without_an_allocation() {
+    let _lock = crate::gc::global_side_table_test_lock();
+    let _no_move = crate::gc::GcSuppressScope::new();
+    let short = |t: &str| f64::from_bits(JSValue::try_short_string(t.as_bytes()).unwrap().bits());
+    unsafe {
+        let recv = s("a?b=c/abcde");
+        for t in ["", "?", "b=", "abcde"] {
+            let mut room = ShortOperand::room();
+            let (_, operand) = read_pair(recv, short(t), &mut room).expect(t);
+            assert_eq!(operand, room.as_ptr().cast(), "{t}");
+            let heap = crate::string::js_string_from_bytes(t.as_ptr(), t.len() as u32);
+            let fields = |h: *const StringHeader| ((*h).utf16_len, (*h).byte_len, (*h).flags);
+            assert_eq!(fields(operand), fields(heap), "{t}");
+            assert_eq!(crate::string::string_as_str(operand), t);
+        }
+        for t in ["é", "日"] {
+            assert!(read_pair(recv, short(t), &mut ShortOperand::room()).is_none());
+        }
+        assert_eq!(js_string_b_indexOf1(recv, short("?")), 1.0);
+        assert_eq!(js_string_b_lastIndexOf1(recv, short("abcde")), 6.0);
+    }
+}

@@ -36,6 +36,7 @@
 //! the constructor identity must be checked on every access, and its private
 //! slot may live in a function's own-property bag.
 
+use crate::expr::write_barrier::TestedSlot;
 use anyhow::Result;
 use perry_hir::Expr;
 
@@ -333,6 +334,7 @@ fn emit_present_check(ctx: &mut FnCtx<'_>, slot_bits: &str, miss_l: &str) {
 }
 
 /// The brand owner operand of the runtime miss, as the guard arm passes it.
+/// A hit does not read it, and outside a method body it costs a runtime call.
 fn lower_brand_owner(
     ctx: &mut FnCtx<'_>,
     site: &PrivateFieldSite<'_>,
@@ -395,7 +397,6 @@ fn lower_get_operands(
     obj: &str,
     property: &str,
 ) -> Result<String> {
-    let brand_owner = lower_brand_owner(ctx, site, obj)?;
     let name_label = emit_string_literal_global(ctx, site.field_name);
     let cache = emit_private_site_cache(ctx, 1);
     let probe = emit_site_probe(ctx, obj, site.class_id, &cache, site.static_final);
@@ -417,6 +418,7 @@ fn lower_get_operands(
     }
 
     ctx.current_block = probe.miss_idx;
+    let brand_owner = lower_brand_owner(ctx, site, obj)?;
     let key = storage_key_box(ctx, property);
     let miss_val = ctx.block().call(
         DOUBLE,
@@ -510,10 +512,12 @@ fn emit_boxed_store(
         ctx,
         slot_ptr,
         val,
-        &obj_handle,
-        &obj_bits,
-        &slot_addr,
-        true,
+        TestedSlot {
+            layout_parent_bits: &obj_handle,
+            barrier_parent_bits: &obj_bits,
+            slot_addr: &slot_addr,
+            write_barrier_needed: true,
+        },
         "private_field_set",
         stored,
     );
@@ -530,9 +534,9 @@ pub(super) fn lower_set_operands(
     obj: &str,
     val: &str,
 ) -> Result<String> {
-    let brand_owner = lower_brand_owner(ctx, site, obj)?;
     let name_label = emit_string_literal_global(ctx, site.field_name);
     if site.is_static {
+        let brand_owner = lower_brand_owner(ctx, site, obj)?;
         return Ok(ctx.block().call(
             DOUBLE,
             "js_private_static_field_set",
@@ -594,6 +598,7 @@ pub(super) fn lower_set_operands(
     }
 
     ctx.current_block = probe.miss_idx;
+    let brand_owner = lower_brand_owner(ctx, site, obj)?;
     let key = storage_key_box(ctx, property);
     let miss_val = ctx.block().call(
         DOUBLE,

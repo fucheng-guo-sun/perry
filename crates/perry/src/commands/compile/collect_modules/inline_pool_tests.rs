@@ -15,11 +15,13 @@ fn collected(files: &[(&str, &str)]) -> (tempfile::TempDir, CompilationContext) 
         &root.join(files.last().unwrap().0),
         &mut ctx,
         &mut HashSet::new(),
-        OutputFormat::Text,
-        None,
-        &perry_hir::ClassIds::sequential(1),
-        false,
-        &VerboseProgress::new(OutputFormat::Text, 0),
+        super::super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &perry_hir::ClassIds::sequential(1),
+            skip_transforms: false,
+            progress: &VerboseProgress::new(OutputFormat::Text, 0),
+        },
         None,
     )
     .unwrap();
@@ -110,6 +112,42 @@ fn a_barrel_publishes_its_targets_candidates() {
     assert_eq!(at("two.ts", "twice").as_deref(), Some("thrice"));
     assert_eq!(at("ring.ts", "twice").as_deref(), Some("thrice"));
     assert_eq!(at("ring.ts", "none"), None);
+}
+
+/// A function that checks a binding of its module is no candidate. Outside
+/// every import cycle no importer needs the check of an exported function.
+#[test]
+fn a_function_with_a_builtin_alias_is_a_candidate_outside_import_cycles() {
+    let library = "import { twice } from './b';\nBUILTIN\n\
+                   export function use(v: any) { return CALL; }\n\
+                   export function other(x: number) { return twice(x); }\n";
+    let offers = |builtin: &str, call: &str, b: &str| {
+        let library = library.replace("BUILTIN", builtin).replace("CALL", call);
+        let (dir, mut ctx) = collected(&[
+            ("b.ts", b),
+            ("library.ts", &library),
+            (
+                "main.ts",
+                "import { use } from './library';\nconsole.log(use('a:'));\n",
+            ),
+        ]);
+        let path = dir.path().canonicalize().unwrap().join("library.ts");
+        sync(&mut ctx).unwrap();
+        let key = (path.to_string_lossy().into_owned(), "use".to_string());
+        ctx.inline_pool.function_candidate(&key).is_some()
+    };
+    let cycle = format!("import './library';\n{BOX}");
+    for (builtin, call) in [
+        ("const isArray = Array.isArray;", "isArray(v)"),
+        ("const keys = Object.keys;", "keys(v).length"),
+        (
+            "const NativeURL = globalThis.URL;",
+            "new NativeURL(v).protocol",
+        ),
+    ] {
+        assert!(offers(builtin, call, BOX), "{call}");
+        assert!(!offers(builtin, call, &cycle), "{call} in a cycle");
+    }
 }
 
 #[test]

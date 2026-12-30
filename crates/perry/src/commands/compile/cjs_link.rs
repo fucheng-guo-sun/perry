@@ -147,26 +147,26 @@ fn drop_unused_loader_preloads(module: &mut Module) {
 fn stmts(list: &mut Vec<Stmt>, open: bool) {
     let mut i = 0;
     while i < list.len() {
-        if let Stmt::If { condition, .. } = &list[i] {
-            if is_open_call(condition) {
-                let Stmt::If {
-                    then_branch,
-                    else_branch,
-                    ..
-                } = list.remove(i)
-                else {
-                    unreachable!()
-                };
-                let live = if open {
-                    then_branch
-                } else {
-                    else_branch.unwrap_or_default()
-                };
-                // The arm's statements take the `if`'s place; its own sites
-                // are visited as part of this list.
-                list.splice(i..i, live);
-                continue;
-            }
+        if let Stmt::If { condition, .. } = &list[i]
+            && is_open_call(condition)
+        {
+            let Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } = list.remove(i)
+            else {
+                unreachable!()
+            };
+            let live = if open {
+                then_branch
+            } else {
+                else_branch.unwrap_or_default()
+            };
+            // The arm's statements take the `if`'s place; its own sites
+            // are visited as part of this list.
+            list.splice(i..i, live);
+            continue;
         }
         stmt(&mut list[i], open);
         i += 1;
@@ -326,13 +326,7 @@ mod tests {
             let (wrapped, _) = super::super::cjs_wrap::wrap_commonjs_with_addon_paths(
                 source,
                 std::path::Path::new("/p/main.cjs"),
-                None,
-                false,
-                None,
-                None,
-                None,
-                false,
-                Default::default(),
+                crate::commands::compile::cjs_wrap::WrapOptions::default(),
                 &mut Vec::new(),
                 None,
             );

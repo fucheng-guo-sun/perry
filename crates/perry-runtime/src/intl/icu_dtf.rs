@@ -28,8 +28,14 @@ pub(crate) use compose::{FullReq, format_parts, zone_name};
 use default_numeric_patterns::YMD_PATTERNS;
 mod two_digit_numeric_patterns;
 use two_digit_numeric_patterns::YMMDD_PATTERNS;
+mod kept;
+mod numeric_date;
+pub(crate) use numeric_date::{format_numeric_date_parts, format_ranged_date_parts};
 mod numeric_time;
-pub(crate) use numeric_time::{NumericTimeReq, format_numeric_time_parts};
+pub(crate) use numeric_time::{
+    NumericTimeReq, RangeUse, TimeUse, date_time_joint, format_numeric_time_parts,
+    format_partial_date_time_parts, zone_symbol,
+};
 
 /// dateStyle / timeStyle length.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,7 +85,7 @@ pub(crate) struct Req<'a> {
 /// output. Map both back so Perry byte-matches Node.
 fn normalize(s: &str) -> String {
     if s.contains('\u{202f}') || s.contains('\u{00a0}') {
-        s.replace('\u{202f}', " ").replace('\u{00a0}', " ")
+        s.replace(['\u{202f}', '\u{00a0}'], " ")
     } else {
         s.to_string()
     }
@@ -190,14 +196,13 @@ fn is_date_part(kind: &str) -> bool {
 }
 
 fn set_hour_width(value: &str, width: usize) -> String {
-    let digits = value.chars().count();
-    if !value.chars().all(|c| c.is_ascii_digit()) {
+    let Some(zero) = value.chars().next().and_then(zero_digit_of) else {
         return value.to_string();
-    }
-    if width == 1 && digits == 2 && value.starts_with('0') {
-        value[1..].to_string()
-    } else if width == 2 && digits == 1 {
-        format!("0{value}")
+    };
+    if width == 1 {
+        without_numeric_padding(value).to_string()
+    } else if width == 2 && value.chars().count() == 1 {
+        format!("{zero}{value}")
     } else {
         value.to_string()
     }
@@ -245,7 +250,7 @@ pub(crate) fn style_parts(req: &Req) -> Option<Vec<(&'static str, String)>> {
         return None;
     }
     let prefs = prefs(req.locale, req.hour_cycle, req.hour12)?;
-    let date = Date::try_new_iso(req.year, req.month.into(), req.day.into()).ok()?;
+    let date = Date::try_new_iso(req.year, req.month, req.day).ok()?;
     let time = Time::try_new(req.hour, req.minute, req.second, 0).ok()?;
     let dt = DateTime { date, time };
 
@@ -262,10 +267,10 @@ pub(crate) fn style_parts(req: &Req) -> Option<Vec<(&'static str, String)>> {
     }
 
     use fieldsets::{T, YMD, YMDE};
-    if let (Some(ds), None) = (req.date_style, req.time_style) {
-        if let Some(parts) = cldr_date_style_parts(req.locale, ds, &dt.date) {
-            return Some(parts);
-        }
+    if let (Some(ds), None) = (req.date_style, req.time_style)
+        && let Some(parts) = cldr_date_style_parts(req.locale, ds, &dt.date)
+    {
+        return Some(parts);
     }
     match (req.date_style, req.time_style) {
         // date + time
@@ -334,10 +339,10 @@ pub(crate) struct CompReq<'a> {
 /// Format an explicit-component request via icu4x's dynamic `FieldSetBuilder`.
 ///
 /// Only combos icu's semantic field sets reproduce faithfully are handled: a
-/// date part must carry a spelled month (`short`/`long`), a weekday, or the
-/// ECMA-402 default numeric Y/M/D set. The latter uses CLDR's classical `yMd`
-/// pattern (see `format_default_numeric_parts`); semantic `Short` is not
-/// equivalent because it pads German/Japanese fields. `narrow` and
+/// date part must carry a spelled month (`short`/`long`) or a weekday, or have
+/// digits only. The latter uses CLDR's classical patterns (see
+/// `format_default_numeric_parts` and `format_numeric_date_parts`); semantic
+/// `Short` is not equivalent because it pads German/Japanese fields. `narrow` and
 /// structurally-inexpressible field combos still return `None` for fallback.
 pub(crate) fn format_components_parts(req: &CompReq) -> Option<Vec<(&'static str, String)>> {
     let has_weekday = req.weekday_style.is_some();
@@ -365,8 +370,7 @@ pub(crate) fn format_components_parts(req: &CompReq) -> Option<Vec<(&'static str
     };
     let name_bearing = month_len.is_some() || weekday_len.is_some();
 
-    // Reject narrow (no semantic-fieldset equivalent) and numeric component
-    // combinations other than the default Y/M/D set.
+    // Reject narrow (no semantic-fieldset equivalent).
     if matches!(req.month_style, Some("narrow")) || matches!(req.weekday_style, Some("narrow")) {
         return None;
     }
@@ -374,7 +378,14 @@ pub(crate) fn format_components_parts(req: &CompReq) -> Option<Vec<(&'static str
         return format_default_numeric_parts(req);
     }
     if has_date && !name_bearing {
-        return None;
+        if has_time {
+            return None;
+        }
+        return format_numeric_date_parts(
+            req.locale,
+            (req.year, req.month, req.day),
+            [req.year_style, req.month_style, req.day_style],
+        );
     }
 
     let date_fields = if has_date {
@@ -420,7 +431,7 @@ pub(crate) fn format_components_parts(req: &CompReq) -> Option<Vec<(&'static str
     builder.length = month_len.or(weekday_len).or(Some(Length::Medium));
     builder.time_precision = time_precision;
 
-    let date = Date::try_new_iso(req.year, req.month.into(), req.day.into()).ok()?;
+    let date = Date::try_new_iso(req.year, req.month, req.day).ok()?;
     let time = Time::try_new(req.hour, req.minute, req.second, 0).ok()?;
     let dt = DateTime { date, time };
     match (has_date, has_time) {
@@ -456,11 +467,11 @@ impl std::fmt::Write for DatePartsSink {
             .find(|part| part.category == "datetime")
             .map(|part| part.value)
             .unwrap_or("literal");
-        if let Some((last_kind, last_value)) = self.parts.last_mut() {
-            if *last_kind == kind {
-                last_value.push_str(value);
-                return Ok(());
-            }
+        if let Some((last_kind, last_value)) = self.parts.last_mut()
+            && *last_kind == kind
+        {
+            last_value.push_str(value);
+            return Ok(());
         }
         self.parts.push((kind, value.to_string()));
         Ok(())
@@ -511,11 +522,11 @@ fn push_part(parts: &mut Vec<(&'static str, String)>, kind: &'static str, value:
     if value.is_empty() {
         return;
     }
-    if let Some((last_kind, last_value)) = parts.last_mut() {
-        if *last_kind == kind {
-            last_value.push_str(value);
-            return;
-        }
+    if let Some((last_kind, last_value)) = parts.last_mut()
+        && *last_kind == kind
+    {
+        last_value.push_str(value);
+        return;
     }
     parts.push((kind, value.to_string()));
 }
@@ -526,19 +537,25 @@ fn push_part(parts: &mut Vec<(&'static str, String)>, kind: &'static str, value:
 fn without_numeric_padding(value: &str) -> &str {
     let mut chars = value.chars();
     match (chars.next(), chars.next(), chars.next()) {
-        (Some(zero), Some(_), None) if zero == '0' || is_zero_digit(zero) => {
-            &value[zero.len_utf8()..]
-        }
+        (Some(zero), Some(_), None) if is_zero_digit(zero) => &value[zero.len_utf8()..],
         _ => value,
     }
 }
 
 fn is_zero_digit(c: char) -> bool {
-    const ZEROS: [u32; 19] = [
-        0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xe50,
-        0xed0, 0xf20, 0x1040, 0x17e0, 0x1810, 0xff10,
+    zero_digit_of(c) == Some(c)
+}
+
+/// The zero of the digit set that `c` belongs to.
+fn zero_digit_of(c: char) -> Option<char> {
+    const ZEROS: [u32; 20] = [
+        0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
+        0xe50, 0xed0, 0xf20, 0x1040, 0x17e0, 0x1810, 0xff10,
     ];
-    ZEROS.contains(&(c as u32))
+    let zero = ZEROS
+        .iter()
+        .find(|&&zero| (zero..zero + 10).contains(&u32::from(c)))?;
+    char::from_u32(*zero)
 }
 
 /// Render the ECMA-402 default numeric fields with CLDR's classical `yMd`
@@ -558,7 +575,7 @@ fn format_default_numeric_parts(req: &CompReq) -> Option<Vec<(&'static str, Stri
     builder.alignment = Some(Alignment::Column);
     builder.year_style = Some(YearStyle::Full);
 
-    let date = Date::try_new_iso(req.year, req.month.into(), req.day.into()).ok()?;
+    let date = Date::try_new_iso(req.year, req.month, req.day).ok()?;
     let dtf = DateTimeFormatter::try_new((&locale).into(), builder.build_date().ok()?).ok()?;
     let mut sink = DatePartsSink::default();
     dtf.format(&date).write_to_parts(&mut sink).ok()?;
@@ -951,7 +968,6 @@ mod tests {
         assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn comp(
         locale: &str,
         year: Option<&str>,
@@ -1050,12 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_numeric_and_narrow_components_defer() {
-        // Numeric subsets retain the bespoke fallback.
-        assert_eq!(
-            comp("de", None, Some("numeric"), Some("numeric"), None),
-            None
-        );
+    fn narrow_components_defer() {
         // Narrow → None.
         assert_eq!(
             comp("en-US", None, Some("narrow"), Some("numeric"), None),

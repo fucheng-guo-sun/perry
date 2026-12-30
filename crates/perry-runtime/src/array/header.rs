@@ -89,6 +89,14 @@ pub(crate) fn array_has_named_layout(arr: *const ArrayHeader) -> bool {
     !live.is_null() && unsafe { !(*live).named.is_null() }
 }
 
+/// Is `length` past the dense store? The elements out there live in the named
+/// layout, so a walk of `0..length` visits up to 2^32 - 1 absent indices.
+pub(crate) fn array_is_sparse(arr: *const ArrayHeader) -> bool {
+    let live = clean_arr_ptr(arr);
+    // SAFETY: `clean_arr_ptr` returned the live head or null.
+    !live.is_null() && unsafe { (*live).length > (*live).capacity }
+}
+
 /// The element-kind fact of an array's layout (object model step 7): do its
 /// elements or `length` carry a descriptor — an accessor or non-default
 /// attributes on an index key, or on `length`? Those live as keys of the
@@ -445,7 +453,7 @@ pub(crate) fn clean_arr_ptr(arr: *const ArrayHeader) -> *const ArrayHeader {
         let addr = bits as usize;
         if bits >> 48 == 0
             && crate::value::addr_class::is_above_handle_band(addr)
-            && addr % std::mem::align_of::<crate::gc::GcHeader>() == 0
+            && addr.is_multiple_of(std::mem::align_of::<crate::gc::GcHeader>())
             && !matches!(
                 crate::arena::classify_heap_generation(addr),
                 crate::arena::HeapGeneration::Unknown
@@ -885,12 +893,11 @@ pub(crate) unsafe fn canonicalize_array_numeric_store_bits(
     // #6011: the raw-f64-or-holes invariant needs numeric stores canonicalized
     // exactly like the dense layout — an INT32-boxed store left verbatim would
     // read as NaN payload through the guard's raw-f64 loads.
-    if array_numeric_layout(arr) == Some(NumericArrayLayout::RawF64)
-        || array_has_raw_f64_holes_flag(arr)
+    if (array_numeric_layout(arr) == Some(NumericArrayLayout::RawF64)
+        || array_has_raw_f64_holes_flag(arr))
+        && let Some(number) = value_bits_to_number(value_bits)
     {
-        if let Some(number) = value_bits_to_number(value_bits) {
-            return number.to_bits();
-        }
+        return number.to_bits();
     }
     value_bits
 }
@@ -900,17 +907,17 @@ pub(crate) unsafe fn canonicalize_array_numeric_store_bits(
 #[inline(always)]
 pub(crate) fn canonicalize_array_numeric_store_value_from_flags(flags: u16, value: f64) -> f64 {
     let raw_layout = crate::gc::GC_ARRAY_RAW_F64_LAYOUT | crate::gc::GC_ARRAY_RAW_F64_HOLES;
-    if flags & raw_layout != 0 {
-        if let Some(number) = value_bits_to_number(value.to_bits()) {
-            return number;
-        }
+    if flags & raw_layout != 0
+        && let Some(number) = value_bits_to_number(value.to_bits())
+    {
+        return number;
     }
     value
 }
 
 #[inline]
 unsafe fn array_slot_bits(arr: *const ArrayHeader, index: usize) -> u64 {
-    let slot = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const u64;
+    let slot = crate::array::array_elements_ptr(arr) as *const u64;
     *slot.add(index)
 }
 
@@ -1480,7 +1487,6 @@ pub(crate) unsafe fn array_numeric_raw_f64_set_inbounds(
 }
 
 #[inline]
-
 /// [`array_numeric_raw_f64_push_inbounds`] for an already-resolved receiver.
 ///
 /// The append chain re-entered `clean_arr_ptr` — allocator-ownership plus
@@ -1567,13 +1573,17 @@ pub extern "C" fn js_array_mark_numeric_f64_layout(arr: *mut ArrayHeader) -> i32
         return 0;
     }
     unsafe {
-        if !array_slots_are_numeric(arr) {
+        // Every caller marks a literal it just filled with ordinary values.
+        debug_assert!(!crate::layout_slot::is_i32_layout(arr));
+        // One pass checks and canonicalizes; as in
+        // `refresh_array_numeric_layout_resolved`, any slot that is not a
+        // number (a hole included) drops both numeric-layout claims.
+        let dense = rebuild_array_numeric_raw_f64(arr);
+        if !dense {
             clear_array_numeric_layout(arr);
-            return 0;
         }
-        rebuild_array_numeric_raw_f64(arr);
+        i32::from(dense)
     }
-    1
 }
 
 #[unsafe(no_mangle)]

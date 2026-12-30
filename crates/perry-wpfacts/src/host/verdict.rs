@@ -26,7 +26,7 @@ fn start(
     name: &str,
 ) -> Option<&'static RealmEntry> {
     match &m.toks[t as usize] {
-        TokKind::Obj(tm, _) if !m.is_marker(t) => match m.tmpls[*tm as usize].kind {
+        TokKind::Obj(tm, _) => match m.tmpls[*tm as usize].kind {
             TmplKind::BObj { what, .. } => h.entry(what),
             _ => None,
         },
@@ -93,9 +93,7 @@ pub(crate) fn site(
     let mut value = None;
     let mut receivers = Vec::new();
     for &t in toks {
-        let Some(s) = start(m, h, t, name) else {
-            return None;
-        };
+        let s = start(m, h, t, name)?;
         // The chain from the receiver to the holder: each node unwritten.
         // A host instance (a birth's object) is no declaration of its own:
         // its own fields are `t`'s and its declaration `s` is its

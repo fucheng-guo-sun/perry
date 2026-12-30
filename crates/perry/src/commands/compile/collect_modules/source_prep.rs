@@ -152,7 +152,7 @@ impl<'a> PrepInputs<'a> {
             package_wildcard: config.package_wildcard,
             native_addon_paths: config.native_addon_paths,
             bunfs_root: config.bunfs_root,
-            debug_symbols: config.debug_symbols,
+            debug_symbols: config.debug_symbols || config.strict_eval || config.checks_stdlib_uses,
             cjs_demanded_exports: config.cjs_demanded_exports,
             cjs_wrap_closed: config.cjs_wrap_closed,
             defines: BranchDefines {
@@ -188,7 +188,7 @@ impl PrepConfig {
             compile_packages: ctx.compile_packages.clone(),
             package_wildcard: ctx.package_wildcard.clone(),
             native_addon_paths: ctx.native_addon_paths.clone(),
-            debug_symbols: ctx.debug_symbols,
+            debug_symbols: ctx.debug_symbols || ctx.strict_eval || ctx.checks_stdlib_uses(),
             cjs_demanded_exports: ctx.cjs_demanded_exports.clone(),
             cjs_wrap_closed: ctx.cjs_wrap_closed,
             expression_defines: ctx.parsed_defines.clone(),
@@ -291,7 +291,7 @@ pub(super) fn prepare_from_raw(
     canonical: &Path,
     class: PrepClass,
     inputs: &PrepInputs,
-) -> Result<PreparedSource> {
+) -> Result<Box<PreparedSource>> {
     // JSON module import: turn the data file into a native ESM module whose
     // default export is the parsed value.
     let raw_source = if class.is_json {
@@ -311,6 +311,10 @@ pub(super) fn prepare_from_raw(
             )
         })?;
         format!("export default {};\n", literal)
+    } else if let Some(text) = raw_source.strip_prefix('\u{feff}') {
+        // SWC counts its bytes from after the byte order mark; `toString` and
+        // the diagnostics read this text at its spans.
+        text.to_string()
     } else {
         raw_source
     };
@@ -359,16 +363,18 @@ pub(super) fn prepare_from_raw(
         let (wrapped, body_off) = wrap_commonjs_with_addon_paths(
             &raw_source,
             canonical,
-            inputs.target,
-            class.is_entry,
-            Some(RequirePackages {
-                listed: inputs.compile_packages,
-                wildcard: inputs.package_wildcard,
-            }),
-            Some(inputs.native_addon_paths),
-            inputs.cjs_demanded_exports.get(canonical),
-            inputs.cjs_wrap_closed,
-            inputs.defines,
+            crate::commands::compile::cjs_wrap::WrapOptions {
+                target: inputs.target,
+                is_entry_module: class.is_entry,
+                compile_packages: Some(RequirePackages {
+                    listed: inputs.compile_packages,
+                    wildcard: inputs.package_wildcard,
+                }),
+                native_addon_paths: Some(inputs.native_addon_paths),
+                demanded_exports: inputs.cjs_demanded_exports.get(canonical),
+                closed_program: inputs.cjs_wrap_closed,
+                defines: inputs.defines,
+            },
             &mut messages,
             Some(&mut computed_require_warnings),
         );
@@ -405,7 +411,7 @@ pub(super) fn prepare_from_raw(
             &source,
             inputs.compile_packages,
             canonical.parent().unwrap_or_else(|| Path::new(".")),
-            &canonical,
+            canonical,
             inputs.bunfs_root,
             !was_cjs_wrapped,
         )
@@ -448,7 +454,7 @@ pub(super) fn prepare_from_raw(
         }
         _ => None,
     };
-    Ok(PreparedSource {
+    Ok(Box::new(PreparedSource {
         class_family_syntax,
         source,
         was_cjs_wrapped,
@@ -459,11 +465,12 @@ pub(super) fn prepare_from_raw(
         stdlib_modules,
         loader_call_specifiers,
         debug_prefix_line_count,
-    })
+    }))
 }
 
 /// Whether to keep where each CommonJS module body lands in its wrapped text:
-/// for source locations (`--debug-symbols`), and with the facts dump on, so
+/// for source locations (`--debug-symbols`, `perry.eval = "error"`), for the checks of what a
+/// module calls, and with the facts dump on, so
 /// the ledger maps its wrapped-coordinate sites back to the source
 /// (`W` records of the dump; nothing is emitted without the dump).
 fn capture_wrap_offsets(debug_symbols: bool) -> bool {
@@ -485,7 +492,7 @@ pub(super) enum ReadSource {
         require_specs: Vec<String>,
         /// The relative `require` targets with a `.node` extension, in order.
         node_targets: Vec<PathBuf>,
-        prepared: Result<PreparedSource>,
+        prepared: Result<Box<PreparedSource>>,
     },
 }
 
@@ -538,7 +545,7 @@ impl Prefetched {
         match &self.read {
             Ok(ReadSource::NeedsWalk(raw)) => raw.len(),
             Ok(ReadSource::Prepared { prepared, .. }) => {
-                prepared.as_ref().map_or(0, PreparedSource::bytes)
+                prepared.as_ref().map_or(0, |prepared| prepared.bytes())
             }
             Err(_) => 0,
         }
@@ -645,7 +652,7 @@ enum KeptSource {
     Prepared {
         class: PrepClass,
         read: KeptRead,
-        prepared: PreparedSource,
+        prepared: Box<PreparedSource>,
         /// The file system questions the preparation asked.
         evidence: Evidence,
     },
@@ -742,7 +749,7 @@ impl PreparedSources {
             KeptSource::Prepared {
                 class,
                 read: KeptRead::AfterRewrite { raw_source },
-                prepared: prepared.clone(),
+                prepared: Box::new(prepared.clone()),
                 evidence,
             },
         );
@@ -795,7 +802,7 @@ impl PreparedSources {
         canonical: &Path,
         class: PrepClass,
         raw_source: &str,
-    ) -> Option<(PreparedSource, Evidence)> {
+    ) -> Option<(Box<PreparedSource>, Evidence)> {
         if matches!(self.modules.get(canonical)?, KeptSource::Normalized { .. }) {
             return None;
         }
@@ -1035,10 +1042,10 @@ impl SourcePrefetch {
                     if state.finished {
                         return;
                     }
-                    if state.ready_bytes <= READY_BYTES_LIMIT {
-                        if let Some(next) = state.next() {
-                            break next;
-                        }
+                    if state.ready_bytes <= READY_BYTES_LIMIT
+                        && let Some(next) = state.next()
+                    {
+                        break next;
                     }
                     state = self
                         .changed

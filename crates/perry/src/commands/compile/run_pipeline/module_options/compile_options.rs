@@ -76,7 +76,7 @@ pub(super) fn build(
         imported_vars,
     } = routes;
     // Type aliases from all modules
-    let type_alias_map = std::sync::Arc::clone(&all_type_aliases);
+    let type_alias_map = std::sync::Arc::clone(all_type_aliases);
 
     // Resolve the CLI's short target name (ios/android/etc.) to
     // an LLVM triple. `None` falls through to the host default
@@ -163,8 +163,8 @@ pub(super) fn build(
         program_class_shape_ids: Default::default(),
         program_facts: Default::default(),
         program_layouts: Default::default(),
-        gc_effects: std::sync::Arc::clone(&gc_effects),
-        object_literal_method_candidates: std::sync::Arc::clone(&object_literal_method_candidates),
+        gc_effects: std::sync::Arc::clone(gc_effects),
+        object_literal_method_candidates: std::sync::Arc::clone(object_literal_method_candidates),
         imported_enums,
         type_aliases: type_alias_map,
         imported_func_param_counts: imported_param_counts,
@@ -199,7 +199,7 @@ pub(super) fn build(
             path,
             is_entry,
             &args.output_type,
-            &native_provider_installs,
+            native_provider_installs,
             super::super::super::import_consts::owners(ctx, path),
             ctx.may_take_uncaught,
         ),
@@ -259,7 +259,7 @@ pub(super) fn build(
         // JSON reports only need the offset already carried by HIR.
         module_source: if args.debug_symbols
             || opt_report_format == Some(OptReportFormat::Text)
-            || args.emit_types.is_some()
+            || args.compiler.emit_types.is_some()
             || perry_codegen::fallback_diag::enabled()
             || perry_codegen::verify_facts::enabled()
         {
@@ -278,7 +278,7 @@ pub(super) fn build(
         debug_source_line_offset: if args.debug_symbols
             || perry_codegen::fallback_diag::enabled()
             || opt_report_format == Some(OptReportFormat::Text)
-            || args.emit_types.is_some()
+            || args.compiler.emit_types.is_some()
         {
             ctx.cjs_wrap_debug_sources
                 .get(path)

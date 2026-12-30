@@ -8,35 +8,13 @@ use crate::model::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Model {
-    /// LEDGER: the first unknown value of operand `n` and why it is
-    /// unknown. ⊤ names the seed of its first-arrival path; a contract
-    /// function's parameter marker is the unit edge; no value at all is an
-    /// unexecuted or dead operand. `None`: every value is known.
     fn diagnostic_unknown(&self, n: NodeId) -> Option<(Result<Unknown, String>, NodeId)> {
         let v = &self.nodes[n as usize];
         if v.pts.contains_tok(TOP) {
             let (root, origin) = self.diagnostic_root(n);
             return Some((crate::ledger::classify(&origin).ok_or(origin), root));
         }
-        let toks = v.pts.to_sorted();
-        if toks.is_empty() && v.prim == 0 {
-            return Some((Ok(Unknown::NoValues), n));
-        }
-        // An argument marker stands for the parameter markers it reaches
-        // (DECISIONS 44).
-        let marker = toks.iter().find(|&&t| self.is_marker(t))?;
-        let param = self
-            .marker_members(*marker)
-            .into_iter()
-            .find_map(|t| self.param_marker.get(&t).copied());
-        Some((
-            Ok(match param {
-                Some((_, u32::MAX)) => Unknown::UnitEdgeThis,
-                Some(_) => Unknown::UnitEdgeParameter,
-                None => Unknown::UnitEdgeMarker,
-            }),
-            n,
-        ))
+        (v.pts.is_empty() && v.prim == 0).then_some((Ok(Unknown::NoValues), n))
     }
 
     /// The `causes` field of a site record: one entry per open operand.
@@ -102,7 +80,7 @@ pub(crate) fn collect(g: &Gen) -> Vec<String> {
             ("callee", s.callee),
         ]);
         out.push(format!("{{\"record\":\"site\",\"file\":{},\"function\":{},\"start\":{},\"end\":{},\"kind\":{},\"key\":{},\"origin\":{},\"causes\":{causes},\"receiver\":{},\"index\":{},\"callee\":{},\"result\":{},\"call\":{},\"raw\":{},\"builtins\":{},\"args\":{},\"spread\":{}}}",
-            quote(&g.modules[s.module as usize].0),s.function,s.start,s.end,quote(s.kind),quote(&s.key),quote(s.origin),
+            quote(g.modules[s.module as usize].0),s.function,s.start,s.end,quote(s.kind),quote(&s.key),quote(s.origin),
             opt(s.receiver),opt(s.index),opt(s.callee),s.result,opt(s.call),
             nums(raw.into_iter().flatten()),strings(bi.into_iter().flatten().cloned()),
             nums(call.into_iter().flat_map(|c|c.args.iter())),nums(call.into_iter().flat_map(|c|c.spread.iter()))));
@@ -112,13 +90,8 @@ pub(crate) fn collect(g: &Gen) -> Vec<String> {
         let module = g.modules.get(f.module as usize);
         let src = module.and_then(|(_, m)| m.closure_source_text.get(&f.func_id));
         let span = src.and_then(|s| s.source_span).unwrap_or((0, 0));
-        let declaration_key = g
-            .stand_in_fc
-            .get(&f.token)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| crate::fn_contract_name(g, i as FnIdx).0);
         out.push(format!("{{\"record\":\"function\",\"id\":{i},\"hirId\":{},\"declarationKey\":{},\"file\":{},\"name\":{},\"start\":{},\"end\":{},\"params\":{},\"this\":{},\"result\":{},\"rest\":{},\"parent\":{},\"escape\":{}}}",
-            f.func_id,quote(&declaration_key),quote(module.map_or("",|(p,_)|*p)),quote(&f.name),span.0,span.1,nums(&f.params),f.this,f.ret,opt(f.rest),opt((f.parent!=NO_FN).then_some(f.parent)),
+            f.func_id,quote(&f.name),quote(module.map_or("",|(p,_)|*p)),quote(&f.name),span.0,span.1,nums(&f.params),f.this,f.ret,opt(f.rest),opt((f.parent!=NO_FN).then_some(f.parent)),
             quote(m.escaped.get(&f.token).map_or("",|r|&m.reasons[*r as usize]))));
     }
     for (i, t) in m.tmpls.iter().enumerate() {
@@ -204,7 +177,7 @@ pub(crate) fn collect(g: &Gen) -> Vec<String> {
         };
         out.push(format!("{{\"record\":\"token\",\"id\":{i},\"kind\":{},\"name\":{},\"layout\":{},\"function\":{},\"context\":{},\"bound\":{},\"escape\":{},\"marker\":{},\"closedMarker\":{}}}",
             quote(kind),quote(&m.tok_name(i as Tok)),opt(layout),opt(function),opt(context),bound,
-            quote(m.escaped.get(&(i as Tok)).map_or("",|r|&m.reasons[*r as usize])), m.is_marker(i as Tok), m.closed_marker(i as Tok)));
+            quote(m.escaped.get(&(i as Tok)).map_or("",|r|&m.reasons[*r as usize])), false, false));
     }
 
     // FCT slice 0: where each token first escaped, every cause of an
@@ -220,11 +193,19 @@ pub(crate) fn collect(g: &Gen) -> Vec<String> {
     // An unknown call's `protocol`: a runtime protocol step the solver runs
     // on a token (`Model::protocol_calls`: ToPrimitive, iteration), one per
     // token and made for no one program call, so its `source` is itself.
+    // Its `unseen`: made by a native that unknown code called itself
+    // (`Model::esc_call`), for no program call either.
+    let unseen = |c: CallId| {
+        m.esc_call != u32::MAX
+            && m.calls
+                .get(c as usize)
+                .is_some_and(|s| s.region == m.esc_call)
+    };
     if let Some(d) = m.diagnostic.as_ref() {
         for (c, (n, top)) in &d.unknown_calls {
             let (root, origin) = n.map_or((NO_NODE, String::new()), |n| m.diagnostic_root(n));
-            out.push(format!("{{\"record\":\"unknown-call\",\"call\":{c},\"source\":{},\"protocol\":{},\"node\":{},\"top\":{top},\"root\":{root},\"rootFunction\":{},\"label\":{},\"origin\":{}}}",
-                opt(src_call(Some(*c))), m.protocol_calls.contains(c), opt(*n), opt(m.diagnostic_owner(root)), quote(n.and_then(|n| m.labels.get(n as usize).copied()).unwrap_or("")), quote(&origin)));
+            out.push(format!("{{\"record\":\"unknown-call\",\"call\":{c},\"source\":{},\"protocol\":{},\"unseen\":{},\"node\":{},\"top\":{top},\"root\":{root},\"rootFunction\":{},\"label\":{},\"origin\":{}}}",
+                opt(src_call(Some(*c))), m.protocol_calls.contains(c), unseen(*c), opt(*n), opt(m.diagnostic_owner(root)), quote(n.and_then(|n| m.labels.get(n as usize).copied()).unwrap_or("")), quote(&origin)));
         }
         for (t, e) in &d.esc_first {
             // ROOTS1: an escape whose unknown value came out of an earlier
@@ -266,16 +247,6 @@ pub(crate) fn collect(g: &Gen) -> Vec<String> {
             out.push(format!("{{\"record\":\"entry-run\",\"function\":{f},\"token\":{ft},\"reason\":{},\"holder\":{}}}",
                 quote(m.reasons.get(*r as usize).map_or("", |s| s)), opt(*holder)));
         }
-        for (t, (w, n)) in &d.esc_why {
-            if let Some(&(f, i)) = m.param_marker.get(t) {
-                out.push(format!("{{\"record\":\"param-escape\",\"token\":{t},\"function\":{f},\"index\":{i},\"marker\":{},\"why\":{},\"node\":{}}}",
-                    quote(&m.tok_name(*t)), quote(w), opt(*n)));
-            }
-        }
-        for (n, name, i, k) in &d.stand_in_params {
-            out.push(format!("{{\"record\":\"stand-in-param\",\"node\":{n},\"callee\":{},\"index\":{i},\"key\":{}}}",
-                quote(name), k.as_deref().map_or("null".into(), quote)));
-        }
         for (t, c) in &d.esc_causes {
             out.push(format!(
                 "{{\"record\":\"escape-cause\",\"token\":{t},\"cause\":{}}}",
@@ -292,50 +263,11 @@ pub(crate) fn collect(g: &Gen) -> Vec<String> {
         }
     }
 
-    // PUB: read existing ownership/member maps, without settling or creating flow.
-    for (&t, &(f, index)) in &m.param_marker {
-        out.push(format!(
-            "{{\"record\":\"parameter-marker\",\"token\":{t},\"function\":{f},\"index\":{index}}}"
-        ));
-    }
-    for (t, _) in m
-        .toks
-        .iter()
-        .enumerate()
-        .filter(|(t, _)| m.is_marker(*t as Tok))
-    {
-        let t = t as Tok;
-        let home = m.arg_marker_node.get(&t).copied();
-        nodes.extend(home);
-        let param = home
-            .and_then(|n| m.param_at.get(&n))
-            .map_or("null".into(), |(f, i)| format!("[{f},{i}]"));
-        let parent = m.path_parent.get(&t).map_or("null".into(), |(p, k)| {
-            format!(
-                "[{p},{}]",
-                k.map_or("null".into(), |a| quote(&m.atoms[a as usize]))
-            )
-        });
-        let keyed = m.keyed_parent.get(&t).map_or("null".into(), |(p, k)| {
-            format!("[{p},{}]", quote(&m.atoms[*k as usize]))
-        });
-        out.push(format!("{{\"record\":\"marker-route\",\"token\":{t},\"bare\":{},\"beside\":{},\"home\":{},\"parameter\":{param},\"members\":{},\"reach\":{},\"reachBase\":{},\"keyedParent\":{keyed},\"pathParent\":{parent}}}",
-            m.bare_marker(t),m.beside_values(t),opt(home),nums(m.arg_members.get(&t).into_iter().flatten()),opt(m.marker_reach.get(&t).copied()),opt(m.arg_reach_base.get(&t).copied())));
-    }
-    for (f, fi) in m.funcs.iter().enumerate() {
-        let f = f as FnIdx;
-        out.push(format!("{{\"record\":\"parameter-contract\",\"function\":{f},\"closed\":{},\"described\":{},\"closedValues\":{},\"contract\":{},\"foreign\":{}}}",
-            m.closed_params.contains_key(&f),m.closed_described.get(&f).map_or("null".into(), |v| format!("{:?}",v)),nums(m.closed_params.get(&f).into_iter().flatten()),m.contract_fns.contains(&f),g.stand_in_fc.contains_key(&fi.token)));
-        nodes.extend(m.closed_params.get(&f).into_iter().flatten());
+    // The dump schema includes an empty contract for each function.
+    for f in 0..m.funcs.len() {
+        out.push(format!("{{\"record\":\"parameter-contract\",\"function\":{f},\"closed\":false,\"described\":null,\"closedValues\":[],\"contract\":false,\"foreign\":false}}"));
     }
     if let Some(trace) = &m.diagnostic {
-        for (&n, (input, why)) in &trace.contract_inputs {
-            nodes.insert(n);
-            out.push(format!(
-                "{{\"record\":\"contract-input\",\"node\":{n},\"description\":{},\"why\":{why}}}",
-                quote(input)
-            ));
-        }
         for (&n, (src, why)) in &trace.pred {
             out.push(format!(
                 "{{\"record\":\"top-predecessor\",\"node\":{n},\"source\":{src},\"reason\":{}}}",
@@ -442,12 +374,9 @@ pub(crate) fn collect(g: &Gen) -> Vec<String> {
         let v = &m.nodes[n as usize];
         let toks = v.pts.to_sorted();
         let top = toks.contains(&TOP);
-        let marker_top = toks.iter().any(|&t| m.bare_marker(t));
+        let marker_top = false;
         let mut mask = v.prim as u32;
         for &t in &toks {
-            if m.is_marker(t) {
-                continue;
-            }
             mask |= match m.toks[t as usize] {
                 TokKind::Top => 0,
                 TokKind::Func(..)
@@ -479,19 +408,6 @@ pub(crate) fn collect(g: &Gen) -> Vec<String> {
             v.prim,nums(toks),quote(m.labels.get(n as usize).copied().unwrap_or("")),v.param(),v.obs,opt(top.then_some(root)),opt(top.then(|| m.diagnostic.as_ref().and_then(|d| d.top_by.get(&root).copied())).flatten()),quote(&if top&&m.explain{m.top_origin(n)}else{origin})));
     }
     out
-}
-
-/// The reason an unknown value contract is unknown and the unit that
-/// published it, as JSON (`null` when it is known or has no recorded reason).
-pub(crate) fn why_json(c: &crate::units::ValueContract) -> String {
-    match &c.why.0 {
-        Some((r, u)) if c.unknown => format!(
-            "{{\"reason\":{},\"unit\":{}}}",
-            quote(r),
-            u.as_deref().map_or("null".into(), quote)
-        ),
-        _ => "null".into(),
-    }
 }
 
 fn birth_gate(m: &Model, gate: Option<(Tok, Atom)>) -> String {

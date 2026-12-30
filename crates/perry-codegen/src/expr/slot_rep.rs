@@ -1,4 +1,4 @@
-//! Representation-selection Phase 1 (RFC `docs/representation-selection-rfc.md`):
+//! Representation-selection Phase 1 (`internals/representation.md`):
 //! canonical unboxed i32 storage for proven-integer locals.
 //!
 //! ## The structural inversion
@@ -17,7 +17,7 @@
 //!
 //! ## The mechanism (what Phase 2 builds on)
 //!
-//! - [`SlotRep`] is the seed of the RFC's representation lattice. `Boxed` is
+//! - [`SlotRep`] is the seed of the representation lattice. `Boxed` is
 //!   top and always sound; a local absent from `FnCtx::local_slot_reps` is
 //!   `Boxed`.
 //! - `FnCtx::local_slot_reps: HashMap<u32, SlotRep>` maps LocalId → selected
@@ -71,12 +71,13 @@
 //! reverts to the parallel-shadow model — keyed into the object cache).
 //! `PERRY_REPSEL_DEBUG=1` prints one line per canonical local at compile time.
 
+use crate::opt_report::ExplicitSelection;
 use std::collections::HashSet;
 
 use super::FnCtx;
 use crate::types::{DOUBLE, I32, I64};
 
-/// Slot representation for a function-local binding. Seed of the RFC's
+/// Slot representation for a function-local binding. Seed of the
 /// representation lattice — grows richer reps (F64, Ptr, …) in later phases.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SlotRep {
@@ -113,7 +114,7 @@ pub(crate) enum SlotRep {
     /// materializing, number-coercing) `js_get_string_pointer_unified`.
     /// Every specialized site keeps a fallback arm with the legacy sequence,
     /// so a type-annotation lie degrades to today's behavior, never to a
-    /// wrong-value coercion (RFC §5.5 acceptance contract).
+    /// wrong-value coercion (`internals/representation.md` §12).
     Str,
 }
 
@@ -207,12 +208,7 @@ pub(crate) fn report_context_denial(denial: Option<&'static str>) -> bool {
 pub(crate) fn canonical_i32_locals_enabled() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_CANONICAL_I32_LOCALS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *CACHED.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_CANONICAL_I32_LOCALS"))
 }
 
 /// `PERRY_CANONICAL_STR_LOCALS` gate (repsel Phase 3a). Enabled by default;
@@ -223,12 +219,7 @@ pub(crate) fn canonical_i32_locals_enabled() -> bool {
 pub(crate) fn canonical_str_locals_enabled() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_CANONICAL_STR_LOCALS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *CACHED.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_CANONICAL_STR_LOCALS"))
 }
 
 fn repsel_debug_enabled() -> bool {
@@ -261,8 +252,10 @@ pub(crate) fn note_canonical_local(
             name,
             Some(id),
             crate::opt_report::Analysis::CanonicalSlot,
-            &format!("{rep:?}"),
-            (rep == SlotRep::Str && string_proven).then_some("string"),
+            ExplicitSelection {
+                rep: &format!("{rep:?}"),
+                ts: (rep == SlotRep::Str && string_proven).then_some("string"),
+            },
         );
     }
     if !repsel_debug_enabled() {
@@ -494,7 +487,7 @@ pub(crate) const PTR_SHAPE_SCALAR_REPLACED: &str = "scalar_replaced";
 /// element-shape-proven array (#7034 §3), and single-`Let` alias bindings. Any
 /// other bare reference disqualifies it. So a selected local whose uses are
 /// exclusively of that kind is proven and then has nowhere to spend the proof.
-/// `buildRows`'s `row` in `benchmarks/app-patterns/kernels/batch.ts` is the
+/// `buildRows`'s `row` in `benchmarks/apps/batch.ts` is the
 /// corpus example: its only use is `rows.push(row)`. The field reads happen
 /// later, through the array's own element-shape fact, on a different value.
 ///
@@ -882,15 +875,15 @@ pub(crate) fn collect_canonical_str_ineligible_locals(stmts: &[perry_hir::Stmt])
                     right,
                     ..
                 } => {
-                    if let Expr::LocalGet(id) = left.as_ref() {
-                        if !syntactic_str(right, self.declared) {
-                            self.out.insert(*id);
-                        }
+                    if let Expr::LocalGet(id) = left.as_ref()
+                        && !syntactic_str(right, self.declared)
+                    {
+                        self.out.insert(*id);
                     }
-                    if let Expr::LocalGet(id) = right.as_ref() {
-                        if !syntactic_str(left, self.declared) {
-                            self.out.insert(*id);
-                        }
+                    if let Expr::LocalGet(id) = right.as_ref()
+                        && !syntactic_str(left, self.declared)
+                    {
+                        self.out.insert(*id);
                     }
                 }
                 _ => {}

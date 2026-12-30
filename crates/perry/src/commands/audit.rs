@@ -15,41 +15,45 @@ use crate::OutputFormat;
 
 #[derive(Args, Debug)]
 pub struct AuditArgs {
-    /// Path to scan (file or directory, default: current directory)
+    /// File or directory to scan
     #[arg(default_value = ".")]
     pub path: String,
 
-    /// Application type hint
-    #[arg(long, default_value = "server")]
+    /// Kind of program: gui, server or cli
+    #[arg(long, default_value = "server", value_name = "TYPE")]
     pub app_type: String,
 
-    /// Minimum severity to report (all, critical, high)
-    #[arg(long, default_value = "all")]
+    /// Lowest severity to report, such as critical or high
+    #[arg(long, default_value = "all", value_name = "LEVEL")]
     pub severity: String,
 
-    /// Comma-separated rule IDs to ignore
-    #[arg(long, default_value = "")]
+    /// Rules to leave out, as a comma-separated list
+    #[arg(
+        long,
+        default_value = "",
+        value_name = "RULES",
+        hide_default_value = true
+    )]
     pub ignore: String,
 
-    /// Minimum passing grade (A, B, C, D). Grades below this cause exit code 1
-    #[arg(long, default_value = "D")]
+    /// Lowest grade that passes: A, B, C or D
+    #[arg(long, default_value = "D", value_name = "GRADE")]
     pub fail_on: String,
 
-    /// Enable AI-powered deep scan
+    /// Also scan with AI
     #[arg(long)]
     pub deep_scan: bool,
 
-    /// Verify service URL
-    #[arg(long, default_value = "https://verify.perryts.com")]
+    /// Address of the scan service
+    #[arg(
+        long,
+        default_value = "https://verify.perryts.com",
+        value_name = "URL",
+        help_heading = "Service"
+    )]
     pub verify_url: String,
 
-    /// #495: print the local behavioral SBOM produced at the last
-    /// compile (`audit.json` in the resolved cache dir, default
-    /// `node_modules/.cache/perry`, under the current project root).
-    /// Per-module list of stdlib symbols actually called,
-    /// keyed by source file with the owning npm package name when
-    /// the source lives under `node_modules/<pkg>/...`. When this
-    /// flag is set, the remote security scan is *not* invoked.
+    /// List the Node APIs each package uses, from the last compile, and scan nothing
     #[arg(long)]
     pub sbom: bool,
 }
@@ -159,6 +163,17 @@ pub fn grade_fails_threshold(grade: &str, threshold: &str) -> bool {
     grade_rank(grade) < grade_rank(threshold)
 }
 
+/// What the audit service looks for and what fails it.
+pub struct AuditRules<'a> {
+    pub app_type: &'a str,
+    pub severity: &'a str,
+    /// Rule names, separated by commas.
+    pub ignore: &'a str,
+    /// The lowest grade that passes.
+    pub fail_on: &'a str,
+    pub deep_scan: bool,
+}
+
 /// Core audit logic — reusable from publish.rs
 ///
 /// Synchronous: one multipart POST that the caller has nothing to overlap
@@ -166,13 +181,16 @@ pub fn grade_fails_threshold(grade: &str, threshold: &str) -> bool {
 pub fn run_audit_check(
     project_dir: &Path,
     verify_url: &str,
-    app_type: &str,
-    severity: &str,
-    ignore: &str,
-    fail_on: &str,
-    deep_scan: bool,
+    rules: AuditRules<'_>,
     format: OutputFormat,
 ) -> Result<AuditResponse> {
+    let AuditRules {
+        app_type,
+        severity,
+        ignore,
+        fail_on,
+        deep_scan,
+    } = rules;
     let files = collect_source_files(project_dir)?;
     if files.is_empty() {
         bail!("No .ts files found in {}", project_dir.display());
@@ -326,23 +344,23 @@ fn display_audit_results(audit: &AuditResponse, fail_on: &str) {
     }
 
     // Show deep scan findings if present
-    if let Some(ref deep) = audit.deep_scan_findings {
-        if !deep.is_empty() {
-            eprintln!();
-            eprintln!("  {} AI deep scan findings:", style("🔍").dim());
-            for finding in deep {
-                let location = match (&finding.file, finding.line) {
-                    (Some(f), Some(l)) => format!("{}:{}", f, l),
-                    (Some(f), None) => f.clone(),
-                    _ => String::new(),
-                };
-                eprintln!(
-                    "    [{}] {} {}",
-                    severity_style(&finding.severity),
-                    finding.message,
-                    style(&location).dim()
-                );
-            }
+    if let Some(ref deep) = audit.deep_scan_findings
+        && !deep.is_empty()
+    {
+        eprintln!();
+        eprintln!("  {} AI deep scan findings:", style("🔍").dim());
+        for finding in deep {
+            let location = match (&finding.file, finding.line) {
+                (Some(f), Some(l)) => format!("{}:{}", f, l),
+                (Some(f), None) => f.clone(),
+                _ => String::new(),
+            };
+            eprintln!(
+                "    [{}] {} {}",
+                severity_style(&finding.severity),
+                finding.message,
+                style(&location).dim()
+            );
         }
     }
 
@@ -455,11 +473,13 @@ pub fn run(args: AuditArgs, format: OutputFormat, _use_color: bool) -> Result<()
     let result = run_audit_check(
         &path,
         &args.verify_url,
-        &args.app_type,
-        &args.severity,
-        &args.ignore,
-        &args.fail_on,
-        args.deep_scan,
+        AuditRules {
+            app_type: &args.app_type,
+            severity: &args.severity,
+            ignore: &args.ignore,
+            fail_on: &args.fail_on,
+            deep_scan: args.deep_scan,
+        },
         format,
     );
 

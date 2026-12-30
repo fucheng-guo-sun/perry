@@ -6,6 +6,7 @@
 //!   t   = bits - RECEIVER_BIAS ; t <u SPAN                 else SLOW
 //!   [static ConstFn lanes: [recv] == lane.word -> call @B(slot, recv, args)]
 //!   v   = perry_probe_get(dir, t, key, hash)      (own, then the chain)
+//!         a primitive: perry_probe_get_value(dir, recv, key, hash)
 //!   v is a heap pointer, [v-8] & 0x80FF == CLOSURE,
 //!   [v].capture_count has no `this` capture                 else SLOW
 //!   [v.info.code == @B for a compile-time candidate body B -> call @B]
@@ -40,7 +41,6 @@ use crate::types::{DOUBLE, I1, I16, I32, I64, PTR};
 const EMPTY_SHAPE_DIR: &str = "@PERRY_EMPTY_SHAPE_DIR";
 
 /// Is the One Path method site available for this call?
-/// `PERRY_METHOD_SITE=0` at compile time keeps the old dispatcher (A/B).
 pub(crate) fn method_site_enabled(ctx: &FnCtx<'_>, property: &str, argc: usize) -> bool {
     site_target_enabled(ctx)
         && !(property.is_empty()
@@ -59,10 +59,6 @@ pub(crate) fn keyed_method_site_enabled(ctx: &FnCtx<'_>, argc: usize) -> bool {
 
 /// The method site's target and build conditions, independent of the key.
 fn site_target_enabled(ctx: &FnCtx<'_>) -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var("PERRY_METHOD_SITE").as_deref() == Ok("0")) {
-        return false;
-    }
     // The site addresses 8-byte slots behind the 16-byte object header and
     // compares an 8-byte receiver word. Both are the same on the LP64 targets
     // and on wasm32 (NaN-boxed words; `target_layout` pads the ILP32 header
@@ -151,8 +147,10 @@ pub(crate) fn emit_keyed_method_site(
         recv_box,
         lowered_args,
         &[],
-        &slow_l,
-        &merge_l,
+        CallExits {
+            decline_l: &slow_l,
+            merge_l: &merge_l,
+        },
         &mut results,
     );
     ctx.current_block = slow_idx;
@@ -269,11 +267,11 @@ pub(crate) fn writes_or_throws(e: &perry_hir::Expr) -> bool {
 }
 
 /// `GC_TYPE_OBJECT` as the `i8` an `obj_type` header byte holds.
-
+///
 /// Emit the site. `recv_box` and `lowered_args` are already evaluated and
 /// re-read from their roots; `feedback_site` is the typed-feedback site id the
 /// miss hands to the dispatcher; `method_id` the static dispatch id.
-
+///
 /// The site's key: its atom's bits (loaded from the string pool's handle
 /// global), the atom's compile-time hash, and the agent's directory.
 pub(crate) fn emit_site_key(ctx: &mut FnCtx<'_>, property: &str) -> (String, String, String) {
@@ -290,21 +288,26 @@ pub(crate) fn emit_site_key(ctx: &mut FnCtx<'_>, property: &str) -> (String, Str
     (dir, key_bits, hash)
 }
 
+/// Where the call goes on.
+#[derive(Clone, Copy)]
+pub(crate) struct CallExits<'a> {
+    pub(crate) decline_l: &'a str,
+    pub(crate) merge_l: &'a str,
+}
+
 /// Call the function value `value_bits` (`i64`) with `recv_box` as `this`
 /// when it is a live closure that takes `this` as its parameter: a
 /// compile-time candidate body (a static lane's body) directly, any other
 /// body through `js_closure_call{N}`. Anything else branches to `decline_l`.
 /// Pushes each call's (result, end label); every call block branches to
 /// `merge_l`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_function_value_call(
     ctx: &mut FnCtx<'_>,
     value_bits: &str,
     recv_box: &str,
     lowered_args: &[String],
     lanes: &[crate::codegen::static_constfn::StaticMethodLane],
-    decline_l: &str,
-    merge_l: &str,
+    CallExits { decline_l, merge_l }: CallExits<'_>,
     results: &mut Vec<(String, String)>,
 ) {
     use crate::expr::receiver_range::{RECEIVER_BIAS, RECEIVER_SPAN, emit_field_ptr, emit_handle};
@@ -641,7 +644,6 @@ pub(super) fn pure_member_path(ctx: &FnCtx<'_>, e: &perry_hir::Expr) -> bool {
 /// Emit the site. `recv_box` and `lowered_args` are already evaluated and
 /// re-read from their roots; `feedback_site` is the typed-feedback site id the
 /// slow call hands to the dispatcher; `method_id` the static dispatch id.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_method_site(
     ctx: &mut FnCtx<'_>,
     property: &str,
@@ -679,14 +681,17 @@ pub(crate) fn emit_method_site(
         Some(idx) => ctx.block_label(idx),
         None => lanes_l.clone(),
     };
-    // A primitive, a native handle: the slow call. So is a heap receiver
-    // other than an ordinary object (an array, a function, a collection)
-    // when the key names a builtin method: its direct entry
-    // (`emit_slow_call`) proves the receiver's kind, that it has no own key
-    // of the name and that its family's prototype is unmodified, and
-    // otherwise takes the universal dispatcher, so the probe's prototype
-    // walk would only find the same builtin.
-    let builtin = crate::builtin_proto::builtin_method(property, lowered_args.len()).is_some();
+    // The slow call takes a native handle, and a heap receiver the key's
+    // direct entry (`emit_slow_call`) names a builtin of: the entry
+    // proves the receiver's kind, that it has no own key of the name and that
+    // its family's prototype is unmodified, and otherwise takes the universal
+    // dispatcher, so the probe's prototype walk would only find the same
+    // builtin. Of the names an entry serves, those of a String alone, or of a
+    // String and an Array, leave every other heap receiver to the probe.
+    let families = crate::builtin_proto::builtin_entry_families(property, lowered_args.len());
+    let beyond_string = families & !crate::builtin_proto::STRING_FAMILY;
+    let builtin = beyond_string != 0;
+    let only_array = beyond_string == crate::builtin_proto::ARRAY_FAMILY;
     let kind_idx = builtin.then(|| ctx.new_block("msite.kind"));
     // MAPMIXED R-KIND-ARM (`SITE_DIRECT_MAP_ARM`): a heap receiver whose cell
     // kind is not an ordinary object is a realm-born Map whose member is the
@@ -698,11 +703,16 @@ pub(crate) fn emit_method_site(
         Some(idx) => ctx.block_label(idx),
         None => first_l.clone(),
     };
+    // A primitive has no layout word: `perry_probe_get_value` reads its family's
+    // prototype. With a direct entry for the name, the entry takes it.
+    let primitive_idx = (families == 0).then(|| ctx.new_block("msite.primitive"));
+    let answered_idx = primitive_idx.map(|_| ctx.new_block("msite.answered"));
+    let on_other = primitive_idx.map_or_else(|| slow_l.clone(), |idx| ctx.block_label(idx));
     let biased = {
         let blk = ctx.block();
         let bits = blk.bitcast_double_to_i64(recv_box);
         let fused = emit_fused_receiver_test(blk, &bits);
-        blk.cond_br(&fused.is_object_pointer, &on_object, &slow_l);
+        blk.cond_br(&fused.is_object_pointer, &on_object, &on_other);
         fused.biased
     };
     // A WeakMap/WeakSet is an ordinary cell: its birth layout word names it
@@ -720,12 +730,17 @@ pub(crate) fn emit_method_site(
         // GcHeader precedes the cell: obj_type @-8 (i8).
         let tp = emit_field_ptr(blk, &biased, -8);
         let ty = blk.load(crate::types::I8, &tp);
-        let ordinary = crate::target_layout::emit_gc_type_is_object(blk, crate::types::I8, &ty);
-        let other = match map_idx {
-            Some(m) => ctx.block_label(m),
-            None => slow_l.clone(),
-        };
-        ctx.block().cond_br(&ordinary, &on_ordinary, &other);
+        if only_array && map_idx.is_none() {
+            let array = crate::target_layout::emit_gc_type_is_array(blk, crate::types::I8, &ty);
+            blk.cond_br(&array, &slow_l, &on_ordinary);
+        } else {
+            let ordinary = crate::target_layout::emit_gc_type_is_object(blk, crate::types::I8, &ty);
+            let other = match map_idx {
+                Some(m) => ctx.block_label(m),
+                None => slow_l.clone(),
+            };
+            ctx.block().cond_br(&ordinary, &on_ordinary, &other);
+        }
     }
     if let Some(idx) = map_idx {
         ctx.current_block = idx;
@@ -785,8 +800,10 @@ pub(crate) fn emit_method_site(
             recv_box,
             lowered_args,
             lanes,
-            &slow_l,
-            &merge_l,
+            CallExits {
+                decline_l: &slow_l,
+                merge_l: &merge_l,
+            },
             &mut results,
         );
     }
@@ -933,6 +950,37 @@ pub(crate) fn emit_method_site(
         Some(arm) => crate::expr::layout_read::finish(ctx, arm, &answered),
         None => answered,
     };
+    let answered = match (primitive_idx, answered_idx) {
+        (Some(primitive), Some(join)) => {
+            let join_l = ctx.block_label(join);
+            let probed_end = ctx.block().label.clone();
+            ctx.block().br(&join_l);
+            ctx.current_block = primitive;
+            let (dir, key_bits, hash) = emit_site_key(ctx, property);
+            let recv_bits = ctx.block().bitcast_double_to_i64(recv_box);
+            let value = ctx.block().call(
+                DOUBLE,
+                "perry_probe_get_value",
+                &[
+                    (PTR, &dir),
+                    (I64, &recv_bits),
+                    (I64, &key_bits),
+                    (I64, &hash),
+                ],
+            );
+            let primitive_end = ctx.block().label.clone();
+            ctx.block().br(&join_l);
+            ctx.current_block = join;
+            ctx.block().phi(
+                DOUBLE,
+                &[
+                    (answered.as_str(), probed_end.as_str()),
+                    (value.as_str(), primitive_end.as_str()),
+                ],
+            )
+        }
+        _ => answered,
+    };
     let answered_bits = ctx.block().bitcast_double_to_i64(&answered);
     emit_function_value_call(
         ctx,
@@ -940,8 +988,10 @@ pub(crate) fn emit_method_site(
         recv_box,
         lowered_args,
         lanes,
-        &slow_l,
-        &merge_l,
+        CallExits {
+            decline_l: &slow_l,
+            merge_l: &merge_l,
+        },
         &mut results,
     );
 
@@ -1224,6 +1274,7 @@ pub(crate) fn emit_method_site_lookup_unless(
     property: &str,
     recv_box: &str,
     method_id: &str,
+    lanes: &[crate::codegen::static_constfn::StaticMethodLane],
     skip: &str,
 ) -> SiteLookup {
     let lookup_idx = ctx.new_block("msite.lookup");
@@ -1233,7 +1284,7 @@ pub(crate) fn emit_method_site_lookup_unless(
     let skip_end = ctx.block().label.clone();
     ctx.block().cond_br(skip, &join_l, &lookup_l);
     ctx.current_block = lookup_idx;
-    let looked = emit_method_site_lookup(ctx, property, recv_box, method_id, &[]);
+    let looked = emit_method_site_lookup(ctx, property, recv_box, method_id, lanes);
     debug_assert!(looked.on_map.is_none(), "a guarded lookup has no Map arm");
     let looked_end = ctx.block().label.clone();
     ctx.block().br(&join_l);
@@ -1297,21 +1348,29 @@ fn emit_by_name_test(blk: &mut crate::block::LlBlock, bits: &str) -> String {
     )
 }
 
+/// The identities of the site.
+#[derive(Clone, Copy)]
+pub(crate) struct MethodSiteIds<'a> {
+    pub(crate) feedback_site: &'a str,
+    pub(crate) method_id: &'a str,
+}
+
 /// The call half of a split site: `value` is [`SiteLookup::value`] re-read
 /// from its root below the arguments, `recv_box` likewise. A plain function
 /// value is called with the receiver as `this` (a compile-time candidate body
 /// by name, so it can be inlined); anything else is one runtime call,
 /// `js_method_call_split`, which dispatches by name or calls the read value.
 /// `args_buffer` emits the dispatcher's argument buffer, on that path only.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_method_site_call(
     ctx: &mut FnCtx<'_>,
     lookup: &SiteLookup,
     recv_box: &str,
     value: &str,
     lowered_args: &[String],
-    feedback_site: &str,
-    method_id: &str,
+    MethodSiteIds {
+        feedback_site,
+        method_id,
+    }: MethodSiteIds<'_>,
     args_buffer: impl FnOnce(&mut FnCtx<'_>) -> (String, String),
 ) -> String {
     if is_function_member_key(&lookup.property) {
@@ -1329,8 +1388,10 @@ pub(crate) fn emit_method_site_call(
         recv_box,
         lowered_args,
         &lookup.lanes,
-        &named_l,
-        &merge_l,
+        CallExits {
+            decline_l: &named_l,
+            merge_l: &merge_l,
+        },
         &mut results,
     );
     // Not a plain function value: one runtime call dispatches by name or

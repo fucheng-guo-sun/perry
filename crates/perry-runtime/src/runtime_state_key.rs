@@ -65,10 +65,9 @@ impl NamedStateKey {
     /// layout. Adds, accessors, and exotic receivers keep ordinary Set.
     pub(crate) fn write_value(self, target: f64, value: f64) {
         if let Some(obj) = crate::object::field_get_set::runtime_read_site::object_receiver(target)
+            && unsafe { self.write_existing(obj, value) || self.add_family(obj, value) }
         {
-            if unsafe { self.write_existing(obj, value) || self.add_family(obj, value) } {
-                return;
-            }
+            return;
         }
         let scope = crate::gc::RuntimeHandleScope::new();
         let target = scope.root_nanbox_f64(target);
@@ -239,6 +238,46 @@ impl NamedStateKey {
             ),
             None => crate::object::field_get_set::runtime_read_site::get(obj, self.bytes),
         }
+    }
+
+    /// `Get(obj, key)` when the layouts and this site's memo answer it: a
+    /// leaf, no getter runs and nothing is allocated. `None` for the rest.
+    pub(crate) unsafe fn probe_object(self, obj: *mut ObjectHeader) -> Option<f64> {
+        let atom = crate::string::atom_lookup(self.bytes, self.hash)
+            .filter(|&atom| crate::string::is_property_atom(atom))?;
+        let value = crate::object::layout_probe::site_memo::perry_probe_get_memo(
+            crate::object::shapes::ordinary_dir_addr(),
+            (obj as usize).wrapping_sub(perry_abi::RECEIVER_HANDLE_FLOOR) as i64,
+            crate::value::STRING_TAG | atom as u64,
+            self.memo?(),
+        );
+        (value.to_bits() != crate::value::TAG_HOLE).then_some(value)
+    }
+
+    /// `obj.key = value` as an emitted static store makes it. Can collect.
+    pub(crate) unsafe fn put_object(self, obj: *mut ObjectHeader, value: f64) {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let obj = scope.root_raw_mut_ptr(obj);
+        let value = scope.root_nanbox_f64(value);
+        let atom = match crate::string::atom_lookup(self.bytes, self.hash) {
+            Some(atom) if crate::string::is_property_atom(atom) => atom,
+            _ => crate::string::js_string_pool_atom(
+                self.bytes.as_ptr(),
+                self.bytes.len() as u32,
+                self.hash,
+                0,
+            ) as *const crate::StringHeader,
+        };
+        obj.with_mut_ptr::<ObjectHeader, _>(|obj| {
+            crate::object::layout_probe::perry_store_or_put(
+                crate::object::shapes::ordinary_dir_addr(),
+                crate::value::js_nanbox_pointer(obj as i64).to_bits(),
+                crate::value::STRING_TAG | atom as u64,
+                self.hash,
+                value.get_nanbox_f64(),
+                1,
+            )
+        });
     }
 
     /// Runtime-private state keeps own-only semantics, through the same word.

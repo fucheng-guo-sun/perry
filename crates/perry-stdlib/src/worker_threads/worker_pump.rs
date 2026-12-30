@@ -1,7 +1,7 @@
 //! Main-thread pump for worker events plus the stdin IPC bridge.
 //!
 //! Split out of `worker_threads.rs` to keep that file under the 2000-line lint
-//! cap (`scripts/check_file_size.sh`). Items are moved verbatim;
+//! cap (`scripts/check/check_file_size.sh`). Items are moved verbatim;
 //! `deliver_parent_port_message` is widened to
 //! `pub(super)` and the two `#[unsafe(no_mangle)]` entry points are re-exported from
 //! the parent module so `crate::worker_threads::js_worker_threads_*_pending`
@@ -215,11 +215,7 @@ fn dispatch_worker_event_with_ports(
 ) -> bool {
     // Collect (callback, web_event) pairs, then invoke OUTSIDE the WORKERS lock —
     // a listener may re-enter postMessage / terminate, which needs the lock again.
-    let (object_bits, callbacks, async_resources): (
-        u64,
-        Vec<(u64, bool, Option<Arc<AtomicBool>>)>,
-        [perry_runtime::async_hook_slots::AsyncResourceIds; 3],
-    ) = {
+    let (object_bits, callbacks, async_resources) = {
         let workers = WORKERS.lock().unwrap();
         let Some(worker) = workers.get(&worker_id) else {
             return false;
@@ -233,7 +229,7 @@ fn dispatch_worker_event_with_ports(
                 let once = l.once.then(|| l.fired.clone());
                 (l.callback_bits, l.web_event, once)
             })
-            .collect();
+            .collect::<Vec<_>>();
         (worker.object_bits, callbacks, worker.async_resources)
     };
 

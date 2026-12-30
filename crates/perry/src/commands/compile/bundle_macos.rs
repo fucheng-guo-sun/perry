@@ -7,6 +7,7 @@ use std::process::Command;
 
 use super::CompilationContext;
 use super::bundle_apple::{read_app_display_name, xml_escape};
+use super::bundle_ios::{AppBundle, BundleI18n};
 use crate::OutputFormat;
 
 fn app_icon_source(input: &Path) -> Option<PathBuf> {
@@ -126,24 +127,32 @@ fn write_bundle_files(layout: &MacosBundleLayout, linked_exe: &Path, plist: &str
 
 pub(super) fn bundle_for_macos(
     layout: &MacosBundleLayout,
-    linked_exe: &Path,
-    input: &Path,
-    ctx: &CompilationContext,
-    target: Option<&str>,
-    i18n_table: Option<&perry_transform::i18n::I18nStringTable>,
-    i18n_config: Option<&perry_transform::i18n::I18nConfig>,
-    format: OutputFormat,
+    bundle: &AppBundle<'_>,
 ) -> Result<(PathBuf, String)> {
+    let AppBundle {
+        exe_path: linked_exe,
+        target,
+        input,
+        ctx,
+        i18n,
+        format,
+        ..
+    } = *bundle;
+    let BundleI18n {
+        table: i18n_table,
+        config: i18n_config,
+    } = i18n;
+
     write_bundle_files(
         layout,
         linked_exe,
         &info_plist(ctx, input, &layout.executable),
     )?;
-    if linked_exe != layout.executable {
-        if let Some(parent) = linked_exe.parent() {
-            super::resources::copy_standalone_resource_dirs(input, parent);
-            super::resources::stage_native_library_artifacts(ctx, parent, format)?;
-        }
+    if linked_exe != layout.executable
+        && let Some(parent) = linked_exe.parent()
+    {
+        super::resources::copy_standalone_resource_dirs(input, parent);
+        super::resources::stage_native_library_artifacts(ctx, parent, format)?;
     }
     let resources = layout.app_dir.join("Contents/Resources");
     super::resources::copy_standalone_resource_dirs(input, &resources);

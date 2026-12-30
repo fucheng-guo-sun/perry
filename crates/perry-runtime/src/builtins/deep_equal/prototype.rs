@@ -40,10 +40,10 @@ const WELL_KNOWN: &[&str] = &[
 ];
 
 pub(super) fn differs(a: &RuntimeHandle<'_>, b: &RuntimeHandle<'_>) -> bool {
-    if let (Some(left), Some(right)) = (token(a.get_nanbox_f64()), token(b.get_nanbox_f64())) {
-        if left == right {
-            return false;
-        }
+    if let (Some(left), Some(right)) = (token(a.get_nanbox_f64()), token(b.get_nanbox_f64()))
+        && left == right
+    {
+        return false;
     }
     let scope = RuntimeHandleScope::new();
     let constructor = scope.root_nanbox_f64(get(a, "constructor"));
@@ -149,13 +149,13 @@ mod tests {
 
             assert_eq!(
                 crate::value::js_is_truthy(crate::builtins::js_util_is_deep_strict_equal(
-                    lit_v, dyn_v
+                    lit_v, dyn_v, 0.0
                 )),
                 1
             );
             assert_eq!(
                 crate::value::js_is_truthy(crate::builtins::js_util_is_deep_strict_equal(
-                    inst_v, dyn_v
+                    inst_v, dyn_v, 0.0
                 )),
                 0
             );

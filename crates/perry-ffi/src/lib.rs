@@ -43,8 +43,6 @@
 //! questions" section.
 
 #![deny(missing_docs)]
-// Weak runtime-layout references (`runtime_layouts`).
-#![feature(linkage)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod runtime_state_key;
@@ -98,7 +96,10 @@ pub use perry_native_registration::{
 mod handle;
 /// GC-proven reclamation of shared-band handle ids (#11453).
 pub mod handle_lifecycle;
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "public contract: extensions built against older releases still call it"
+)]
 pub use handle::gc_register_root_scanner;
 pub use handle::{
     GcMutableRootScanner, GcRootVisitor, Handle, HandleIdBuildHasher, HandleIdHasher,
@@ -129,7 +130,8 @@ pub use closure::{
     FN_ARROW, FN_BUILTIN, FN_NON_CONSTRUCTOR, FN_STRICT, JsBody, JsBody0, JsBody1, JsBody2,
     JsBody3, JsBody4, JsBody5, JsBody6, JsBody7, JsBody8, JsBody9, JsBody10, JsBody11, JsBody12,
     JsBody13, JsBody14, JsBody15, JsBody16, JsClosure, JsFunctionInfo, JsThis, RawClosureHeader,
-    alloc_closure, call_value, catch_throw, closure_capture_f64, set_closure_capture_f64,
+    alloc_closure, call_destroy_callback, call_value, catch_throw, closure_capture_f64,
+    set_closure_capture_f64,
 };
 pub use transient_roots::{TransientRootScope, TransientRootedAddr, TransientRootedNanbox};
 
@@ -156,7 +158,9 @@ pub use error::{
 };
 
 mod event_pump;
+mod http_refusal;
 pub use event_pump::{notify_main_thread, register_agent_event_pump, register_aux_event_pump};
+pub use http_refusal::refused_response;
 
 mod raw_net;
 pub use raw_net::{

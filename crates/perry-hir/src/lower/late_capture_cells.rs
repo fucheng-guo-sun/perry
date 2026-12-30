@@ -199,10 +199,10 @@ impl Early<'_> {
 
 /// Does `stmt` name the binding `id`, nested functions included?
 fn mentions(stmt: &Stmt, id: LocalId) -> bool {
-    if let Stmt::Let { id: declared, .. } = stmt {
-        if *declared == id {
-            return true;
-        }
+    if let Stmt::Let { id: declared, .. } = stmt
+        && *declared == id
+    {
+        return true;
     }
     if let Stmt::PreallocateBoxes(ids) | Stmt::PreallocateTdzBoxes(ids) = stmt {
         return ids.contains(&id);
@@ -421,7 +421,7 @@ fn is_empty_cell(id: LocalId) -> Expr {
 /// Does evaluating `e` always read the binding `id` first, with its check?
 fn always_checks(e: &Expr, id: LocalId) -> bool {
     match e {
-        Expr::Binary { left, right, .. } => always_checks(left, id) || always_checks(right, id),
+        Expr::Binary { .. } => crate::walker::any_expr_child(e, |child| always_checks(child, id)),
         Expr::Sequence(items) => match items.first() {
             Some(Expr::Conditional { condition, .. }) => {
                 let condition = match condition.as_ref() {

@@ -44,9 +44,7 @@ pub(crate) enum FnCtorShape {
     DynCtor(DynFnCtorKind),
     /// `var f = async function () {};` — a function-literal var, recorded so
     /// a later `f.constructor` resolves to the right dynamic ctor kind.
-    #[allow(dead_code)]
-    // payload retained for the planned `f.constructor` kind resolution; matched only via `_` today
-    FnLiteral(DynFnCtorKind),
+    FnLiteral,
     /// A single-assignment helper of the form
     /// `function (_eval) { return [new] _eval(sourceName); }`.  Calls that pass
     /// the unshadowed global `eval` can lower the constant source AOT while
@@ -324,10 +322,10 @@ pub(crate) fn build_fn_ctor_env(module: &ast::Module) -> FnCtorEnv {
         if *decl_count != 1 || writes.get(name).copied().unwrap_or(0) != 0 {
             continue;
         }
-        if let Some(expr) = init {
-            if let Some(kind) = fn_literal_kind_of(expr) {
-                fn_literal_vars.insert(name.clone(), kind);
-            }
+        if let Some(expr) = init
+            && let Some(kind) = fn_literal_kind_of(expr)
+        {
+            fn_literal_vars.insert(name.clone(), kind);
         }
     }
     // Top-level function DECLARATIONS too (`async function f() {}` then
@@ -399,9 +397,8 @@ pub(crate) fn build_fn_ctor_env(module: &ast::Module) -> FnCtorEnv {
                     env.entries.insert(name.clone(), FnCtorShape::Str(s));
                 } else if let Some(kind) = dyn_fn_ctor_kind_of(expr, &fn_literal_vars) {
                     env.entries.insert(name.clone(), FnCtorShape::DynCtor(kind));
-                } else if let Some(kind) = fn_literal_kind_of(expr) {
-                    env.entries
-                        .insert(name.clone(), FnCtorShape::FnLiteral(kind));
+                } else if fn_literal_kind_of(expr).is_some() {
+                    env.entries.insert(name.clone(), FnCtorShape::FnLiteral);
                 }
             }
             _ => {}

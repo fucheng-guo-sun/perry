@@ -8,18 +8,16 @@ unsafe extern "C" {
 fn marked_error(value: f64) -> worker_error::WorkerErrorMessage {
     js_worker_threads_mark_as_uncloneable(value);
     assert!(clone::try_clone_message(value, js_undefined()).is_err());
-    let result = worker_error_message(value);
-    result
+
+    worker_error_message(value)
 }
 
+type Text = Option<Vec<u8>>;
+
+/// The name, the message, the stack and the cause.
 fn diagnostics(
     value: worker_error::WorkerErrorMessage,
-) -> (
-    Vec<u8>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<Box<SerializedValue>>,
-) {
+) -> (Vec<u8>, Text, Text, Option<Box<SerializedValue>>) {
     match value.value {
         SerializedValue::Error {
             name,

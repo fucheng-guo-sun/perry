@@ -1,5 +1,6 @@
 //! Validation of an explicit `--target` name before anything is compiled.
 
+use crate::commands::install::scanner::typosquat::levenshtein;
 use anyhow::{Result, bail};
 
 /// `--target` names routed to a dedicated codegen backend by the dispatch
@@ -9,6 +10,17 @@ use anyhow::{Result, bail};
 /// these lists so backend target coverage cannot drift (#13717).
 pub(super) const WEB_LEGACY_TARGET_NAMES: &[&str] = &[super::super::web_target::WEB_LEGACY];
 pub(super) const WEB_PAGE_TARGET: &str = super::super::web_target::WEB;
+
+/// Which `perry-host.js` the module of a web page needs.
+#[derive(Clone, Copy)]
+pub(super) enum WebHost {
+    #[cfg(feature = "target-wasi")]
+    Plain,
+    /// The program draws through `perry/ui`.
+    Dom,
+    /// The program is constant output (`tiny_program`).
+    Tiny,
+}
 pub(super) const IOS_WIDGET_TARGET_NAMES: &[&str] = &["ios-widget", "ios-widget-simulator"];
 pub(super) const WATCHOS_WIDGET_TARGET_NAMES: &[&str] =
     &["watchos-widget", "watchos-widget-simulator"];
@@ -50,8 +62,16 @@ pub(super) fn validate_explicit_target(target: Option<&str>) -> Result<()> {
             .flat_map(|group| group.iter())
             .copied(),
     );
+    let close = supported
+        .iter()
+        .map(|known| (levenshtein(name, known), known))
+        .min()
+        .filter(|(edits, _)| *edits <= 2)
+        .map_or(String::new(), |(_, known)| {
+            format!(" Did you mean `{known}`?")
+        });
     bail!(
-        "--target '{name}': unknown target name. Supported targets: {}.",
+        "--target '{name}': unknown target name.{close}\nSupported targets: {}.",
         supported.join(", "),
     )
 }

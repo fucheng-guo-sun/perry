@@ -146,7 +146,6 @@ impl Model {
                         // construction, whose prototype chain is NewTarget's.
                         TokKind::BuiltinFn(Native::Member { identity, .. })
                             if origin != TOP
-                                && !self.unit_mode
                                 && builtins::declared_super_construct(identity).is_some() =>
                         {
                             let e = builtins::declared_super_construct(identity).expect("guarded");
@@ -242,11 +241,11 @@ impl Model {
             }
             Cons::ThisFrom { recv } => {
                 for &t in toks {
-                    if let TokKind::Func(f, _) = self.toks[t as usize] {
-                        if !self.funcs[f as usize].lexical_this {
-                            let this = self.this_any(t);
-                            self.edge(recv, this);
-                        }
+                    if let TokKind::Func(f, _) = self.toks[t as usize]
+                        && !self.funcs[f as usize].lexical_this
+                    {
+                        let this = self.this_any(t);
+                        self.edge(recv, this);
                     }
                 }
             }

@@ -38,6 +38,7 @@
 //! re-derives class, slot and kind from the object and aborts, naming the
 //! site, on a mismatch.
 
+use crate::expr::record_value::FactsRecord;
 use anyhow::Result;
 use perry_hir::Expr;
 
@@ -397,6 +398,9 @@ pub(crate) fn class_method_absent(ctx: &FnCtx<'_>, member: &Expr, property: &str
         .map_or_else(Vec::new, |call| call.absent.clone())
 }
 
+/// Whether every class is named, the body of each class, and the classes without the method.
+pub(crate) type MethodSwitch = (bool, Vec<(u32, String, crate::DirectAbi)>, Vec<u32>);
+
 /// R5: the whole receiver of the call of `member`, where the facts name a
 /// body for every value it may hold (`ElisionFacts::class_method_calls`), or
 /// say that its class lacks the method (the third answer, the absent classes),
@@ -408,7 +412,7 @@ pub(crate) fn class_method_switch(
     object: &Expr,
     member: &Expr,
     property: &str,
-) -> Option<(bool, Vec<(u32, String, crate::DirectAbi)>, Vec<u32>)> {
+) -> Option<MethodSwitch> {
     let Expr::PropertyGet { byte_offset, .. } = member else {
         return None;
     };
@@ -434,13 +438,13 @@ pub(crate) fn class_method_switch(
 }
 
 pub(crate) fn receiver_checked(ctx: &FnCtx<'_>, object: &Expr) {
-    if crate::verify_facts::enabled() {
-        if let Some((r, _)) = receiver(ctx, object) {
-            crate::verify_facts::covered(
-                crate::verify_facts::Fact::Receiver,
-                || serde_json::json!({"classes":r.class_ids,"nullable":r.nullable,"guarded":r.checked}),
-            );
-        }
+    if crate::verify_facts::enabled()
+        && let Some((r, _)) = receiver(ctx, object)
+    {
+        crate::verify_facts::covered(
+            crate::verify_facts::Fact::Receiver,
+            || serde_json::json!({"classes":r.class_ids,"nullable":r.nullable,"guarded":r.checked}),
+        );
     }
 }
 
@@ -538,7 +542,7 @@ pub(crate) fn note_tested(ctx: &mut FnCtx<'_>, object: &Expr) {
     }
 }
 
-fn tested_in_block(ctx: &FnCtx<'_>, object: &Expr) -> bool {
+pub(crate) fn tested_in_block(ctx: &FnCtx<'_>, object: &Expr) -> bool {
     stable_binding(ctx, object).is_some_and(|b| {
         ctx.wpfacts_tested
             .iter()
@@ -563,7 +567,7 @@ pub(crate) fn proves_number(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
 /// The receiver is not a heap object: a scalar-replaced local, or `this` of
 /// a constructor inlined into one. Its reads take the scalar slot route in
 /// `property_get`, not [`try_lower_get`], so the proof does not select them.
-fn scalar_receiver(ctx: &FnCtx<'_>, object: &Expr) -> bool {
+pub(crate) fn scalar_receiver(ctx: &FnCtx<'_>, object: &Expr) -> bool {
     match object {
         Expr::LocalGet(id) => ctx.scalar_replaced.contains_key(id),
         Expr::This => !ctx.scalar_ctor_target.is_empty(),
@@ -659,10 +663,10 @@ pub(crate) fn facts_store(
 /// code. A scalar-replaced local is no object at all: its store writes a
 /// slot of the frame. Asks only; consumes no fact.
 pub(crate) fn quiet_store(ctx: &FnCtx<'_>, object: &Expr, property: &str) -> bool {
-    if let Expr::LocalGet(id) = object {
-        if ctx.scalar_replaced.contains_key(id) {
-            return true;
-        }
+    if let Expr::LocalGet(id) = object
+        && ctx.scalar_replaced.contains_key(id)
+    {
+        return true;
     }
     if ctx.wpfacts.is_empty() || ctx.wpfacts_off {
         return false;
@@ -691,9 +695,6 @@ pub(crate) fn family_slot(
     let Some(fam) = ctx.program_layouts.families.get(&cid) else {
         return Ok(None);
     };
-    if !crate::layout_desc::layouts_enabled(true, ctx.target_triple) {
-        return Ok(None);
-    }
     let at = |keys: &[(crate::layout_families::FamilyKey, u32)]| {
         keys.iter().find(|(k, _)| *k == property).map(|(_, s)| *s)
     };
@@ -1265,7 +1266,7 @@ pub(crate) fn emit_witness(
             );
             (
                 select_by_class(ctx, &biased, p, |s| s.to_string()),
-                select_by_class(ctx, &biased, p, &off_of),
+                select_by_class(ctx, &biased, p, off_of),
             )
         };
         let flags = flags
@@ -1319,7 +1320,7 @@ pub(crate) fn emit_witness(
             &(super::receiver_range::RECEIVER_BIAS as i64).to_string(),
         );
         let slot = select_by_class(ctx, &biased, p, |s| s.to_string());
-        (slot, select_by_class(ctx, &biased, p, &off_of))
+        (slot, select_by_class(ctx, &biased, p, off_of))
     };
     let blk = ctx.block();
     let key_box = blk.load(DOUBLE, &key_handle_global);
@@ -1403,10 +1404,10 @@ pub(crate) fn selector_order(
         return Some(of(true).chain(of(false)).collect());
     }
     let mut held = of(true).map(|i| slots[i]);
-    if let Some(first) = held.next() {
-        if held.any(|s| s != first) {
-            return None;
-        }
+    if let Some(first) = held.next()
+        && held.any(|s| s != first)
+    {
+        return None;
     }
     Some(of(false).chain(of(true)).collect())
 }
@@ -1677,23 +1678,25 @@ pub(crate) fn try_lower_get(
             llvm_ty: DOUBLE,
             value: value.clone(),
         },
-        Some(BoundsState::Guarded {
-            guard_id: "wpfacts_t0".to_string(),
-        }),
-        None,
-        Some(BufferAccessMode::CheckedNative),
-        None,
-        None,
-        None,
-        Vec::new(),
-        Vec::new(),
-        false,
-        false,
-        vec![
-            format!("field={property}"),
-            format!("field_index={}", p.slot),
-            format!("receiver_proof=wpfacts:{}", p.binding),
-        ],
+        FactsRecord {
+            bounds_state: Some(BoundsState::Guarded {
+                guard_id: "wpfacts_t0".to_string(),
+            }),
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::CheckedNative),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: None,
+            extra_consumed_facts: Vec::new(),
+            extra_rejected_facts: Vec::new(),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("field={property}"),
+                format!("field_index={}", p.slot),
+                format!("receiver_proof=wpfacts:{}", p.binding),
+            ],
+        },
     );
     record(ctx, site, "get", property, &p);
     Ok(Some(value))
@@ -1913,10 +1916,6 @@ pub(crate) fn prove_store(
 /// null/undefined). The element access may then skip its receiver test and
 /// owner-brand test; the bounds test stays (a detached owner has length 0).
 pub(crate) fn ta_field_kind(ctx: &FnCtx<'_>, ta_expr: &Expr) -> Option<u8> {
-    // `PERRY_FACTS_ELIDE_TA=0`: keep the element tests (A/B control).
-    if std::env::var("PERRY_FACTS_ELIDE_TA").as_deref() == Ok("0") {
-        return None;
-    }
     let Expr::PropertyGet {
         object, property, ..
     } = ta_expr
@@ -1984,7 +1983,7 @@ pub(crate) fn proven_accessor_fn(
     names.extend(
         ctx.class_ids
             .iter()
-            .filter(|&(ref name, &id)| id == cid && ctx.classes.contains_key(*name))
+            .filter(|&(name, &id)| id == cid && ctx.classes.contains_key(name))
             .map(|(name, _)| name.clone()),
     );
     let mut found: Option<String> = None;
@@ -2077,7 +2076,7 @@ pub(crate) fn proven_method_fn(
     names.extend(
         ctx.class_ids
             .iter()
-            .filter(|&(ref name, &id)| id == cid && ctx.classes.contains_key(*name))
+            .filter(|&(name, &id)| id == cid && ctx.classes.contains_key(name))
             .map(|(name, _)| name.clone()),
     );
     let mut found: Option<(String, String)> = None;

@@ -71,6 +71,10 @@ pub struct AppMetadata {
     /// `createRequire` — already reach the provider's export dispatcher.
     /// (#10428, #10429)
     pub native_provider_installs: Vec<String>,
+    /// `perry.permissions` limits a linked package: the program texts that may
+    /// become code from anywhere, separated by NUL. The entry gives them to the
+    /// runtime (`perry-runtime/src/text_rule.rs`). `None` emits nothing.
+    pub text_rule: Option<String>,
     /// The modules whose `const`s this module reads as literals
     /// (R-IMPORT-CONST), each as its symbol prefix and the name of one such
     /// binding. The module's start checks that they have finished.
@@ -94,6 +98,7 @@ impl Default for AppMetadata {
             module_source_path: None,
             entry_declared_esm: None,
             native_provider_installs: Vec::new(),
+            text_rule: None,
             imported_const_owners: Vec::new(),
             may_take_uncaught: false,
         }
@@ -122,7 +127,7 @@ impl FpContractMode {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn from_name(value: &str) -> Option<Self> {
         match value {
             "off" => Some(Self::Off),
             "on" => Some(Self::On),
@@ -223,6 +228,16 @@ impl ExportReceiver {
         )
     }
 }
+
+/// Translations, key count, locale count, locale codes, default locale, currencies.
+pub type I18nTable = (
+    Vec<String>,
+    usize,
+    usize,
+    Vec<String>,
+    usize,
+    Vec<(String, String)>,
+);
 
 /// Options controlling code generation for a single module.
 #[derive(Debug, Clone, Default)]
@@ -516,22 +531,12 @@ pub struct CompileOptions {
     /// in the `compile_module` rayon worker is a cheap reference bump
     /// instead of duplicating the (potentially large) `Vec<String>` of
     /// every translated string.
-    #[allow(clippy::type_complexity)]
-    pub i18n_table: Option<
-        std::sync::Arc<(
-            Vec<String>,
-            usize,
-            usize,
-            Vec<String>,
-            usize,
-            Vec<(String, String)>,
-        )>,
-    >,
+    pub i18n_table: Option<std::sync::Arc<I18nTable>>,
 
     /// When true, emit LLVM `reassoc` per-instruction fast-math flags on
     /// every f64 op. Off by default — Perry produces bit-exact output
-    /// with Node's f64 arithmetic. On (via `--fast-math`,
-    /// `PERRY_FAST_MATH=1`, or `perry.fastMath: true` in package.json),
+    /// with Node's f64 arithmetic. On (via `--fast-math`
+    /// or `perry.fastMath: true` in package.json),
     /// the optimizer is permitted to reassociate FP chains, producing
     /// observable 1-ULP differences from Node in exchange for better
     /// vectorization of tight reductions. See `fp_contract_mode` for the
@@ -737,7 +742,7 @@ impl CompileOptions {
 /// needed to emit the value-fetch IR for that key without re-walking
 /// the HIR — the driver resolves Var/Function/Class kind and the
 /// source-module prefix when it builds the list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NamespaceEntry {
     /// The key as seen by the consumer of `await import("...")`.
     pub name: String,
@@ -746,7 +751,7 @@ pub struct NamespaceEntry {
 }
 
 /// Issue #100: how to materialise the value for a namespace entry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NamespaceEntryKind {
     /// Local module-level variable. Codegen loads the value directly
     /// from the `@perry_global_<prefix>__<id>` global identified by
@@ -816,6 +821,9 @@ pub struct ImportedClass {
     /// ends in the HIR-synthesized `arguments` slot (after any user rest). That
     /// slot receives a packed array of EVERY argument (#10484).
     pub constructor_has_synthetic_arguments: bool,
+    /// Whether a constructor of the class or of a class above it may read
+    /// `new.target` (set by the constructor contracts).
+    pub constructor_reads_new_target: bool,
     /// Whether the source class has instance fields that require initializer replay.
     pub has_instance_fields: bool,
     /// Method names defined on this class.
@@ -901,6 +909,10 @@ pub struct ImportedClass {
     pub setter_names: Vec<String>,
     /// Parent class name, if any.
     pub parent_name: Option<String>,
+    /// The parent is the bare global of that name (`extends Map` with no
+    /// binding of `Map` in the defining module), never a class an importer
+    /// declares under the same name.
+    pub parent_is_global: bool,
     /// Field names in declaration order (for allocation sizing and field index mapping).
     pub field_names: Vec<String>,
     /// Field types in the same order as `field_names`. Required for
@@ -1097,6 +1109,8 @@ pub(crate) struct ImportedCtor {
     /// True when the constructor's last param is the synthesized `arguments`
     /// slot, which receives every argument packed into one array.
     pub has_synthetic_arguments: bool,
+    /// See [`ImportedClass::constructor_reads_new_target`].
+    pub reads_new_target: bool,
 }
 
 impl ImportedCtor {
@@ -1512,6 +1526,9 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// Only statically-known local closure calls may select these clones after
     /// closure identity/arity and numeric argument guards pass.
     pub typed_f64_closures: std::collections::HashSet<u32>,
+    /// Closures that never read their own function object
+    /// (`codegen::env_free`).
+    pub env_free_closures: std::collections::HashSet<u32>,
     /// R-CLOSURE-SIG: the closures compiled as a typed body `C$sig` behind a
     /// boxed public entry (`signature_entry::select_closures`), with their
     /// signature.

@@ -36,19 +36,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// `PERRY_FACTS_INT_WEBS=0`: locals keep the per-local int-demand answer.
 pub(crate) fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_INT_WEBS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_INT_WEBS")
 }
 
 /// `PERRY_FACTS_PAIR_PARTNERS=0`: a binding that may be `undefined` is
 /// priced as a double wherever a web meets it.
 fn pair_partners() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_PAIR_PARTNERS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_PAIR_PARTNERS")
 }
 
 /// The processor family whose costs price a web.
@@ -1095,8 +1089,8 @@ fn components(edges: &[(u32, u32)]) -> HashMap<u32, (u32, bool)> {
             if i < s.len() {
                 let w = s[i];
                 work.last_mut().unwrap().1 += 1;
-                if !index.contains_key(&w) {
-                    index.insert(w, next);
+                if let std::collections::hash_map::Entry::Vacant(e) = index.entry(w) {
+                    e.insert(next);
                     low.insert(w, next);
                     next += 1;
                     stack.push(w);
@@ -1134,6 +1128,9 @@ fn components(edges: &[(u32, u32)]) -> HashMap<u32, (u32, bool)> {
     out
 }
 
+/// Web, saving side, double to int, converted local.
+type ConversionKey = (u32, bool, bool, u32);
+
 /// Saving and cost of every web (by its root), in hundredths of a cycle.
 fn price(
     w: &mut Walk<'_>,
@@ -1167,7 +1164,7 @@ fn price(
     };
     let mut out: HashMap<u32, (i64, i64)> = HashMap::new();
     // (web, saving side, double->int, converted local) -> (weight, cost) each.
-    let mut conversions: BTreeMap<(u32, bool, bool, u32), Vec<(i64, i64)>> = BTreeMap::new();
+    let mut conversions: BTreeMap<ConversionKey, Vec<(i64, i64)>> = BTreeMap::new();
     for n in 0..w.events.len() {
         let (id, kind, local, depth) = {
             let e = &w.events[n];
@@ -1182,12 +1179,12 @@ fn price(
                 e.lp
             };
             while l != 0 && !found {
-                if let Some(c) = comps.get(&l) {
-                    if let Some(&(comp, true)) = c.get(&e.target) {
-                        found = w.gets[e.gets.0..e.gets.1]
-                            .iter()
-                            .any(|x| c.get(x).is_some_and(|y| y.0 == comp));
-                    }
+                if let Some(c) = comps.get(&l)
+                    && let Some(&(comp, true)) = c.get(&e.target)
+                {
+                    found = w.gets[e.gets.0..e.gets.1]
+                        .iter()
+                        .any(|x| c.get(x).is_some_and(|y| y.0 == comp));
                 }
                 l = w.loops[l as usize - 1].0;
             }
@@ -1251,11 +1248,11 @@ fn price(
     for ((web, saving, _, local), uses) in conversions {
         let mut total: i64 = uses.iter().map(|(w, c)| w * c).sum();
         // A local is converted once per definition at most.
-        if w.eligible.contains(&local) {
-            if let Some(&d) = defs.get(&local) {
-                let dearest = uses.iter().map(|u| u.1).max().unwrap_or(0);
-                total = total.min(d * dearest);
-            }
+        if w.eligible.contains(&local)
+            && let Some(&d) = defs.get(&local)
+        {
+            let dearest = uses.iter().map(|u| u.1).max().unwrap_or(0);
+            total = total.min(d * dearest);
         }
         let entry = out.entry(web).or_default();
         if saving {

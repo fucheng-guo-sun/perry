@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
 import { spawn } from "perry/thread";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const ROOT = "/tmp/perry_node_suite_fs_threaded_fd_semantics_collision_returned";
-try { fs.rmSync(ROOT, { recursive: true, force: true }); } catch (_e) {}
-fs.mkdirSync(ROOT, { recursive: true });
+const ROOT = fs.mkdtempSync(join(tmpdir(), "perry_node_suite_fs_threaded_fd_semantics_collision_returned-"));
+process.on("exit", () => fs.rmSync(ROOT, { recursive: true, force: true }));
 
 const mainPath = ROOT + "/main.txt";
 const workerPath = ROOT + "/worker.txt";
@@ -11,7 +12,10 @@ fs.writeFileSync(mainPath, "MAIN");
 fs.writeFileSync(workerPath, "WORK");
 
 const mainFd = fs.openSync(mainPath, "r");
-const workerFd = await spawn(() => fs.openSync(workerPath, "r"));
+function openOnWorker(filename: string) {
+  return spawn(() => fs.openSync(filename, "r"));
+}
+const workerFd = await openOnWorker(workerPath);
 
 let returnedRead = "ok";
 try {

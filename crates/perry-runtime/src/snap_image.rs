@@ -8,15 +8,13 @@
 //! entry body runs. Without it the cut returns at once. No other binary
 //! reaches this code: the calls are emitted only for the knob.
 
-// The compiler includes this file through `#[path]`; each side uses part of it.
-#[allow(dead_code)]
-pub mod format;
-#[cfg(test)]
-mod format_read;
 #[cfg(test)]
 mod tests;
 
 use format::{Cell, Image, Stop, Val, Word};
+pub(crate) use perry_abi::snap_image as format;
+#[cfg(test)]
+use perry_abi::snap_image_read as format_read;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 
 // ELF linker-defined symbols. Off Linux no image is captured (`begin` and
@@ -554,7 +552,7 @@ pub(crate) fn build_from(
             (format::WORD_TLS, &b.tls, &b.pre_tls),
         ];
         for (region, (lo, old), pre) in regions {
-            for (i, o) in old.chunks_exact(8).enumerate() {
+            for (i, o) in old.as_chunks::<8>().0.iter().enumerate() {
                 let a = lo + i * 8;
                 if a >= own && a < own + 8 {
                     continue;
@@ -684,10 +682,10 @@ fn parse_maps(text: &[u8]) -> Vec<(usize, usize)> {
     for line in text.split(|&c| c == b'\n') {
         let range = line.split(|&c| c == b' ').next().unwrap_or_default();
         let mut it = range.split(|&c| c == b'-');
-        if let (Some(lo), Some(hi)) = (it.next().and_then(hex), it.next().and_then(hex)) {
-            if lo < hi {
-                v.push((lo, hi));
-            }
+        if let (Some(lo), Some(hi)) = (it.next().and_then(hex), it.next().and_then(hex))
+            && lo < hi
+        {
+            v.push((lo, hi));
         }
     }
     v
@@ -722,7 +720,6 @@ pub(crate) fn mark_live(
     roots: impl FnOnce(&mut dyn FnMut(u64)),
 ) -> Vec<usize> {
     use crate::gc::{GC_HEADER_SIZE, GcHeader};
-    use crate::value::POINTER_MASK;
     let cell_of = |hs: &[usize], bits: u64| -> Option<usize> {
         let a = if crate::value::is_heap_ref_bits(bits) {
             crate::value::heap_ref_addr(bits)
@@ -739,11 +736,10 @@ pub(crate) fn mark_live(
         for bits in found.drain(..) {
             if let Some((i, m)) =
                 cell_of(&headers, bits).and_then(|i| Some((i, marked.get_mut(i)?)))
+                && !*m
             {
-                if !*m {
-                    *m = true;
-                    work.push(i);
-                }
+                *m = true;
+                work.push(i);
             }
         }
         let Some(&h) = work.pop().and_then(|i| headers.get(i)) else {
@@ -1198,7 +1194,6 @@ fn completeness(
 /// (`cteval`: the image is linked into another binary than the one that ran) an
 /// untraced word that holds an address in the binary stops it too: only a slot is
 /// relocated, a raw word keeps the runner's address.
-#[allow(clippy::too_many_arguments)]
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn cell_forms(
     w: &Where,
@@ -1341,14 +1336,7 @@ pub(crate) unsafe fn ext_slot_traced(h: usize, slots: &[(u32, Val)]) -> Option<u
     let mut visited: Vec<usize> = Vec::new();
     // SAFETY: the caller passes a live cell; the slots are only read.
     unsafe {
-        crate::gc::image_cells::visit_cell_slots_raw(
-            h as *mut crate::gc::GcHeader,
-            &mut |slot, _, own| {
-                if own {
-                    visited.push(slot.wrapping_sub(h));
-                }
-            },
-        );
+        crate::gc::image_cells::visit_own_slots(h, |off, _| visited.push(off));
     }
     slots
         .iter()

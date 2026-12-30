@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::expr::index_get::arguments_rep;
+use crate::expr::property_get::byte_length::LengthGuardExits;
 
 use anyhow::Result;
 use perry_hir::Expr;
@@ -284,6 +285,11 @@ pub(crate) fn lower_generic_property_get(
     property: &str,
     byte_offset: u32,
 ) -> Result<String> {
+    // The layout probe of a `length` site names the object part of the runtime,
+    // which a wasm module of strings and numbers links without.
+    if property == "length" && crate::target_layout::wasm32_lowering(ctx.target_triple) {
+        return crate::expr::string_length::lower_string_first(ctx, object);
+    }
     lower_property_site(ctx, object, property, byte_offset, None)
 }
 
@@ -966,8 +972,10 @@ pub(crate) fn lower_property_site_tail(
             &handle,
             &gc_type,
             &not_forwarded,
-            &load_label,
-            &probe_label,
+            LengthGuardExits {
+                fast_label: &load_label,
+                slow_label: &probe_label,
+            },
             "pget",
             false,
         );

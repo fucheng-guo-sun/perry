@@ -302,7 +302,7 @@ pub extern "C" fn js_buffer_from_value(value: i64, encoding: i32) -> *mut Buffer
     // Check if it's a NaN-boxed heap string
     if jsval.is_string() {
         let str_ptr = jsval.as_string_ptr();
-        return js_buffer_from_string(str_ptr as *const crate::string::StringHeader, encoding);
+        return js_buffer_from_string(str_ptr, encoding);
     }
 
     // Inline SSO short string (SHORT_STRING_TAG = 0x7FF9): strings of length
@@ -810,12 +810,12 @@ pub extern "C" fn js_uint8array_view(
                 "Start offset {byte_offset} is outside the bounds of the buffer"
             ));
         }
-        if let Some(requested) = requested {
-            if byte_offset.saturating_add(requested) > total_len {
-                crate::fs::validate::throw_range_error_with_code(&format!(
-                    "Invalid typed array length: {requested}"
-                ));
-            }
+        if let Some(requested) = requested
+            && byte_offset.saturating_add(requested) > total_len
+        {
+            crate::fs::validate::throw_range_error_with_code(&format!(
+                "Invalid typed array length: {requested}"
+            ));
         }
         let start = byte_offset.clamp(0, total_len) as i32;
         let len = match requested {
@@ -882,9 +882,7 @@ pub(super) fn array_buffer_to_index(value: f64) -> i32 {
 /// sharing the same pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_buffer_new(size: i32) -> *mut BufferHeader {
-    let buf = zeroed_array_buffer_storage(size);
-
-    buf
+    zeroed_array_buffer_storage(size)
 }
 
 #[unsafe(no_mangle)]
@@ -1322,8 +1320,7 @@ fn js_buffer_concat_impl(
     let array_root = handles.root_raw_const_ptr(arr_ptr);
     unsafe {
         let len = (*arr_ptr).length as usize;
-        let arr_data =
-            crate::array::array_elements_ptr(arr_ptr as *const ArrayHeader) as *const f64;
+        let arr_data = crate::array::array_elements_ptr(arr_ptr) as *const f64;
 
         // A list element names a buffer by its tag alone: a POINTER_TAG'd
         // value gives its payload, every other word (a Number, also one whose
@@ -1338,15 +1335,29 @@ fn js_buffer_concat_impl(
         };
 
         let mut actual_total_size: usize = 0;
+        // node copies the elements in order, up to the one that fills the
+        // result: a copy of a view without its bytes throws.
+        let limit = requested_total_length.unwrap_or(usize::MAX);
+        let mut copies_invalid_view = false;
         for i in 0..len {
             let element = *arr_data.add(i);
             let raw_bits = strip_nanbox(element.to_bits());
-            if raw_bits < 0x1000 || !is_registered_buffer(raw_bits as usize) {
+            if raw_bits < 0x1000
+                || !is_registered_buffer(raw_bits as usize)
+                || super::is_data_view(raw_bits as usize)
+            {
                 throw_buffer_concat_invalid_arg_type(i, element);
             }
-            let buf_ptr = raw_bits as *const BufferHeader;
-            actual_total_size = actual_total_size
-                .saturating_add((super::store::length(buf_ptr as usize) as u32) as usize);
+            let addr = raw_bits as usize;
+            copies_invalid_view |= actual_total_size <= limit
+                && (super::view::is_out_of_bounds_view(addr) || super::is_detached_buffer(addr));
+            actual_total_size =
+                actual_total_size.saturating_add((super::store::length(addr) as u32) as usize);
+        }
+        if copies_invalid_view {
+            crate::collection_iter::throw_type_error(
+                "Cannot perform %TypedArray%.prototype.set on a detached or out-of-bounds ArrayBuffer",
+            );
         }
         let total_size = requested_total_length.unwrap_or(actual_total_size);
         let total_size = total_size.min(u32::MAX as usize);

@@ -102,7 +102,7 @@ mod blocked_port_tests;
 #[cfg(test)]
 mod streaming_tests;
 
-pub(crate) use exchange::ClientError;
+pub(crate) use exchange::{ClientError, expects_payload};
 
 /// The `turnloop_net` subsystem slot this module registers.
 ///
@@ -228,14 +228,6 @@ pub(crate) struct ResponseOut {
     pub(crate) status: u16,
     pub(crate) status_text: String,
     pub(crate) headers: Vec<(String, String)>,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no production sink buffers the body; only the tests read it"
-        )
-    )]
-    pub(crate) body: Vec<u8>,
     pub(crate) body_present: bool,
     pub(crate) final_url: String,
     pub(crate) redirected: bool,
@@ -250,16 +242,11 @@ pub(crate) struct ResponseOut {
 }
 
 pub(crate) enum Outcome {
-    Ok(
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "no production sink buffers the body; only the tests read it"
-            )
-        )]
-        Box<ResponseOut>,
-    ),
+    /// A sink with no `on_chunk`, which only the tests have, gets the whole body.
+    Ok {
+        #[cfg(test)]
+        body: Vec<u8>,
+    },
     Err(ClientError),
 }
 
@@ -456,6 +443,9 @@ struct Req {
 #[derive(Default)]
 struct Engine {
     registered: bool,
+    roots_registered: bool,
+    #[cfg(target_os = "wasi")]
+    page: web::PageRequests,
     pool: Option<tlc::Pool>,
     conns: HashMap<i64, Conn>,
     requests: HashMap<u64, Req>,
@@ -491,6 +481,16 @@ thread_local! {
 }
 
 impl Engine {
+    fn register_roots(&mut self) {
+        if !self.roots_registered {
+            perry_runtime::gc::gc_register_mutable_root_scanner_named(
+                "stdlib:turnloop_client",
+                scan_abort_key_roots_mut,
+            );
+            self.roots_registered = true;
+        }
+    }
+
     fn alloc_id(&mut self) -> i64 {
         loop {
             if self.next_id < ID_BASE || self.next_id >= ID_CEILING {
@@ -522,10 +522,7 @@ fn ensure_registered(engine: &mut Engine) -> bool {
     }
     engine.registered = tl::register_sink(SUBSYSTEM, sink, no_accept);
     if engine.registered {
-        perry_runtime::gc::gc_register_mutable_root_scanner_named(
-            "stdlib:turnloop_client",
-            scan_abort_key_roots_mut,
-        );
+        engine.register_roots();
         // `PERRY_LOOP_STATS`'s P6 line. Installed here rather than at startup so
         // a program that never issues an outbound request prints nothing extra.
         perry_runtime::event_pump::register_stats_reporter(print_stats);
@@ -551,6 +548,8 @@ fn ensure_registered(engine: &mut Engine) -> bool {
 fn scan_abort_key_roots_mut(visitor: &mut perry_runtime::gc::RuntimeRootVisitor<'_>) {
     ENGINE.with(|e| {
         let mut engine = e.borrow_mut();
+        #[cfg(target_os = "wasi")]
+        engine.page.visit_signals(visitor);
         let mut aborts: Vec<(usize, Vec<u64>)> = engine.aborts.drain().collect();
         for (key, _) in &mut aborts {
             visitor.visit_usize_slot(key);
@@ -941,13 +940,12 @@ pub(super) fn proxy_for(url: &url::Url) -> Result<Option<url::Url>, Declined> {
         // route derives that header from the proxy URL's userinfo, so a token
         // that is a `Basic <base64>` is folded back into the URL rather than
         // carried as a second channel.
-        if let Some(token) = token {
-            if let Some(encoded) = token.strip_prefix("Basic ") {
-                if let Some((user, pass)) = decode_basic(encoded) {
-                    let _ = parsed.set_username(&user);
-                    let _ = parsed.set_password(Some(&pass));
-                }
-            }
+        if let Some(token) = token
+            && let Some(encoded) = token.strip_prefix("Basic ")
+            && let Some((user, pass)) = decode_basic(encoded)
+        {
+            let _ = parsed.set_username(&user);
+            let _ = parsed.set_password(Some(&pass));
         }
         return Ok(Some(parsed));
     }
@@ -990,8 +988,8 @@ fn global_dispatcher_proxy() -> Option<(String, Option<String>)> {
 
 /// Split a `Basic` credential back into user and password.
 fn decode_basic(encoded: &str) -> Option<(String, String)> {
-    use perry_base64::Engine;
-    let raw = perry_base64::engine::general_purpose::STANDARD
+    use perry_codec::base64::Engine;
+    let raw = perry_codec::base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .ok()?;
     let text = String::from_utf8(raw).ok()?;
@@ -1012,16 +1010,16 @@ fn deliver(engine: &mut Engine, id: u64, outcome: Outcome) {
     }
     req.delivered = true;
     match &outcome {
-        Outcome::Ok(_) => COMPLETED.fetch_add(1, Ordering::Relaxed),
+        Outcome::Ok { .. } => COMPLETED.fetch_add(1, Ordering::Relaxed),
         Outcome::Err(_) => FAILED.fetch_add(1, Ordering::Relaxed),
     };
     let sink = req.sink;
-    if let Some(key) = req.spec.abort_key {
-        if let Some(list) = engine.aborts.get_mut(&key) {
-            list.retain(|other| *other != id);
-            if list.is_empty() {
-                engine.aborts.remove(&key);
-            }
+    if let Some(key) = req.spec.abort_key
+        && let Some(list) = engine.aborts.get_mut(&key)
+    {
+        list.retain(|other| *other != id);
+        if list.is_empty() {
+            engine.aborts.remove(&key);
         }
     }
     flush_emissions(engine, id);

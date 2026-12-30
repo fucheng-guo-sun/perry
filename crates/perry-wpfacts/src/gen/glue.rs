@@ -3,8 +3,17 @@
 //! runtime glue, CommonJS factory slots).
 
 use crate::r#gen::{Fx, Gen, StepSlot};
+use crate::gen_expr::properties::stores::StoreOwner;
 use crate::model::*;
 use perry_hir::Expr;
+
+/// A property descriptor object as generation sees it.
+pub(crate) struct Descriptor {
+    pub(crate) desc: NodeId,
+    pub(crate) r: u32,
+    pub(crate) accessor: bool,
+    pub(crate) own: [Option<NodeId>; 2],
+}
 
 impl<'a> Gen<'a> {
     /// A plain-async step's iter-result slot as written with `done`
@@ -50,16 +59,17 @@ impl<'a> Gen<'a> {
     /// a constant key the definition is an accessor key on every layout that
     /// does not hold the key as data, and either descriptor a key of a
     /// prototype (`Cons::DefineKey`), not E5 HARD.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn define_property(
         &mut self,
         fx: &Fx,
         o: NodeId,
         key: Option<String>,
-        desc: NodeId,
-        r: u32,
-        accessor: bool,
-        own: [Option<NodeId>; 2],
+        Descriptor {
+            desc,
+            r,
+            accessor,
+            own,
+        }: Descriptor,
         kn: Option<(NodeId, bool)>,
         hidden: bool,
     ) {
@@ -171,6 +181,10 @@ impl<'a> Gen<'a> {
         if key.is_some() {
             self.m.add_accessor_atom(ka);
         }
+        if accessor && key.is_some() {
+            let get = own[0].unwrap_or(dget);
+            self.m.cons(o, Cons::NoGetter { key: ka, get });
+        }
         for ((read, setter), own) in [(dget, false), (dset, true)].into_iter().zip(own) {
             // A literal descriptor's own get/set (`accessor_literal`).
             let f = own.unwrap_or(read);
@@ -191,16 +205,17 @@ impl<'a> Gen<'a> {
     /// constant key; any other run defines a computed key. `own`: the
     /// descriptor's own get and set values when it is a literal written in
     /// place (else they are read from `desc`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn define_keyed(
         &mut self,
         fx: &Fx,
         o: NodeId,
         kn: NodeId,
-        desc: NodeId,
-        r: u32,
-        accessor: bool,
-        own: [Option<NodeId>; 2],
+        Descriptor {
+            desc,
+            r,
+            accessor,
+            own,
+        }: Descriptor,
     ) {
         self.m.for_in_defines.insert(fx.f);
         let [v, dget, dset, en] = self.descriptor_fields(desc);
@@ -326,7 +341,6 @@ impl<'a> Gen<'a> {
         object: Option<NodeId>,
         args: Vec<NodeId>,
         source_args: &[Expr],
-        byte_offset: u32,
     ) -> NodeId {
         let arg = |i: usize| args.get(i).copied();
         match method {
@@ -336,64 +350,16 @@ impl<'a> Gen<'a> {
             // code runs here; the close itself is `arrayRecordClose`'s model.
             // Rule RP2: the record's source local (`s` of `arrayRecordNeedsIterator(s = s)`).
             "arrayRecordNeedsIterator" => {
-                if let Some(Expr::LocalSet(s, v)) = source_args.first() {
-                    if matches!(v.as_ref(), Expr::LocalGet(x) if x == s) {
-                        self.record_locals.insert((fx.module, *s));
-                    }
+                if let Some(Expr::LocalSet(s, v)) = source_args.first()
+                    && matches!(v.as_ref(), Expr::LocalGet(x) if x == s)
+                {
+                    self.record_locals.insert((fx.module, *s));
                 }
                 self.prim_node(prim::BOOL)
             }
-            // The entry of a for-of over a source annotated Map or Set
-            // (`js_collection_walk_iterator`): `undefined` for that
-            // collection with its intrinsic iteration, which the rest of the
-            // loop reads by index; for any other value the iterator of it,
-            // or of the result of the view the loop calls (`view`).
-            "collectionWalkIterator" => {
-                let (Some(v), Some(Expr::Bool(set)), Some(Expr::Integer(view))) =
-                    (arg(0), source_args.get(1), source_args.get(2))
-                else {
-                    return self
-                        .m
-                        .top_val("collectionWalkIterator without its constants");
-                };
-                let of = if *set { RecordOf::Set } else { RecordOf::Map };
-                self.m
-                    .collection_walks
-                    .push((fx.module, byte_offset, v, of));
-                let mut v = self.record_entry(v, of);
-                let called = match view {
-                    0 => None,
-                    1 => Some("entries"),
-                    2 => Some("keys"),
-                    _ => Some("values"),
-                };
-                if let Some(name) = called {
-                    let key = Key::Named(self.m.atom(name));
-                    v = self.mcall(v, key, vec![], vec![]);
-                }
-                let it = self.get_iterator_node(fx.module, v, true);
-                let out = self.tmp("collection-walk");
-                self.m.edge(it, out);
-                self.m.add_prim(out, prim::UNDEF);
-                out
+            "arrayRecordCloseAbsent" | "hasPathModule" | "isBuiltin" | "typedArrayForOfAdmits" => {
+                self.prim_node(prim::BOOL)
             }
-            // The first `count` values of an iterator's item, `undefined`
-            // past its end, in a fresh Array (`js_collection_walk_entry`).
-            "collectionWalkEntry" => {
-                let (Some(item), Some(Expr::Integer(count))) = (arg(0), source_args.get(1)) else {
-                    return self.m.top_val("collectionWalkEntry without its count");
-                };
-                let all = self.iterate_closed(item);
-                let slot = self.tmp("walk-entry");
-                self.m.edge(all, slot);
-                self.m.add_prim(slot, prim::UNDEF);
-                self.new_dense_arr_from(fx.module, "walk-entry", &vec![slot; *count as usize])
-            }
-            "arrayRecordCloseAbsent"
-            | "arrayRecordForBound"
-            | "hasPathModule"
-            | "isBuiltin"
-            | "typedArrayForOfAdmits" => self.prim_node(prim::BOOL),
             // What codegen lowers them to: the cursor itself, the payload's
             // length, and `mode ? 0 : update`.
             // Rule DESTR-POS: an array pattern's pull at literal position
@@ -406,7 +372,9 @@ impl<'a> Gen<'a> {
                 (_, Some(a)) => a,
                 (_, None) => self.prim_node(prim::NUM),
             },
-            "arrayRecordLength" => self.prim_node(prim::NUM),
+            // `arrayRecordForBound` is the bound the index is compared with:
+            // the payload's length, or the index or `Infinity` after a step.
+            "arrayRecordForBound" | "arrayRecordLength" => self.prim_node(prim::NUM),
             "arrayRecordForUpdate" => {
                 let out = self.tmp("glue-update");
                 self.m.add_prim(out, prim::NUM);
@@ -449,7 +417,7 @@ impl<'a> Gen<'a> {
                             unreachable!()
                         };
                         let payload = self.local(fx.module, *p);
-                        let it = self.iterate(payload);
+                        let it = self.iterate_payload(payload);
                         self.m.edge(it, out);
                     }
                     _ => self.m.edge(args[2], out),
@@ -460,12 +428,10 @@ impl<'a> Gen<'a> {
                 // Rule RP2: the payload of a guarded record of source `s`.
                 if let (Some(Expr::LocalGet(s)), Some(Expr::LocalSet(p, _))) =
                     (source_args.first(), source_args.get(1))
+                    && method == "arrayRecordPayload"
+                    && self.record_locals.contains(&(fx.module, *s))
                 {
-                    if method == "arrayRecordPayload"
-                        && self.record_locals.contains(&(fx.module, *s))
-                    {
-                        self.record_locals.insert((fx.module, *p));
-                    }
+                    self.record_locals.insert((fx.module, *p));
                 }
                 let out = self.tmp("glue-pass");
                 // `arrayRecordPayload(s, p = value, s = undefined)` is the
@@ -480,12 +446,12 @@ impl<'a> Gen<'a> {
                     }
                 }
                 // The payload of a for-of record is iterated by the loop.
-                if method == "arrayRecordPayload" {
-                    if let Some(a) = arg(0) {
-                        let it = self.iterate(a);
-                        let io = self.iter_out_node(fx);
-                        self.m.edge(it, io);
-                    }
+                if method == "arrayRecordPayload"
+                    && let Some(a) = arg(0)
+                {
+                    let it = self.iterate(a);
+                    let io = self.iter_out_node(fx);
+                    self.m.edge(it, io);
                 }
                 out
             }
@@ -528,20 +494,19 @@ impl<'a> Gen<'a> {
                 let v = self.load(res, Key::Named(va));
                 let io = self.step_out_node(fx);
                 self.m.edge(v, io);
-                let all = self.iterate(it);
+                let all = self.iterate_payload(it);
                 self.m.edge(all, io);
                 self.m.add_prim(io, prim::UNDEF);
                 // A for-of loop reads its value only after a step that is
                 // not done: the yielded values (`Model::yield_key`).
-                if let Some(Expr::LocalSet(value, out)) = source_args.get(2) {
-                    if matches!(out.as_ref(), Expr::NativeMethodCall { method, .. } if method == "iteratorStepOutput")
-                    {
-                        let yk = self.m.yield_key();
-                        let yv = self.load(res, yk);
-                        let y = self.step_yield_node(fx, *value);
-                        self.m.edge(yv, y);
-                        self.m.edge(all, y);
-                    }
+                if let Some(Expr::LocalSet(value, out)) = source_args.get(2)
+                    && matches!(out.as_ref(), Expr::NativeMethodCall { method, .. } if method == "iteratorStepOutput")
+                {
+                    let yk = self.m.yield_key();
+                    let yv = self.load(res, yk);
+                    let y = self.step_yield_node(fx, *value);
+                    self.m.edge(yv, y);
+                    self.m.edge(all, y);
                 }
                 self.prim_node(prim::BOOL)
             }
@@ -624,17 +589,14 @@ impl<'a> Gen<'a> {
                 // The target's init guard runs its body here when it has not
                 // run yet: what that body throws, this call throws.
                 if let Some(Expr::ExternFuncRef { name, .. }) = source_args.first() {
-                    let t = self
-                        .imports_of(fx.module as usize)
-                        .into_iter()
-                        .find_map(|i| {
-                            let binds = i.specifiers.iter().any(|sp| match sp {
-                                perry_hir::ImportSpecifier::Named { local, .. }
-                                | perry_hir::ImportSpecifier::Default { local }
-                                | perry_hir::ImportSpecifier::Namespace { local } => local == name,
-                            });
-                            binds.then_some(i.resolved_path.as_ref()).flatten()
+                    let t = self.imports_of(fx.module as usize).iter().find_map(|i| {
+                        let binds = i.specifiers.iter().any(|sp| match sp {
+                            perry_hir::ImportSpecifier::Named { local, .. }
+                            | perry_hir::ImportSpecifier::Default { local }
+                            | perry_hir::ImportSpecifier::Namespace { local } => local == name,
                         });
+                        binds.then_some(i.resolved_path.as_ref()).flatten()
+                    });
                     if let Some(t) = t.and_then(|p| self.path_index.get(p).copied()) {
                         let rt = self.module_raise(t);
                         let r = self.region();
@@ -662,35 +624,35 @@ impl<'a> Gen<'a> {
                     // `require_path` caches the record the registry answers
                     // under its file name. A CommonJS wrapper stores its
                     // record there itself; a JSON module does not.
-                    if let Some(Expr::String(path)) = source_args.first() {
-                        if std::path::Path::new(path).is_absolute() {
-                            let key = Key::Named(self.m.atom(path));
-                            let site = self.m.anon_store_site();
-                            let region = self.m.thrown;
-                            self.m.cons(
-                                self.m.cjs_cache,
-                                Cons::Store {
-                                    key,
-                                    src: value,
-                                    site,
-                                    region,
-                                },
-                            );
-                        }
+                    if let Some(Expr::String(path)) = source_args.first()
+                        && std::path::Path::new(path).is_absolute()
+                    {
+                        let key = Key::Named(self.m.atom(path));
+                        let site = self.m.anon_store_site();
+                        let region = self.m.thrown;
+                        self.m.cons(
+                            self.m.cjs_cache,
+                            Cons::Store {
+                                key,
+                                src: value,
+                                site,
+                                region,
+                            },
+                        );
                     }
                 }
                 // The partial publication hands over the module's factory:
                 // the runtime's path entry keeps it and calls it, with no
                 // receiver and no arguments, when the module is required
                 // again after its cache entry was deleted.
-                if method == "registerPathModulePartial" {
-                    if let Some(factory) = arg(2) {
-                        // It runs inside a later require: a lazy module body.
-                        let lazy = Some(self.m.lazy_raise);
-                        let region = std::mem::replace(&mut self.m.gen_region, lazy);
-                        let _ = self.call_value(factory, ThisArg::Undef, vec![], vec![]);
-                        self.m.gen_region = region;
-                    }
+                if method == "registerPathModulePartial"
+                    && let Some(factory) = arg(2)
+                {
+                    // It runs inside a later require: a lazy module body.
+                    let lazy = Some(self.m.lazy_raise);
+                    let region = std::mem::replace(&mut self.m.gen_region, lazy);
+                    let _ = self.call_value(factory, ThisArg::Undef, vec![], vec![]);
+                    self.m.gen_region = region;
                 }
                 self.prim_node(prim::UNDEF)
             }
@@ -745,22 +707,18 @@ impl<'a> Gen<'a> {
                     self.m.edge(record, linked);
                     let pa = self.m.atom("parent");
                     let (_, stand_in) = self.bobj(fx.module, "CjsParent");
-                    if self.unit_in.is_some() {
-                        self.m.add_top(stand_in, |_| {
-                            "the requiring module's record: another unit's".into()
-                        });
-                    } else {
-                        let registry = self.cjs_registry;
-                        self.m.edge(registry, stand_in);
-                    }
+                    let registry = self.cjs_registry;
+                    self.m.edge(registry, stand_in);
                     self.store(
                         fx,
                         record,
                         Key::Named(pa),
                         stand_in,
                         "runtime parent link".into(),
-                        None,
-                        false,
+                        StoreOwner {
+                            owner: None,
+                            birth: false,
+                        },
                     );
                 }
                 self.prim_node(prim::UNDEF)
@@ -770,7 +728,7 @@ impl<'a> Gen<'a> {
                 let r = self.region();
                 self.m.edge(self.m.lazy_raise, r);
                 // A path an instance knows is as good as a literal.
-                let known = match source_args.first().map(|x| self.const_eval(fx.module, x)) {
+                let known = match source_args.first().map(|x| self.const_eval(x)) {
                     Some(Some(crate::gen_const::Const::Str(s))) => Some(Expr::String(s)),
                     _ => None,
                 };
@@ -789,7 +747,7 @@ impl<'a> Gen<'a> {
                         // The runtime also accepts directory package-main and
                         // index paths. Keep those on the summary until their
                         // resolver is modeled here as well.
-                        std::path::Path::new(path).is_dir()
+                        crate::gen_cjs::on_disk(path).1
                     }
                     _ => true,
                 };
@@ -800,14 +758,8 @@ impl<'a> Gen<'a> {
                 // write and published a ⊤ write for each array it let
                 // escape (opencode: 1122 units x 3660 arrays, 54.6M writes).
                 if whole_registry {
-                    if self.unit_in.is_some() {
-                        self.m
-                            .add_top(out, |_| "a computed require: another unit's exports".into());
-                        self.m.add_prim(out, prim::ALL);
-                    } else {
-                        self.m
-                            .cons(self.cjs_registry, Cons::CjsPublish { dst: out });
-                    }
+                    self.m
+                        .cons(self.cjs_registry, Cons::CjsPublish { dst: out });
                 }
                 self.m.add_prim(out, prim::UNDEF);
                 out
@@ -815,7 +767,7 @@ impl<'a> Gen<'a> {
             _ => {
                 let why = format!("argument of runtime glue {method}");
                 for n in object.into_iter().chain(args) {
-                    self.to_sink(n, &why);
+                    self.send_to_sink(n, &why);
                 }
                 self.m.top_val(&format!("result of runtime glue {method}"))
             }

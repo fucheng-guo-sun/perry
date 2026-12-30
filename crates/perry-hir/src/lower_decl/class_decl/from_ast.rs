@@ -13,6 +13,15 @@ pub(crate) fn lower_class_from_ast(
     name: &str,
     is_exported: bool,
 ) -> Result<Class> {
+    ctx.in_class_code(|ctx| lower_class_from_ast_strict(ctx, class, name, is_exported))
+}
+
+fn lower_class_from_ast_strict(
+    ctx: &mut LoweringContext,
+    class: &ast::Class,
+    name: &str,
+    is_exported: bool,
+) -> Result<Class> {
     // Consume the flag before any nested class in this body is lowered.
     let fresh_class_expr = std::mem::take(&mut ctx.pending_fresh_class_expr);
     let static_this = ctx.pending_class_static_this.take();
@@ -45,6 +54,16 @@ pub(crate) fn lower_class_from_ast(
     // class's inferred display name must not shadow its enclosing variable.
     let explicit_inner_name = ctx.pending_class_inner_name.take();
     ctx.current_class_inner_name = explicit_inner_name.clone();
+    // A class registered under another key keeps its own name inside its body,
+    // where an outer class may have that name too. A class evaluated per call
+    // resolves it through its self binding instead.
+    let own_name_rename = explicit_inner_name
+        .as_ref()
+        .filter(|own| own.as_str() != name && ctx.resolve_class_self_binding(own).is_none())
+        .map(|own| {
+            let entry = (name.to_string(), class.span.lo.0);
+            (own.clone(), ctx.class_renames.insert(own.clone(), entry))
+        });
     let old_is_derived = ctx.current_class_is_derived;
     ctx.current_class_is_derived = class.super_class.is_some();
 
@@ -322,7 +341,9 @@ pub(crate) fn lower_class_from_ast(
     for (member_index, member) in class.body.iter().enumerate() {
         match member {
             ast::ClassMember::Constructor(ctor) => {
-                constructor = Some(lower_constructor(ctx, name, ctor, &field_inits)?);
+                constructor = Some(with_static_member_context(ctx, false, |ctx| {
+                    lower_constructor(ctx, name, ctor, &field_inits)
+                })?);
             }
             ast::ClassMember::Method(method) => {
                 // Skip TypeScript overload declarations (no body)
@@ -488,7 +509,9 @@ pub(crate) fn lower_class_from_ast(
                 // static-computed-key pattern; codegen's `init_static_fields`
                 // detects `key_expr.is_some()` and emits a runtime
                 // registration into the class-static-symbol side table.
-                let field = lower_class_prop(ctx, prop)?;
+                let field = with_static_member_context(ctx, prop.is_static, |ctx| {
+                    lower_class_prop(ctx, prop)
+                })?;
                 if prop.is_static {
                     static_fields.push(field);
                 } else {
@@ -496,7 +519,9 @@ pub(crate) fn lower_class_from_ast(
                 }
             }
             ast::ClassMember::PrivateProp(prop) => {
-                let field = lower_private_prop(ctx, prop)?;
+                let field = with_static_member_context(ctx, prop.is_static, |ctx| {
+                    lower_private_prop(ctx, prop)
+                })?;
                 if prop.is_static {
                     static_fields.push(field);
                 } else {
@@ -581,6 +606,16 @@ pub(crate) fn lower_class_from_ast(
         }
     }
 
+    // The accessor names registered here also let `C.prototype.<accessor> = v`
+    // run the setter instead of patching a method (`expr_assign.rs`).
+    class_reservations::reserve_constructor_stores(
+        ctx,
+        class,
+        name,
+        extends_name.as_deref(),
+        &mut fields,
+    );
+
     // `this` in static field initializers — see the matching substitution in
     // `lower_class_decl` above.
     // A fresh evaluation's static `this` is its own class object (the
@@ -603,6 +638,12 @@ pub(crate) fn lower_class_from_ast(
     // classes route through the parent stream module's dispatch table.
     if let Some((module, class)) = native_extends.as_ref() {
         ctx.register_class_native_extends(name.to_string(), module.clone(), class.clone());
+    }
+    if let Some((own, outer)) = own_name_rename {
+        match outer {
+            Some(entry) => ctx.class_renames.insert(own, entry),
+            None => ctx.class_renames.remove(&own),
+        };
     }
     ctx.current_class = old_class;
     ctx.current_class_scope_depth = old_class_scope_depth;
@@ -634,26 +675,6 @@ pub(crate) fn lower_class_from_ast(
         }
     }
 
-    // Mirror `lower_class_decl`: register the union of this class's accessor
-    // names (own get/set, including private and the parent chain) so the
-    // assignment recogniser in `expr_assign.rs` treats `C.prototype.<accessor>
-    // = v` as a setter INVOCATION instead of a prototype-method monkey-patch.
-    // `lower_class_decl` registers these for class declarations; without the
-    // parallel call here, a class EXPRESSION's instance setters (e.g.
-    // `var C = class { set ''(p){…} }; C.prototype[''] = v`) were silently
-    // dropped to `RegisterPrototypeMethod`. Test262 accessor-name-inst setters.
-    {
-        let mut accessor_names = runtime_instance_accessor_names(&class.body);
-        if let Some(ref parent_name) = extends_name {
-            if let Some(parent_accessors) = ctx.lookup_class_accessor_names(parent_name) {
-                accessor_names.extend_from(parent_accessors);
-            }
-        }
-        ctx.register_class_accessor_names(name.to_string(), accessor_names);
-    }
-
-    crate::lower_decl::class_field_assign::settle_reservations(ctx, class, &mut fields);
-
     // Issue #740: synthesize __perry_cap_* capture machinery for class
     // expressions that reference enclosing-fn locals (e.g. `const Inner =
     // class { _tag = tag }` inside `function makeFactory(tag)`). Without
@@ -663,20 +684,24 @@ pub(crate) fn lower_class_from_ast(
     synthesize_class_captures(
         ctx,
         name,
-        class.span.lo.0,
-        capture_parent_name.as_deref(),
-        extends.is_some()
-            || extends_name.is_some()
-            || native_extends.is_some()
-            || extends_expr.is_some(),
-        &mut fields,
-        &mut methods,
-        &mut getters,
-        &mut setters,
-        &mut computed_members,
-        &mut constructor,
-        &mut static_methods,
-        &static_accessor_fn_ids,
+        ClassHeritage {
+            class_offset: class.span.lo.0,
+            extends_name: capture_parent_name.as_deref(),
+            has_heritage: extends.is_some()
+                || extends_name.is_some()
+                || native_extends.is_some()
+                || extends_expr.is_some(),
+        },
+        ClassMembers {
+            fields: &mut fields,
+            methods: &mut methods,
+            getters: &mut getters,
+            setters: &mut setters,
+            computed_members: &mut computed_members,
+            constructor: &mut constructor,
+            static_methods: &mut static_methods,
+            static_accessor_fn_ids: &static_accessor_fn_ids,
+        },
         crate::lower_decl::CaptureDefinition::classify(
             ctx.class_definition_runs_once(class.span),
             fresh_class_expr,

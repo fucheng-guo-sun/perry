@@ -243,10 +243,9 @@ fn loop_lets(loop_stmt: &Stmt, out: &mut Vec<LocalId>) {
     if let Stmt::For {
         init: Some(init), ..
     } = loop_stmt
+        && let Stmt::Let { id, .. } = init.as_ref()
     {
-        if let Stmt::Let { id, .. } = init.as_ref() {
-            out.push(*id);
-        }
+        out.push(*id);
     }
     collect_block_lets(loop_body(loop_stmt), out);
 }
@@ -273,24 +272,19 @@ fn analyze_loop(loop_stmt: &Stmt, loop_scoped: &HashSet<LocalId>, out: &mut Hash
     // `i` is live across that suspend and has to stay boxed. With no suspend
     // anywhere in the loop the whole loop runs inside a single state and `i` can
     // keep its per-iteration declaration.
-    if !suspends {
-        if let Stmt::For {
+    if !suspends
+        && let Stmt::For {
             init: Some(init), ..
         } = loop_stmt
-        {
-            if let Stmt::Let {
-                id,
-                init: init_expr,
-                ..
-            } = init.as_ref()
-            {
-                if !init_expr.as_ref().is_some_and(expr_contains_suspend)
-                    && loop_scoped.contains(id)
-                {
-                    out.insert(*id);
-                }
-            }
-        }
+        && let Stmt::Let {
+            id,
+            init: init_expr,
+            ..
+        } = init.as_ref()
+        && !init_expr.as_ref().is_some_and(expr_contains_suspend)
+        && loop_scoped.contains(id)
+    {
+        out.insert(*id);
     }
 
     classify_block(
@@ -315,12 +309,11 @@ fn classify_block(
 ) {
     let block_refs = SuspendingBlockRefs::new(block, suspending_loop_refs);
     for (i, stmt) in block.iter().enumerate() {
-        if let Stmt::Let { id, init, .. } = stmt {
-            if loop_scoped.contains(id)
-                && !crosses_states(*id, init.as_ref(), &block[i + 1..], block_refs.as_ref())
-            {
-                out.insert(*id);
-            }
+        if let Stmt::Let { id, init, .. } = stmt
+            && loop_scoped.contains(id)
+            && !crosses_states(*id, init.as_ref(), &block[i + 1..], block_refs.as_ref())
+        {
+            out.insert(*id);
         }
         if !is_loop(stmt) {
             each_child_stmt_list(stmt, &mut |list| {
@@ -477,16 +470,12 @@ fn expr_contains_suspend(expr: &Expr) -> bool {
 /// nested statement lists — `each_child_stmt_list` covers those).
 fn each_expr<F: FnMut(&Expr)>(stmt: &Stmt, f: &mut F) {
     match stmt {
-        Stmt::Let { init, .. } => {
-            if let Some(e) = init {
-                f(e);
-            }
+        Stmt::Let { init: Some(e), .. } => {
+            f(e);
         }
         Stmt::Expr(e) | Stmt::Throw(e) => f(e),
-        Stmt::Return(opt, _) => {
-            if let Some(e) = opt {
-                f(e);
-            }
+        Stmt::Return(Some(e), _) => {
+            f(e);
         }
         Stmt::If { condition, .. } => f(condition),
         Stmt::While { condition, .. } | Stmt::DoWhile { condition, .. } => f(condition),
@@ -691,7 +680,7 @@ fn walk_snapshot(
     // Then rewrite the closures created at THIS level, inserting each
     // snapshot `Let` immediately before the statement that builds the closure
     // (same block, no intervening `await` — so the same state).
-    let taken: Vec<Stmt> = stmts.drain(..).collect();
+    let taken: Vec<Stmt> = std::mem::take(stmts);
     let mut out: Vec<Stmt> = Vec::with_capacity(taken.len());
     for mut stmt in taken {
         let mut snap_map: HashMap<LocalId, LocalId> = HashMap::new();
@@ -845,16 +834,12 @@ fn rename_in_stmt(stmt: &mut Stmt, map: &HashMap<LocalId, LocalId>) {
 
 fn each_expr_mut<F: FnMut(&mut Expr)>(stmt: &mut Stmt, f: &mut F) {
     match stmt {
-        Stmt::Let { init, .. } => {
-            if let Some(e) = init {
-                f(e);
-            }
+        Stmt::Let { init: Some(e), .. } => {
+            f(e);
         }
         Stmt::Expr(e) | Stmt::Throw(e) => f(e),
-        Stmt::Return(opt, _) => {
-            if let Some(e) = opt {
-                f(e);
-            }
+        Stmt::Return(Some(e), _) => {
+            f(e);
         }
         Stmt::If { condition, .. } => f(condition),
         Stmt::While { condition, .. } | Stmt::DoWhile { condition, .. } => f(condition),
@@ -941,10 +926,10 @@ fn count_decl_sites(stmts: &[Stmt], out: &mut HashMap<LocalId, usize>) {
         // every for-init binding would look like it has zero declaration sites
         // and be rejected by the block-scoped test (`loop_scoped_ids`).
         // `as_loop`: a labelled loop's init is surfaced no more than a bare one's.
-        if let Some(Stmt::For { init: Some(i), .. }) = as_loop(s) {
-            if let Stmt::Let { id, .. } = i.as_ref() {
-                *out.entry(*id).or_insert(0) += 1;
-            }
+        if let Some(Stmt::For { init: Some(i), .. }) = as_loop(s)
+            && let Stmt::Let { id, .. } = i.as_ref()
+        {
+            *out.entry(*id).or_insert(0) += 1;
         }
         each_child_stmt_list(s, &mut |list| count_decl_sites(list, out));
     }
@@ -1142,13 +1127,12 @@ fn classify_written_block(
 ) {
     let block_refs = SuspendingBlockRefs::new(block, suspending_loop_refs);
     for (i, stmt) in block.iter().enumerate() {
-        if let Stmt::Let { id, init, .. } = stmt {
-            if mutably_captured.contains(id)
-                && loop_scoped.contains(id)
-                && crosses_states(*id, init.as_ref(), &block[i + 1..], block_refs.as_ref())
-            {
-                out.insert(*id);
-            }
+        if let Stmt::Let { id, init, .. } = stmt
+            && mutably_captured.contains(id)
+            && loop_scoped.contains(id)
+            && crosses_states(*id, init.as_ref(), &block[i + 1..], block_refs.as_ref())
+        {
+            out.insert(*id);
         }
         // A binding born before its declaration (a forward-captured
         // `let`/`const`: a closure or a hoisted function declaration captures
@@ -1253,22 +1237,22 @@ fn split_suspended_inits(
             byte_offset,
             ..
         } = &mut stmts[at]
+            && cells.contains(id)
+            && expr_contains_suspend(init)
         {
-            if cells.contains(id) && expr_contains_suspend(init) {
-                let resumed = super::alloc_local(next_local_id);
-                let value = std::mem::replace(init, Expr::LocalGet(resumed));
-                let first = Stmt::Let {
-                    lexical: false,
-                    byte_offset: *byte_offset,
-                    id: resumed,
-                    name: format!("__resumed_{resumed}"),
-                    ty: Type::Any,
-                    mutable: false,
-                    init: Some(value),
-                };
-                stmts.insert(at, first);
-                at += 1;
-            }
+            let resumed = super::alloc_local(next_local_id);
+            let value = std::mem::replace(init, Expr::LocalGet(resumed));
+            let first = Stmt::Let {
+                lexical: false,
+                byte_offset: *byte_offset,
+                id: resumed,
+                name: format!("__resumed_{resumed}"),
+                ty: Type::Any,
+                mutable: false,
+                init: Some(value),
+            };
+            stmts.insert(at, first);
+            at += 1;
         }
         at += 1;
     }

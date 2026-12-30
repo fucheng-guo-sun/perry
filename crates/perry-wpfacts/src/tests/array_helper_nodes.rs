@@ -49,8 +49,6 @@ fn one_array_used_by_fifty_calls_has_one_helper_node_of_each_kind() {
         &sorted,
         &cfg,
         None,
-        None,
-        None,
         crate::Hold::Midway,
         std::time::Instant::now(),
         0,
@@ -100,13 +98,7 @@ fn one_array_used_by_fifty_calls_has_one_helper_node_of_each_kind() {
         let top = v.contains(&crate::model::TOP);
         v.into_iter()
             .filter(|&t| {
-                !(top
-                    && crate::solve::escaped_beside_top(
-                        &m.esc_bits,
-                        &m.param_marker,
-                        &m.arg_bits,
-                        t,
-                    ))
+                !(top && crate::solve::escaped_beside_top(&m.esc_bits, &m.source_text_bits, t))
             })
             .collect()
     };

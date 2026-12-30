@@ -3,14 +3,14 @@ use perry_ffi::TransientRootScope;
 
 unsafe extern "C" {
     fn js_microtasks_pending() -> i32;
-    fn js_promise_run_microtasks() -> i32;
+    fn js_promise_run_microtasks_await_loop() -> i32;
 }
 
 /// Drain the pending HTTP-event queue and fire user callbacks. Events remain
 /// in the shared queue until selected so re-entrant event-loop pumps can make
 /// progress on later response chunks (#5783).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_http_process_pending() -> i32 {
+pub extern "C" fn js_http_process_pending() -> i32 {
     unsafe {
         let owner = perry_ffi::agent_post::current_agent();
         let mut count = 0i32;
@@ -69,7 +69,7 @@ pub unsafe extern "C" fn js_http_process_pending() -> i32 {
                     client_stream::open(request_handle);
                     // What a listener did to the socket comes before the answer.
                     if js_microtasks_pending() != 0 {
-                        js_promise_run_microtasks();
+                        js_promise_run_microtasks_await_loop();
                     }
                 }
                 PendingHttpEvent::SignalAbort { request_handle } => {

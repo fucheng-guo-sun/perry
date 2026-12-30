@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::expr::effect_fact;
+use crate::expr::record_value::FactsRecord;
 use crate::native_value::{LoweredValue, MaterializationReason};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,23 +79,25 @@ pub(in crate::stmt::loops) fn record_loop_array_length_effect(
         Some(arr_id),
         "loop_array_length_effect",
         &lowered,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        consumed_facts,
-        rejected_facts,
-        false,
-        false,
-        vec![
-            format!("loop_length_effect={}", effect.detail()),
-            format!(
-                "loop_length_proof={}",
-                if consumed { "accepted" } else { "rejected" }
-            ),
-        ],
+        FactsRecord {
+            bounds_state: None,
+            alias_state: None,
+            access_mode: None,
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: None,
+            extra_consumed_facts: consumed_facts,
+            extra_rejected_facts: rejected_facts,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("loop_length_effect={}", effect.detail()),
+                format!(
+                    "loop_length_proof={}",
+                    if consumed { "accepted" } else { "rejected" }
+                ),
+            ],
+        },
     );
 }
 
@@ -406,15 +409,15 @@ pub(super) fn expr_array_length_effect(
             value,
             ..
         } => {
-            if let Expr::LocalGet(id) = object.as_ref() {
-                if aliases.local_may_be(ctx, arr_id, *id) {
-                    if has_strict_bound
-                        && matches!(index.as_ref(), Expr::LocalGet(idx_id) if *idx_id == bounded_idx_id)
-                    {
-                        return walk(value);
-                    }
-                    return LoopArrayLengthEffect::ArrayLengthMutation;
+            if let Expr::LocalGet(id) = object.as_ref()
+                && aliases.local_may_be(ctx, arr_id, *id)
+            {
+                if has_strict_bound
+                    && matches!(index.as_ref(), Expr::LocalGet(idx_id) if *idx_id == bounded_idx_id)
+                {
+                    return walk(value);
                 }
+                return LoopArrayLengthEffect::ArrayLengthMutation;
             }
             if aliases.store_may_reach(ctx, arr_id, object) {
                 return LoopArrayLengthEffect::AliasLengthMutation;

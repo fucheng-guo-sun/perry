@@ -16,9 +16,7 @@ impl<'a> Gen<'a> {
                 let p = self.expr(fx, parent_expr);
                 let publish = |g: &mut Self| {
                     let tm = g.resolve_class_name(mi, class_name);
-                    if !g.parent_to_cell(mi, class_name, tm, p) {
-                        g.feed_parent(p, tm, "E11 dynamic class parent");
-                    }
+                    g.feed_parent(p, tm, "E11 dynamic class parent");
                 };
                 #[cfg(test)]
                 self.packet_class_effect(
@@ -143,7 +141,7 @@ impl<'a> Gen<'a> {
                 // ECMA-262 15.4.4 / 13.2.5.4 ComputedPropertyName: ToPropertyKey
                 // of the key value when the class is defined.
                 let key_value = self.expr(fx, key_expr);
-                self.to_property_key(key_value);
+                self.convert_to_property_key(key_value);
                 let publish = |g: &mut Self| {
                     if let Some(tm) = g.resolve_class_name(mi, class_name) {
                         let holder = if *is_static {
@@ -183,7 +181,7 @@ impl<'a> Gen<'a> {
                 // ECMA-262 15.4.4 / 13.2.5.4 ComputedPropertyName: ToPropertyKey
                 // of the key value when the class is defined.
                 let key_value = self.expr(fx, key_expr);
-                self.to_property_key(key_value);
+                self.convert_to_property_key(key_value);
                 // Under a key that names one property key it is that key's
                 // accessor, under any other key the accessor under a key not
                 // known: both are installed with the class

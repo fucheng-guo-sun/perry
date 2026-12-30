@@ -23,7 +23,7 @@ pub(super) struct Prepass {
 
 pub(super) fn run(
     activation: Option<perry_wpfacts::Activation>,
-    activation_roots: &Vec<PathBuf>,
+    activation_roots: &[PathBuf],
     args: &CompileArgs,
     ctx: &mut CompilationContext,
 ) -> Result<Prepass> {
@@ -106,7 +106,7 @@ pub(super) fn run(
 
     // Propagate enum re-exports: when module A has `export * from "./B"`,
     // all enums exported from B should also be accessible via A's path.
-    cross_module_types::propagate_enum_reexports(&ctx, &mut exported_enums);
+    cross_module_types::propagate_enum_reexports(ctx, &mut exported_enums);
 
     // Fix imported enum references in all modules BEFORE building exported_classes
     // (exported_classes holds references into ctx.native_modules, so we need to do
@@ -160,7 +160,7 @@ pub(super) fn run(
     // dropped now, before the object-cache key hashes each module's HIR (its
     // text is part of it).
     let source_need_started = Instant::now();
-    let need = super::super::source_need::compute(&ctx, args.output_type != "executable");
+    let need = super::super::source_need::compute(ctx, args.output_type != "executable");
     let dropped_source = super::super::source_need::drop_unread_source(ctx, &need);
     let source_need_seconds = source_need_started.elapsed().as_secs_f64();
 
@@ -177,6 +177,7 @@ pub(super) fn run(
     // libraries ship for this target. A native-browser compile with facts
     // needs one.
     let host_surfaces: Vec<PathBuf> = args
+        .native_host
         .host_surface
         .iter()
         .cloned()
@@ -187,35 +188,37 @@ pub(super) fn run(
         )
         .collect();
     super::host_surface_guard::require_host_surface(
-        args.native_browser_code_type.is_some(),
-        perry_wpfacts::enabled_from_env(),
+        args.native_host.native_browser_code_type.is_some(),
+        perry_wpfacts::enabled(),
         &host_surfaces,
     )?;
     let host = super::host_surface_guard::load(&host_surfaces, args.target.as_deref())?;
     let program_facts = super::super::program_facts::run(
-        &ctx.native_modules,
-        super::super::program_facts::export_sources(&ctx),
-        // The dyn-eval interpreter is installed (E14 possible): the same
-        // condition that selects `perry-runtime/dyn-eval` for the installer.
-        optimized_libs::installs_dyn_eval(&ctx),
-        // A computed data-URL import (interpreted at no site of the model;
-        // every other source site runs where its body runs, DECISIONS 235).
-        ctx.uses_data_url_dynamic_import,
-        &ctx.patched_builtins.dynamic_code_reach,
+        super::super::program_facts::ProgramInputs {
+            modules: &ctx.native_modules,
+            export_sources: super::super::program_facts::export_sources(ctx),
+            // The dyn-eval interpreter is installed (E14 possible): the same
+            // condition that selects `perry-runtime/dyn-eval` for the installer.
+            dynamic_code: optimized_libs::installs_dyn_eval(ctx),
+            // A computed data-URL import (interpreted at no site of the model;
+            // every other source site runs where its body runs, DECISIONS 235).
+            data_url_import: ctx.uses_data_url_dynamic_import,
+            dynamic_code_reach: &ctx.patched_builtins.dynamic_code_reach,
+            roots: activation_roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            // perry installs the Node-API host, the only loader of a `.node`
+            // file, for a program with an approved native addon.
+            node_addons: !ctx.native_addons.is_empty(),
+            native_externs: super::super::program_facts::native_functions(ctx)?,
+            cache_dir: &ctx.cache_dir,
+            target: args.target.as_deref(),
+        },
         &ctx.cjs_wrap_debug_sources,
-        activation_roots
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect(),
-        &ctx.cache_dir,
         activation,
-        super::super::program_facts::native_externs(&ctx.native_libraries),
-        // perry installs the Node-API host, the only loader of a `.node`
-        // file, for a program with an approved native addon.
-        !ctx.native_addons.is_empty(),
         host,
-        args.target.as_deref(),
-    );
+    )?;
     ctx.analysis_out_of_memory = super::super::facts_memory::take_left_out();
     // A facts phase that claims nothing (production mode past its budget,
     // owner 2026-12-17) leaves the program as the pass off has it: the
@@ -248,19 +251,8 @@ pub(super) fn run(
     for (path, module) in ctx.native_modules.iter_mut() {
         let locals = super::super::program_facts::trunc_locals(&program_facts, path);
         perry_hir::trunc_writes::wrap_trunc_writes(module, &locals);
-    }
-    // A loop over a proven Map or Set reads its entries and nothing else.
-    for (path, module) in ctx.native_modules.iter_mut() {
-        let walks = super::super::program_facts::index_walks(&program_facts, path);
-        perry_hir::collection_walk::take_index_walks(
-            module,
-            &walks,
-            perry_codegen::verify_facts::enabled(),
-        );
-        perry_hir::collection_walk::read_pairs_by_slot(module, |module| {
-            perry_transform::generator::compute_max_local_id(module).saturating_add(1)
-        });
-        perry_hir::collection_walk::untrust_items(module);
+        perry_hir::collection_items::untrust_items(module);
+        perry_hir::collection_items::mark_reads(module);
     }
     // The optional-feature scan read each pair as its intrinsic arm
     // (`feature_detect::detect_program_optional_feature_usage`); a module

@@ -109,10 +109,10 @@ impl<'a> Gen<'a> {
     /// A computed-key read with a source offset: its value node, for the
     /// element facts (`Gen::element_values`).
     pub(crate) fn note_element_value(&mut self, fx: &Fx, e: &perry_hir::Expr, n: NodeId) {
-        if let perry_hir::Expr::IndexGet { element_offset, .. } = e {
-            if *element_offset != 0 {
-                self.element_values.push((fx.module, *element_offset, n));
-            }
+        if let perry_hir::Expr::IndexGet { element_offset, .. } = e
+            && *element_offset != 0
+        {
+            self.element_values.push((fx.module, *element_offset, n));
         }
     }
 
@@ -132,7 +132,7 @@ impl<'a> Gen<'a> {
         {
             let nd = &mut self.m.nodes[n as usize];
             nd.set_ruled(true);
-            nd.range = iv;
+            nd.set_range(iv);
         }
         self.m.add_prim(n, prim::NUM);
         self.num_lits.insert(iv.lo, n);

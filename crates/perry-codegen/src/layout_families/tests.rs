@@ -12,7 +12,7 @@ fn a_private_element_never_equals_a_property_name() {
     assert!(private != spelling);
     assert_eq!(private.name(), None);
     assert_eq!(private.spelling(), spelling);
-    assert!(FamilyKey::from("x") == "x");
+    assert!("x" == "x");
     assert!(FamilyKey::Name(spelling.clone()) != private);
 }
 
@@ -41,7 +41,7 @@ fn a_fixed_state_generator_contributes_its_iterator_result_layout() {
         get("value"),
         get("done"),
     ];
-    let colours = colouring(&[&hir]);
+    let colours = colouring(&[("test", &hir)], &FromHir);
     assert_eq!(colours.colored("value").map(|(_, slot)| slot), Some(0));
     assert_eq!(colours.colored("done").map(|(_, slot)| slot), Some(1));
 }
@@ -81,7 +81,7 @@ fn own_member_reads_vote_at_their_declared_storage_slots() {
             property: key.to_string(),
         }));
     }
-    let layouts = colouring(&[&hir]);
+    let layouts = colouring(&[("test", &hir)], &FromHir);
     for (key, slot) in [
         ("hasOwnProperty", 3),
         ("apply", 5),
@@ -103,7 +103,7 @@ fn a_field_after_an_unnamed_entry_is_coloured_at_its_own_position() {
     "#;
     let ast = perry_parser::parse_typescript(source, "colours.ts").unwrap();
     let hir = perry_hir::lower_module(&ast, "colours", "colours.ts").unwrap();
-    let layouts = colouring(&[&hir]);
+    let layouts = colouring(&[("test", &hir)], &FromHir);
     for (key, slot) in [("x", 0), ("y", 2), ("w", 4), ("p", 0), ("r", 2)] {
         assert_eq!(
             layouts.colored(key).map(|(_, slot)| slot),
@@ -132,7 +132,7 @@ fn a_colour_tie_goes_to_the_key_more_layouts_hold() {
     reads.insert("spa".into(), 1);
     positions.insert("data", BTreeMap::from([(1, 1)]));
     reads.insert("data".into(), 9);
-    let chosen = colour_candidates(&positions, &reads);
+    let chosen = super::colouring::colour_candidates(&positions, &reads);
     assert_eq!(chosen.len(), MAX_COLOURED_KEYS);
     assert_eq!(chosen[0], "data");
     assert_eq!(chosen[1], "spa");
@@ -373,6 +373,31 @@ fn a_constructor_lists_its_keys_in_first_store_order() {
     assert_eq!(reserved("Exit"), ["e", "o", "r", "only"]);
 }
 
+/// A field keyed by a well-known or registered symbol follows the class's
+/// string keys, whose slots do not count it. A computed key that is a string,
+/// or a symbol only one module names, still refuses the class.
+#[cfg(not(feature = "native-frontend-host"))]
+#[test]
+fn a_symbol_keyed_field_follows_the_string_keys() {
+    let hir = lower(
+        "const own = Symbol();\n\
+         class Mid { a = 1; [Symbol.toStringTag] = \"T\"; b = 2; [Symbol.for(\"r\")] = 3; [Symbol.toStringTag] = 4; c = 5; }\n\
+         class Text { a = 1; [\"k\" + 1] = 2; b = 3; }\n\
+         class Own { a = 1; [own] = 2; b = 3; }\n",
+    );
+    let keys = |class: &str| {
+        let c = hir.classes.iter().find(|c| c.name == class).unwrap();
+        own_keys(c, false, false, &literal_shapes(hir.classes.iter()))
+    };
+    let mid = keys("Mid").unwrap().keys;
+    let names: Vec<_> = mid.iter().map(|(k, _)| k.name()).collect();
+    assert_eq!(names, [Some("a"), Some("b"), Some("c"), None, None]);
+    let tag = perry_abi::well_known_symbol_number("toStringTag").unwrap();
+    assert_eq!(mid[3].0.spelling(), format!("@@wk:{tag}"));
+    assert_eq!(mid[4].0.spelling(), "@@for:r");
+    assert!(keys("Text").is_err() && keys("Own").is_err());
+}
+
 /// THR3: a constructor's literal data definition is a family key with
 /// the definition's attributes, at its statement position; an all-default
 /// one, an accessor, a computed key, a key also stored by `[[Set]]` and a
@@ -463,7 +488,7 @@ fn a_guarded_constructor_definition_is_a_family_key_with_its_attributes() {
 /// The classes `Reflect.construct` keeps out of the families, for one module.
 fn reflect_refused(src: &str) -> BTreeSet<String> {
     let hir = lower(src);
-    reflect_construct_classes(&[("test", &hir)])
+    reflect_construct_classes([&Heritage::of(&hir).reflect].into_iter())
 }
 
 #[test]

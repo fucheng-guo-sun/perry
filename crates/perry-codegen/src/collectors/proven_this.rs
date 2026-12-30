@@ -1,5 +1,5 @@
-//! Representation-selection Phase 5a (RFC `docs/representation-selection-rfc.md`
-//! §4 Object row, §5.4, §5.6): the **proven `this`** of a class method.
+//! Representation-selection Phase 5a (`internals/representation.md`
+//! §4, §13): the **proven `this`** of a class method.
 //!
 //! ## The proof already exists — this phase stops discarding it
 //!
@@ -131,10 +131,7 @@ pub fn ptr_shape_this_enabled() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
         crate::linker::builds_for_speed()
-            && !matches!(
-                std::env::var("PERRY_PTR_SHAPE_THIS").as_deref(),
-                Ok("0") | Ok("off") | Ok("false")
-            )
+            && perry_hir::fact_flags::switch_on("PERRY_PTR_SHAPE_THIS")
     })
 }
 
@@ -474,13 +471,11 @@ fn rewrite_array_field_reads(expr: &mut Expr, aliases: &HashMap<String, (u32, Ty
     if let Expr::PropertyGet {
         object, property, ..
     } = expr
+        && matches!(object.as_ref(), Expr::This)
+        && let Some((id, _)) = aliases.get(property)
     {
-        if matches!(object.as_ref(), Expr::This) {
-            if let Some((id, _)) = aliases.get(property) {
-                *expr = Expr::LocalGet(*id);
-                return;
-            }
-        }
+        *expr = Expr::LocalGet(*id);
+        return;
     }
     // A nested ordinary function has its own dynamic `this`. A lexical arrow
     // that mentioned the method receiver was already rejected by

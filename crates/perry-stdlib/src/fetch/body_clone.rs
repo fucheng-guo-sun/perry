@@ -16,7 +16,7 @@ pub fn blob_bytes_clone(blob_id: usize) -> Option<Vec<u8>> {
 
 /// Each call creates an independent byte stream over the immutable contents.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_blob_stream(handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_blob_stream(handle: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     let id = handle_id(handle);
     let bytes = blob_bytes_clone(id).unwrap_or_default();
@@ -101,7 +101,7 @@ pub(crate) fn response_body_view(resp_id: usize) -> f64 {
 /// so the #1545 runtime machinery answers `typeof`/`instanceof`/method
 /// dispatch; `null` when the response has no body. (#1650)
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_body(handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_response_body(handle: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     response_body_stream(handle_id(handle))
 }
@@ -110,7 +110,7 @@ pub unsafe extern "C" fn js_response_body(handle: f64) -> f64 {
 /// it consumes the body like the other readers; a null body yields an empty
 /// stream.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_text_stream(handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_response_text_stream(handle: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     let resp_id = handle_id(handle);
     let locked = FETCH_RESPONSES
@@ -144,7 +144,7 @@ pub unsafe extern "C" fn js_response_text_stream(handle: f64) -> f64 {
 /// first, then `content-type` defaults to `application/json` only if the init
 /// didn't already set it). The value is passed as NaN-boxed JSValue bits (f64).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_static_json(
+pub(crate) unsafe extern "C" fn js_response_static_json(
     value: f64,
     init_status: f64,
     init_status_text_ptr: *const StringHeader,
@@ -188,7 +188,7 @@ pub unsafe extern "C" fn js_response_static_json(
 
 /// Response.redirect(url, status) — static method. Allocates a redirect response.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_static_redirect(
+pub(crate) unsafe extern "C" fn js_response_static_redirect(
     url_ptr: *const StringHeader,
     status: f64,
 ) -> f64 {
@@ -211,6 +211,18 @@ pub unsafe extern "C" fn js_response_static_redirect(
         Vec::new(),
         false,
     ))
+}
+
+pub(crate) fn response_body_is_used(resp_id: usize) -> bool {
+    let state = FETCH_RESPONSES.lock().unwrap().get(&resp_id).map(|r| {
+        (
+            r.body_used,
+            r.body_stream.map(crate::streams::RsRef::from_bits),
+        )
+    });
+    state.is_some_and(|(used, stream)| {
+        used || stream.is_some_and(|id| crate::streams::readable_body_state(id).1)
+    })
 }
 
 // ----------------- Request FFI -----------------
@@ -272,16 +284,4 @@ mod storage_tests {
         assert_eq!(retained, 0);
         assert_eq!(consume_response_body(handle_to_f64(id)).unwrap(), expected);
     }
-}
-
-pub(crate) fn response_body_is_used(resp_id: usize) -> bool {
-    let state = FETCH_RESPONSES.lock().unwrap().get(&resp_id).map(|r| {
-        (
-            r.body_used,
-            r.body_stream.map(crate::streams::RsRef::from_bits),
-        )
-    });
-    state.is_some_and(|(used, stream)| {
-        used || stream.is_some_and(|id| crate::streams::readable_body_state(id).1)
-    })
 }

@@ -15,7 +15,7 @@
 //!    (a) the call's argument `k` is a Number with a finite integer
 //!    interval, so ToPropertyKey runs nothing;
 //!    (b) every copy of F's element read has only program Array tokens as
-//!    its receiver (no primitive, ⊤ or marker): the base is never nullish or
+//!    its receiver (no primitive, ⊤): the base is never nullish or
 //!    a proxy;
 //!    (c) no unit solved a native-prototype or global write, so no index accessor sits on the
 //!    arrays' prototype chain (interpreted code writes none, owner rule
@@ -35,10 +35,11 @@
 //! read joins them all and keeps its `undefined`, the call does not.
 //! `PERRY_FACTS_ARRAY_FIELDS=0` exports neither.
 
-use crate::bindings::{ArrRep, ModuleBindings, arr_rep, owner_metadata_written};
+use crate::bindings::{ArrRep, ModuleBindings, arr_rep};
 use crate::derive::{SiteFacts, Verdict};
 use crate::r#gen::Gen;
 use crate::model::{TOP, TokKind, prim};
+use crate::owner_writes::OwnerWrites;
 use perry_hir::{Expr, LogicalOp, Stmt};
 
 /// The primitive literal `L` of `?? L`. A Number is its f64 bits.
@@ -113,10 +114,7 @@ type Shape = (String, usize, Option<FieldReadDefault>, u32, u32);
 
 /// `PERRY_FACTS_FIELD_READ_CALLS=0` turns the fact off.
 pub(crate) fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_FIELD_READ_CALLS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_FIELD_READ_CALLS")
 }
 
 /// The shape of F's body (3): field, parameter index, default, element
@@ -198,6 +196,7 @@ pub(crate) fn collect(
     if !sabotage && (m.aborted || !m.native_writes.is_empty()) {
         return;
     }
+    let writes = OwnerWrites::new(m);
     // 4: F's field read, by (module, byte offset, key).
     let field_ok = |mi: u32, offset: u32, key: &str| {
         let mut copies = sites
@@ -227,10 +226,8 @@ pub(crate) fn collect(
                         .all(|t| match m.toks[t as usize] {
                             TokKind::Obj(tm, _) => {
                                 m.is_arr(t)
-                                    && !m.is_marker(t)
                                     && !m.is_escaped(t)
-                                    && !m.foreign.contains_key(&tm)
-                                    && !owner_metadata_written(m, tm)
+                                    && !writes.written(tm)
                                     && m.birth_proto_kept(t)
                             }
                             _ => false,
@@ -261,7 +258,7 @@ pub(crate) fn collect(
     // What F's element read reads from.
     let array_of = |mi: u32, offset: u32| -> Option<ArrRep> {
         m.array_fields
-            .then(|| arr_rep(m, &recvs_of(mi, offset)))
+            .then(|| arr_rep(&writes, &recvs_of(mi, offset)))
             .flatten()
     };
     // The read the call `s` is proven to be.

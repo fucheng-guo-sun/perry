@@ -18,7 +18,7 @@ const CAPACITY_SAMPLE_SIZE: usize = 32;
 
 #[inline(always)]
 unsafe fn array_elements_ptr(arr: *const ArrayHeader) -> *const f64 {
-    unsafe { crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64 }
+    unsafe { crate::array::array_elements_ptr(arr) as *const f64 }
 }
 
 #[cold]
@@ -64,7 +64,7 @@ unsafe fn pointer_tagged_string(element_bits: u64) -> Option<*const StringHeader
 #[inline]
 unsafe fn direct_string(element_bits: u64) -> Option<*const StringHeader> {
     if crate::value::is_heap_string_bits(element_bits) {
-        Some((element_bits & crate::value::POINTER_MASK) as *const StringHeader)
+        Some(JSValue::from_bits(element_bits).as_string_ptr())
     } else {
         unsafe { pointer_tagged_string(element_bits) }
     }
@@ -849,10 +849,8 @@ fn join_array(arr: *const ArrayHeader, separator: *const StringHeader) -> *mut S
         return crate::string::js_string_from_bytes(ptr::null(), 0);
     }
     let exotic = crate::array::array_iteration_is_exotic(arr);
-    if !exotic {
-        if let Some(result) = try_join_well_formed(arr, separator, length) {
-            return result;
-        }
+    if !exotic && let Some(result) = try_join_well_formed(arr, separator, length) {
+        return result;
     }
     join_values(arr, separator, length, exotic)
 }

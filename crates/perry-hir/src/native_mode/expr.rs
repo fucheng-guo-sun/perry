@@ -218,15 +218,15 @@ impl<'a> Body<'a> {
             Some(Global::Variable(_, ty)) => Some(*ty),
             _ => self.declared.get(&id).copied(),
         };
-        if ty.is_none() {
-            if let Some(sum) = self.add_to(id, value)? {
-                return self.put(id, sum, false, out);
-            }
+        if ty.is_none()
+            && let Some(sum) = self.add_to(id, value)?
+        {
+            return self.put(id, sum, false, out);
         }
-        if let Some(ty) = ty.filter(|_| self.is_debug()) {
-            if let Some(value) = self.checked_value(value, ty, out)? {
-                return self.set(id, value, false, out);
-            }
+        if let Some(ty) = ty.filter(|_| self.is_debug())
+            && let Some(value) = self.checked_value(value, ty, out)?
+        {
+            return self.set(id, value, false, out);
         }
         let value = self.expr(value, ty.map_or(Use::Exact, Use::of))?;
         self.set(id, value, false, out)
@@ -267,7 +267,7 @@ impl<'a> Body<'a> {
             Kind::Int(range) if range.is_in(Range::EXACT) => whole,
             _ => {
                 self.whole.insert(id, whole.clone());
-                Typed::float(whole.to_double())
+                Typed::float(whole.into_double())
             }
         };
         self.set(id, number, false, out)?;
@@ -308,12 +308,12 @@ impl<'a> Body<'a> {
             None => self.grow(id, value.kind, is_step)?,
         };
         self.facts.remove(&id);
-        if let (Kind::Int(all) | Kind::Big(all), Some(range)) = (kind, value.range()) {
-            if range.is_in(all) {
-                self.facts.insert(id, range);
-            }
+        if let (Kind::Int(all) | Kind::Big(all), Some(range)) = (kind, value.range())
+            && range.is_in(all)
+        {
+            self.facts.insert(id, range);
         }
-        out.push(ir::Stmt::Set(self.slot(id), value.as_kind(kind)));
+        out.push(ir::Stmt::Set(self.slot(id), value.into_kind(kind)));
         self.read(id)
     }
 
@@ -470,44 +470,46 @@ impl<'a> Body<'a> {
 
     /// Records what `expr` being true (or false) says about locals.
     pub(super) fn narrow(&mut self, expr: &Expr, is_true: bool) -> Result<()> {
-        match expr {
-            Expr::Logical {
-                op, left, right, ..
-            } if (*op == LogicalOp::And && is_true) || (*op == LogicalOp::Or && !is_true) => {
-                if assigned_in(&[], &[Some(right)]).is_empty() {
-                    self.narrow(left, is_true)?;
+        let mut pending = vec![(expr, is_true)];
+        while let Some((expr, is_true)) = pending.pop() {
+            match expr {
+                Expr::Logical {
+                    op, left, right, ..
+                } if (*op == LogicalOp::And && is_true) || (*op == LogicalOp::Or && !is_true) => {
+                    pending.push((right.as_ref(), is_true));
+                    if assigned_in(&[], &[Some(right)]).is_empty() {
+                        pending.push((left.as_ref(), is_true));
+                    }
                 }
-                self.narrow(right, is_true)
-            }
-            Expr::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => self.narrow(operand, !is_true),
-            Expr::LocalGet(id) if is_true => {
-                self.narrow_local(*id, Order::Ne, Range::new(0, 0));
-                Ok(())
-            }
-            Expr::Compare {
-                op, left, right, ..
-            } => {
-                let order = order_of(*op);
-                let order = if is_true { order } else { negated(order) };
-                if let Expr::LocalGet(id) = &**left {
-                    if let Some(range) = self.range_of(right)? {
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    operand,
+                } => pending.push((operand.as_ref(), !is_true)),
+                Expr::LocalGet(id) if is_true => {
+                    self.narrow_local(*id, Order::Ne, Range::new(0, 0));
+                }
+                Expr::Compare {
+                    op, left, right, ..
+                } => {
+                    let order = order_of(*op);
+                    let order = if is_true { order } else { negated(order) };
+                    if let Expr::LocalGet(id) = &**left
+                        && let Some(range) = self.range_of(right)?
+                    {
                         // A false comparison is also what NaN gives, but no
                         // operand with a range is NaN.
                         self.narrow_local(*id, order, range);
                     }
-                }
-                if let Expr::LocalGet(id) = &**right {
-                    if let Some(range) = self.range_of(left)? {
+                    if let Expr::LocalGet(id) = &**right
+                        && let Some(range) = self.range_of(left)?
+                    {
                         self.narrow_local(*id, mirrored(order), range);
                     }
                 }
-                Ok(())
+                _ => {}
             }
-            _ => Ok(()),
         }
+        Ok(())
     }
 
     pub(super) fn range_of(&mut self, expr: &Expr) -> Result<Option<Range>> {
@@ -607,18 +609,18 @@ impl<'a> Body<'a> {
             };
             return Ok(number::compare(op, left.address(), right.address()));
         }
-        if let (Some(_), Some(_)) = (left.range(), right.range()) {
-            if let (Some(a), Some(b)) = (left.constant(), right.constant()) {
-                let holds = match order {
-                    Order::Eq => a == b,
-                    Order::Ne => a != b,
-                    Order::Lt => a < b,
-                    Order::Le => a <= b,
-                    Order::Gt => a > b,
-                    Order::Ge => a >= b,
-                };
-                return Ok(Value::Int(Machine::I1, holds as i128));
-            }
+        if let (Some(_), Some(_)) = (left.range(), right.range())
+            && let (Some(a), Some(b)) = (left.constant(), right.constant())
+        {
+            let holds = match order {
+                Order::Eq => a == b,
+                Order::Ne => a != b,
+                Order::Lt => a < b,
+                Order::Le => a <= b,
+                Order::Gt => a > b,
+                Order::Ge => a >= b,
+            };
+            return Ok(Value::Int(Machine::I1, holds as i128));
         }
         Ok(number::ordered(order, left, right))
     }
@@ -775,8 +777,8 @@ impl<'a> Body<'a> {
                 Ok(Typed {
                     value: Value::If(
                         Box::new(test),
-                        Box::new(yes.as_kind(kind)),
-                        Box::new(no.as_kind(kind)),
+                        Box::new(yes.into_kind(kind)),
+                        Box::new(no.into_kind(kind)),
                     ),
                     kind,
                 })
@@ -804,7 +806,7 @@ impl<'a> Body<'a> {
             Expr::BooleanCoerce(_) => Ok(Typed::bool(self.condition(expr)?)),
             Expr::NumberCoerce(value) => {
                 let value = self.expr(value, Use::Exact)?;
-                self.to_number(value)
+                self.convert_to_number(value)
             }
             Expr::BigIntCoerce(value) => {
                 let value = self.expr(value, Use::NoZeroSign)?;
@@ -813,7 +815,7 @@ impl<'a> Body<'a> {
                     (Kind::Bool, _) => Ok(Typed::big(value.value, Range::new(0, 1))),
                     (Kind::Big(_), _) => Ok(value),
                     (Kind::Float, Use::Trusted(range)) => {
-                        Ok(Typed::big(value.as_kind(Kind::Big(range)), range))
+                        Ok(Typed::big(value.into_kind(Kind::Big(range)), range))
                     }
                     (Kind::Float, _) => lower_bail!(
                         self.span(),
@@ -829,14 +831,14 @@ impl<'a> Body<'a> {
         }
     }
 
-    fn to_number(&mut self, value: Typed) -> Result<Typed> {
+    fn convert_to_number(&mut self, value: Typed) -> Result<Typed> {
         match value.kind {
             Kind::Bool => Ok(Typed::int(value.value, Range::new(0, 1))),
             Kind::Big(range) if range.is_in(Range::EXACT) => Ok(Typed::int(value.value, range)),
             Kind::Big(range) if !range.fits_64() => self.too_wide(),
             Kind::Big(_) => match value.constant() {
                 Some(value) => Ok(Typed::float(Value::Float(value as f64))),
-                None => Ok(Typed::float(value.to_double())),
+                None => Ok(Typed::float(value.into_double())),
             },
             Kind::Object(_) | Kind::Memory(_) => {
                 lower_bail!(self.span(), "an object is not a number")
@@ -888,7 +890,10 @@ impl<'a> Body<'a> {
         self.join_facts(&skipped);
         let kind = self.join_kinds(&value, &other)?;
         let test = Box::new(value.clone().truth());
-        let (value, other) = (Box::new(value.as_kind(kind)), Box::new(other.as_kind(kind)));
+        let (value, other) = (
+            Box::new(value.into_kind(kind)),
+            Box::new(other.into_kind(kind)),
+        );
         let value = match op {
             LogicalOp::And => Value::If(test, other, value),
             _ => Value::If(test, value, other),
@@ -905,7 +910,7 @@ impl<'a> Body<'a> {
             }
             UnaryOp::Pos if !is_big => {
                 let value = self.expr(operand, usage)?;
-                self.to_number(value)
+                self.convert_to_number(value)
             }
             UnaryOp::Neg if !is_big => {
                 let value = self.number(operand, usage.operand())?;
@@ -938,10 +943,10 @@ impl<'a> Body<'a> {
     /// One side of a comparison: a sum or product of integers and a bigint made
     /// a number stay exact.
     fn side(&mut self, expr: &Expr) -> Result<Typed> {
-        if let Expr::LocalGet(id) = expr {
-            if let Some(whole) = self.whole.get(id) {
-                return Ok(whole.clone());
-            }
+        if let Expr::LocalGet(id) = expr
+            && let Some(whole) = self.whole.get(id)
+        {
+            return Ok(whole.clone());
         }
         if let Some(whole) = self.whole(expr)? {
             return Ok(whole);
@@ -1081,7 +1086,7 @@ impl<'a> Body<'a> {
             } => match op {
                 BinaryOp::UShr => true,
                 BinaryOp::Add | BinaryOp::Mul | BinaryOp::Mod => {
-                    self.is_natural(left) && self.is_natural(right)
+                    crate::walker::all_expr_children(expr,|child|self.is_natural(child))
                 }
                 BinaryOp::BitAnd => [left, right]
                     .iter()
@@ -1158,7 +1163,7 @@ impl<'a> Body<'a> {
                 } else {
                     Intrinsic::Trunc
                 };
-                float_call(round, vec![number::divide(left, right).to_double()])
+                float_call(round, vec![number::divide(left, right).into_double()])
             }
         };
         Ok(Self::after(before, value))
@@ -1178,24 +1183,24 @@ impl<'a> Body<'a> {
                 right,
                 ..
             } = &**value
+                && round != Intrinsic::Ceil
+                && !self.is_big(left)
             {
-                if round != Intrinsic::Ceil && !self.is_big(left) {
-                    return self.whole_quotient(round == Intrinsic::Floor, left, right, usage);
-                }
+                return self.whole_quotient(round == Intrinsic::Floor, left, right, usage);
             }
             let value = self.number(value, usage.operand())?;
             return Ok(match value.kind {
                 Kind::Int(_) => value,
-                _ => float_call(round, vec![value.to_double()]),
+                _ => float_call(round, vec![value.into_double()]),
             });
         }
         match expr {
             Expr::MathSqrt(value) => {
                 let value = self.number(value, Use::Exact)?;
-                Ok(float_call(Intrinsic::Sqrt, vec![value.to_double()]))
+                Ok(float_call(Intrinsic::Sqrt, vec![value.into_double()]))
             }
             Expr::MathFround(value) => {
-                let value = self.number(value, Use::Exact)?.to_double();
+                let value = self.number(value, Use::Exact)?.into_double();
                 let narrow = Value::Cast(Cast::FpTrunc, Machine::F32, Box::new(value));
                 Ok(Typed::float(Value::Cast(
                     Cast::FpExt,
@@ -1220,7 +1225,7 @@ impl<'a> Body<'a> {
             Expr::MathAbs(value) => {
                 let value = self.number(value, Use::NoZeroSign)?;
                 let Kind::Int(range) = value.kind else {
-                    return Ok(float_call(Intrinsic::Abs, vec![value.to_double()]));
+                    return Ok(float_call(Intrinsic::Abs, vec![value.into_double()]));
                 };
                 if range.lo >= 0 {
                     return Ok(value);
@@ -1289,7 +1294,7 @@ impl<'a> Body<'a> {
                     } else {
                         Intrinsic::Minimum
                     };
-                    float_call(op, vec![result.to_double(), value.to_double()])
+                    float_call(op, vec![result.into_double(), value.into_double()])
                 }
             };
         }
@@ -1411,6 +1416,20 @@ impl<'a> Body<'a> {
 
     /// Whether an expression gives a bigint.
     pub(super) fn is_big(&self, expr: &Expr) -> bool {
+        let mut expr = expr;
+        loop {
+            expr = match expr {
+                Expr::Binary { left, .. } => left,
+                Expr::Unary { op, operand } if *op != UnaryOp::Not => operand,
+                Expr::Logical { right, .. } => right,
+                Expr::Conditional { else_expr, .. } => else_expr,
+                Expr::Sequence(parts) => match parts.last() {
+                    Some(last) => last,
+                    None => return false,
+                },
+                _ => break,
+            };
+        }
         match expr {
             Expr::BigInt(_) | Expr::BigIntCoerce(_) => true,
             Expr::LocalGet(id) | Expr::LocalSet(id, _) | Expr::Update { id, .. } => {
@@ -1420,11 +1439,6 @@ impl<'a> Body<'a> {
                     None => matches!(self.kinds.get(id), Some(Kind::Big(_))),
                 }
             }
-            Expr::Binary { left, .. } => self.is_big(left),
-            Expr::Unary { op, operand } => *op != UnaryOp::Not && self.is_big(operand),
-            Expr::Logical { right, .. } => self.is_big(right),
-            Expr::Conditional { else_expr, .. } => self.is_big(else_expr),
-            Expr::Sequence(exprs) => exprs.last().is_some_and(|expr| self.is_big(expr)),
             Expr::NativeMethodCall { .. } => wrapping(expr).is_some(),
             Expr::Call { .. }
             | Expr::StaticMethodCall { .. }

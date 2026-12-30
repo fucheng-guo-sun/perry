@@ -105,7 +105,7 @@ impl Model {
     /// `GetMethod(Error, @@hasInstance)` finds when no program installed
     /// one: OrdinaryHasInstance. It is non-writable and non-configurable,
     /// so the slot holds the realm's own method.
-    fn is_function_has_instance(&self, t: Tok) -> bool {
+    pub(super) fn is_function_has_instance(&self, t: Tok) -> bool {
         matches!(
             self.toks[t as usize],
             TokKind::BuiltinFn(Native::Member {
@@ -132,7 +132,7 @@ impl Model {
     /// Does the false side of `instanceof ns` (`Error`, `Array`, `Date`)
     /// never see `t` now?
     pub(crate) fn not_instance_drops(&mut self, t: Tok, ns: BuiltinNs, hook: NodeId) -> bool {
-        if t == TOP || self.is_marker(t) {
+        if t == TOP {
             return false;
         }
         // Rule HARD-KEEPS-CHAIN: a native birth's chain is changed only by

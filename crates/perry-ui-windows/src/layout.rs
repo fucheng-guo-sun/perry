@@ -112,12 +112,12 @@ fn layout_stack(handle: i64, width: i32, height: i32, vertical: bool) {
     if distribution == 0 && spacer_count == 0 && !visible_children.is_empty() {
         // Find last non-Spacer child
         for i in (0..visible_children.len()).rev() {
-            if let Some(ci) = widgets::get_widget_info(visible_children[i]) {
-                if !matches!(ci.kind, WidgetKind::Spacer) {
-                    auto_fill_idx = Some(i);
-                    spacer_count = 1;
-                    break;
-                }
+            if let Some(ci) = widgets::get_widget_info(visible_children[i])
+                && !matches!(ci.kind, WidgetKind::Spacer)
+            {
+                auto_fill_idx = Some(i);
+                spacer_count = 1;
+                break;
             }
         }
     }
@@ -150,14 +150,12 @@ fn layout_stack(handle: i64, width: i32, height: i32, vertical: bool) {
             || auto_fill_idx == Some(idx)
         {
             child_sizes.push(0); // placeholder, will be computed below
-        } else if !vertical && ci.fixed_width.is_some() {
+        } else if !vertical && let Some(fw) = ci.fixed_width {
             // In HStack, use fixed_width as the main-axis size
-            let fw = ci.fixed_width.unwrap();
             fixed_total += fw;
             child_sizes.push(fw);
-        } else if vertical && ci.fixed_height.is_some() {
+        } else if vertical && let Some(fh) = ci.fixed_height {
             // In VStack, use fixed_height as the main-axis size
-            let fh = ci.fixed_height.unwrap();
             fixed_total += fh;
             child_sizes.push(fh);
         } else {
@@ -178,10 +176,10 @@ fn layout_stack(handle: i64, width: i32, height: i32, vertical: bool) {
     for (i, &child) in visible_children.iter().enumerate() {
         if auto_fill_idx == Some(i) {
             child_sizes[i] = spacer_size;
-        } else if let Some(ci) = widgets::get_widget_info(child) {
-            if matches!(ci.kind, WidgetKind::Spacer) || fills_main(&ci, vertical) {
-                child_sizes[i] = spacer_size;
-            }
+        } else if let Some(ci) = widgets::get_widget_info(child)
+            && (matches!(ci.kind, WidgetKind::Spacer) || fills_main(&ci, vertical))
+        {
+            child_sizes[i] = spacer_size;
         }
     }
     // Distribution 1 (fillEqually, as NSStackView/UIStackView): every visible
@@ -277,10 +275,10 @@ fn layout_stack(handle: i64, width: i32, height: i32, vertical: bool) {
                 widgets::apply_corner_radius(child);
                 widgets::apply_shadow(child);
                 // Reload bitmap for Image widgets so it matches the layout size
-                if let Some(ci) = ci_info {
-                    if matches!(ci.kind, WidgetKind::Image) {
-                        widgets::image::reload_bitmap_scaled(child, w, h);
-                    }
+                if let Some(ci) = ci_info
+                    && matches!(ci.kind, WidgetKind::Image)
+                {
+                    widgets::image::reload_bitmap_scaled(child, w, h);
                 }
                 // Recursively layout container children
                 layout_widget(child, w, h);
@@ -298,40 +296,40 @@ fn layout_scrollview(handle: i64, width: i32, height: i32) {
     };
 
     // ScrollView has at most one content child
-    if let Some(&child) = info.children.first() {
-        if let Some(child_hwnd) = widgets::get_hwnd_safe(child) {
-            // Content gets the viewport's width, but its own natural height.
-            // When it overflows, the vertical scroll bar takes its width out
-            // of the viewport (it is non-client area): lay the content out
-            // that much narrower, or its right edge (padding, the end of
-            // every wrapped line) sits under the scroll bar.
-            let child_info = widgets::get_widget_info(child);
-            let measure = |w: i32| match &child_info {
-                Some(ci) => measure_intrinsic(child, &ci.kind, true, w),
-                None => height,
-            };
-            let bar = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-                    windows::Win32::UI::WindowsAndMessaging::SM_CXVSCROLL,
-                )
-            };
-            let narrow = (width - bar).max(0);
-            let narrow_height = measure(narrow);
-            let (width, content_height) = if narrow_height > height {
-                (narrow, narrow_height)
-            } else {
-                (width, measure(width).max(height))
-            };
-            unsafe {
-                let _ = MoveWindow(child_hwnd, 0, 0, width, content_height, true);
-            }
-            widgets::apply_corner_radius(child);
-            widgets::apply_shadow(child);
-            layout_widget(child, width, content_height);
-
-            // Update scroll info
-            crate::widgets::scrollview::update_scroll_info(handle, height, content_height);
+    if let Some(&child) = info.children.first()
+        && let Some(child_hwnd) = widgets::get_hwnd_safe(child)
+    {
+        // Content gets the viewport's width, but its own natural height.
+        // When it overflows, the vertical scroll bar takes its width out
+        // of the viewport (it is non-client area): lay the content out
+        // that much narrower, or its right edge (padding, the end of
+        // every wrapped line) sits under the scroll bar.
+        let child_info = widgets::get_widget_info(child);
+        let measure = |w: i32| match &child_info {
+            Some(ci) => measure_intrinsic(child, &ci.kind, true, w),
+            None => height,
+        };
+        let bar = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows::Win32::UI::WindowsAndMessaging::SM_CXVSCROLL,
+            )
+        };
+        let narrow = (width - bar).max(0);
+        let narrow_height = measure(narrow);
+        let (width, content_height) = if narrow_height > height {
+            (narrow, narrow_height)
+        } else {
+            (width, measure(width).max(height))
+        };
+        unsafe {
+            let _ = MoveWindow(child_hwnd, 0, 0, width, content_height, true);
         }
+        widgets::apply_corner_radius(child);
+        widgets::apply_shadow(child);
+        layout_widget(child, width, content_height);
+
+        // Update scroll info
+        crate::widgets::scrollview::update_scroll_info(handle, height, content_height);
     }
 }
 
@@ -441,20 +439,14 @@ fn measure_intrinsic(handle: i64, kind: &WidgetKind, vertical: bool, cross_size:
                 dpi(200)
             }
         }
-        WidgetKind::Divider => {
-            if vertical {
-                dpi(2)
-            } else {
-                dpi(2)
-            }
-        }
+        WidgetKind::Divider => dpi(2),
         WidgetKind::Spacer => 0, // handled separately
         WidgetKind::VStack | WidgetKind::HStack => {
             measure_stack_intrinsic(handle, kind, vertical, cross_size)
         }
         WidgetKind::ScrollView | WidgetKind::LazyVStack => {
             // ScrollView/LazyVStack takes all available space
-            if vertical { dpi(200) } else { dpi(200) }
+            dpi(200)
         }
         WidgetKind::SecureField => {
             if vertical {
@@ -475,7 +467,7 @@ fn measure_intrinsic(handle: i64, kind: &WidgetKind, vertical: bool, cross_size:
         }
         WidgetKind::ZStack => {
             // ZStack takes all available space
-            if vertical { dpi(200) } else { dpi(200) }
+            dpi(200)
         }
         WidgetKind::Picker => {
             if vertical {
@@ -484,20 +476,8 @@ fn measure_intrinsic(handle: i64, kind: &WidgetKind, vertical: bool, cross_size:
                 dpi(200)
             }
         }
-        WidgetKind::Canvas => {
-            if vertical {
-                dpi(200)
-            } else {
-                dpi(200)
-            }
-        }
-        WidgetKind::Image => {
-            if vertical {
-                dpi(24)
-            } else {
-                dpi(24)
-            }
-        }
+        WidgetKind::Canvas => dpi(200),
+        WidgetKind::Image => dpi(24),
         WidgetKind::Calendar => {
             if vertical {
                 dpi(240)
@@ -641,7 +621,7 @@ fn measure_text_height(hwnd: HWND, width: i32, vertical: bool) -> i32 {
             (rect.bottom - rect.top).max(dpi(16))
         } else {
             let mut size = SIZE::default();
-            GetTextExtentPoint32W(hdc, &buf[..text_len as usize], &mut size);
+            let _ = GetTextExtentPoint32W(hdc, &buf[..text_len as usize], &mut size);
 
             if !old_font.is_invalid() {
                 SelectObject(hdc, old_font);
@@ -682,19 +662,19 @@ mod tests {
 
 /// Force-invalidate all widgets with a background brush so WM_PAINT fires.
 pub fn force_paint_backgrounds(handle: i64) {
-    if let Some(hwnd) = widgets::get_hwnd_safe(handle) {
-        if widgets::get_bg_brush(handle).is_some() {
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, true);
-                let _ = UpdateWindow(hwnd);
-            }
+    if let Some(hwnd) = widgets::get_hwnd_safe(handle)
+        && widgets::get_bg_brush(handle).is_some()
+    {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+            let _ = UpdateWindow(hwnd);
         }
     }
-    if let Some(info) = widgets::get_widget_info(handle) {
-        if !info.hidden {
-            for &child in &info.children {
-                force_paint_backgrounds(child);
-            }
+    if let Some(info) = widgets::get_widget_info(handle)
+        && !info.hidden
+    {
+        for &child in &info.children {
+            force_paint_backgrounds(child);
         }
     }
 }

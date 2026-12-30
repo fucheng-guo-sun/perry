@@ -8,6 +8,7 @@
 //! fingerprints before any effect; failure resumes the unchanged generic loop
 //! at the current counter.
 
+use crate::lower_call::direct_method_guard::ExpectedShape;
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Result;
@@ -564,11 +565,9 @@ pub(super) fn lower(
             .clone();
         let filter_box = ctx.block().load(DOUBLE, &filter_slot);
         let filter_bits = ctx.block().bitcast_double_to_i64(&filter_box);
-        let filter_is_undefined = ctx.block().icmp_eq(
-            I64,
-            &filter_bits,
-            &crate::nanbox::TAG_UNDEFINED_I64.to_string(),
-        );
+        let filter_is_undefined =
+            ctx.block()
+                .icmp_eq(I64, &filter_bits, crate::nanbox::TAG_UNDEFINED_I64);
         let filter_ok_idx = ctx.new_block("versioned_index.filter.falsy");
         let filter_ok_label = ctx.block_label(filter_ok_idx);
         ctx.block()
@@ -599,9 +598,11 @@ pub(super) fn lower(
     crate::lower_call::emit_inline_direct_method_shape_guard(
         ctx,
         &this_box,
-        &expected_class_id,
-        &expected_shape_id,
-        &holder_ok,
+        ExpectedShape {
+            expected_class_id: &expected_class_id,
+            expected_shape_id: &expected_shape_id,
+            holder_ok: &holder_ok,
+        },
         &fast_pre_label,
         &slow_pre_label,
         true,

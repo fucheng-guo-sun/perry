@@ -19,6 +19,7 @@
 //! double (not `0`) on OOB. Guard misses take the
 //! complete `[[Get]]` of the boxed receiver.
 
+use crate::expr::record_value::AccessRecord;
 use anyhow::Result;
 use perry_hir::Expr;
 
@@ -56,7 +57,7 @@ fn declared_typed_array_class_f64(ctx: &FnCtx<'_>, id: &u32) -> Option<String> {
 /// Byte offset of a typed-array object's inline elements from its header, which
 /// holds the `u32` length at offset 0. The checked load reads exactly this
 /// layout.
-
+///
 /// Whether a receiver with a tracked buffer view may take the guarded read.
 ///
 /// A view owns its receiver while it can still serve the read itself: every
@@ -105,10 +106,10 @@ fn checked_typed_array_f64_kind(
     let Expr::LocalGet(id) = object else {
         return None;
     };
-    if let Some(view) = ctx.receiver_descriptors.buffer_view(id) {
-        if !view_leaves_receiver_to_guarded_read(view) {
-            return None;
-        }
+    if let Some(view) = ctx.receiver_descriptors.buffer_view(id)
+        && !view_leaves_receiver_to_guarded_read(view)
+    {
+        return None;
     }
     // Class proof: first the function-local proof, then — for a MODULE-GLOBAL
     // typed array (allocated once at module scope and read inside functions,
@@ -185,7 +186,16 @@ pub(crate) fn try_lower_ta_param_f64_read(
         return Ok(None);
     };
     let value = lower_checked_typed_array_f64_load(
-        ctx, object, index, kind, elem_ty, elem_size, conv, false,
+        ctx,
+        object,
+        index,
+        F64Load {
+            kind,
+            elem_ty,
+            elem_size,
+            conv,
+        },
+        false,
     )?;
     let lowered = LoweredValue::js_value(value.clone());
     ctx.record_lowered_value_with_access_mode(
@@ -193,15 +203,17 @@ pub(crate) fn try_lower_ta_param_f64_read(
         None,
         "TypedArrayGet.checked_f64_param",
         &lowered,
-        Some(BoundsState::Unknown),
-        None,
-        Some(BufferAccessMode::CheckedNative),
-        Some(super::buffer_views::buffer_access_materialization_reason(
-            ctx, object,
-        )),
-        false,
-        false,
-        vec!["typed_array_param_f64=checked_inline".to_string()],
+        AccessRecord {
+            bounds_state: Some(BoundsState::Unknown),
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::CheckedNative),
+            materialization_reason: Some(
+                super::buffer_views::buffer_access_materialization_reason(ctx, object),
+            ),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec!["typed_array_param_f64=checked_inline".to_string()],
+        },
     );
     Ok(Some(value))
 }
@@ -222,8 +234,28 @@ pub(crate) fn try_lower_ta_f64_read_for_number_context(
     let Some((kind, elem_ty, elem_size, conv)) = checked_typed_array_f64_kind(ctx, object) else {
         return Ok(None);
     };
-    lower_checked_typed_array_f64_load(ctx, object, index, kind, elem_ty, elem_size, conv, true)
-        .map(Some)
+    lower_checked_typed_array_f64_load(
+        ctx,
+        object,
+        index,
+        F64Load {
+            kind,
+            elem_ty,
+            elem_size,
+            conv,
+        },
+        true,
+    )
+    .map(Some)
+}
+
+/// The element that is loaded as a double.
+#[derive(Clone, Copy)]
+struct F64Load {
+    kind: u8,
+    elem_ty: crate::types::LlvmType,
+    elem_size: u32,
+    conv: F64Conv,
 }
 
 /// Emit the checked inline f64 element load. Same runtime-fact guard and header
@@ -232,15 +264,16 @@ pub(crate) fn try_lower_ta_f64_read_for_number_context(
 /// but the load arm widens the element to f64, the OOB arm merges in the
 /// `TAG_UNDEFINED` double, and guard misses take the complete `[[Get]]` of the
 /// boxed receiver.
-#[allow(clippy::too_many_arguments)]
 fn lower_checked_typed_array_f64_load(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     index: &Expr,
-    kind: u8,
-    elem_ty: crate::types::LlvmType,
-    elem_size: u32,
-    conv: F64Conv,
+    F64Load {
+        kind,
+        elem_ty,
+        elem_size,
+        conv,
+    }: F64Load,
     number_context: bool,
 ) -> Result<String> {
     let obj_box = lower_expr(ctx, object)?;
@@ -286,7 +319,7 @@ fn lower_checked_typed_array_f64_load(
         let idx_i64 = blk.zext(I32, &idx_i32, I64);
         let shift = elem_size.trailing_zeros().to_string();
         let off = blk.shl(I64, &idx_i64, &shift);
-        let addr = blk.add(I64, &data_base, &off);
+        let addr = blk.add(I64, data_base, &off);
         let ptr = blk.inttoptr(I64, &addr);
         let raw_elem =
             super::byte_cell::lane_load(blk, super::byte_cell::LaneMem::shared(), elem_ty, &ptr);

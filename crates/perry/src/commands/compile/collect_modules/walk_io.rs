@@ -397,6 +397,8 @@ pub(crate) struct Contribution {
     pub(crate) has_build_time_execution: bool,
     pub(crate) native_module_imports: BTreeSet<String>,
     pub(crate) possible_events_loads: BTreeSet<PathBuf>,
+    pub(crate) stdlib_uses: BTreeMap<PathBuf, BTreeSet<perry_hir::stdlib_reach::StdlibUse>>,
+    pub(crate) free_texts: BTreeSet<String>,
     pub(crate) realm_reach: RealmReach,
 
     // Facts about this module and the files it names.
@@ -451,7 +453,7 @@ pub(crate) struct Contribution {
     lowering_notes: LoweringNotes,
 
     // Diagnostics settled after the walk.
-    pub(crate) unresolved_imports: BTreeSet<String>,
+    pub(crate) unresolved_imports: BTreeSet<(String, PathBuf)>,
     pub(crate) partial_binding_autoprefers: BTreeSet<String>,
     pub(crate) deferred_refusals: Vec<perry_hir::DeferredRefusal>,
 }
@@ -493,6 +495,8 @@ impl Contribution {
             has_build_time_execution,
             native_module_imports,
             possible_events_loads,
+            stdlib_uses,
+            free_texts,
             realm_reach,
             js_modules,
             js_runtime_importers,
@@ -541,6 +545,8 @@ impl Contribution {
         ctx.has_build_time_execution |= has_build_time_execution;
         ctx.native_module_imports.extend(native_module_imports);
         ctx.possible_events_loads.extend(possible_events_loads);
+        ctx.stdlib_uses.extend(stdlib_uses);
+        ctx.free_texts.extend(free_texts);
         ctx.realm_reach.merge(&realm_reach);
         ctx.js_modules.extend(js_modules);
         for importer in js_runtime_importers {

@@ -22,13 +22,16 @@ pub(super) fn is_non_llvm_target(target: Option<&str>) -> bool {
 }
 
 pub(super) fn prepare(args: &CompileArgs) -> Result<Option<Session>> {
-    if args.typed_feedback_profile.is_none() && args.typed_feedback_sites.is_none() {
+    if args.compiler.typed_feedback_profile.is_none()
+        && args.compiler.typed_feedback_sites.is_none()
+    {
         return Ok(None);
     }
     if is_non_llvm_target(args.target.as_deref()) {
         anyhow::bail!("typed-feedback capture/replay requires a native LLVM target");
     }
     let profile = args
+        .compiler
         .typed_feedback_profile
         .as_deref()
         .map(Session::read_profile)
@@ -39,7 +42,7 @@ pub(super) fn prepare(args: &CompileArgs) -> Result<Option<Session>> {
         std::env::current_exe().context("cannot identify compiler for typed-feedback replay")?;
     let compiler = format!(
         "sha256:{}",
-        perry_hex::encode(Sha256::digest(
+        perry_codec::hex::encode(Sha256::digest(
             std::fs::read(&executable).context("cannot hash compiler for typed-feedback replay")?
         ))
     );
@@ -58,7 +61,10 @@ pub(super) fn compile(
     let hir_hash = perry_hir::stable_hash::hash_module(hir);
     let identity = ModuleIdentity {
         module: hir.name.clone(),
-        source_hash: format!("sha256:{}", perry_hex::encode(Sha256::digest(&source))),
+        source_hash: format!(
+            "sha256:{}",
+            perry_codec::hex::encode(Sha256::digest(&source))
+        ),
         hir_hash: format!("{hir_hash:016x}"),
         lowering_hash: format!(
             "{:016x}",

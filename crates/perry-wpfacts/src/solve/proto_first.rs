@@ -16,11 +16,7 @@ impl Model {
     /// a builtin prototype (`reshaped_keys`). Links below the holder may
     /// hold `a` too: their values join through the chain.
     pub(crate) fn proto_first_holds(&self, t: Tok, a: Atom) -> bool {
-        if t == TOP
-            || self.is_marker(t)
-            || self.is_proto_key(Key::Named(a))
-            || self.is_private_atom(a)
-        {
+        if t == TOP || self.is_proto_key(Key::Named(a)) || self.is_private_atom(a) {
             return false;
         }
         // R9READ4: a read on the prototype object itself (`X.prototype.m`)
@@ -146,7 +142,7 @@ impl Model {
     /// no native write replaced. The store's own data definition then never
     /// runs; the setter (or, getter-only, nothing) does.
     pub(crate) fn realm_accessor_sure(&self, t: Tok, a: Atom) -> bool {
-        if self.unit_mode || t == TOP || self.is_marker(t) {
+        if t == TOP {
             return false;
         }
         // Rule PROTO-SET (`proto_setter_sure`).
@@ -384,11 +380,11 @@ impl Model {
         let mut seen: Vec<Tok> = Vec::new();
         let mut stack: Vec<Tok> = self.tmpl_toks(tm);
         for q in &chain {
-            if let Some(&p) = self.tok_index.get(&TokKind::Proto(*q)) {
-                if !seen.contains(&p) {
-                    seen.push(p);
-                    stack.push(p);
-                }
+            if let Some(&p) = self.tok_index.get(&TokKind::Proto(*q))
+                && !seen.contains(&p)
+            {
+                seen.push(p);
+                stack.push(p);
             }
         }
         while let Some(t) = stack.pop() {

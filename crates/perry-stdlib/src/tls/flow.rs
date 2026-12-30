@@ -118,6 +118,12 @@ impl Flow {
         }
     }
 
+    /// The client never became secure. Whether writes are owed a callback.
+    pub(super) fn refused(&mut self) -> bool {
+        self.destroyed = true;
+        !self.writes.is_empty()
+    }
+
     fn iterator_state(&mut self) -> f64 {
         match self {
             Flow { error: Some(_), .. } => FAILED,
@@ -267,7 +273,9 @@ pub(super) fn keep(handle: i64, socket: &TlsSocketState) {
         ..Flow::default()
     };
     if socket.live_transport {
-        crate::common::handle::with_handle(handle, |closed: &TlsHandle| closed.last.set(last));
+        crate::common::handle::with_handle(handle, |closed: &TlsHandle| {
+            let _ = closed.last.set(last);
+        });
         if let Some(error) = flow.error {
             handle_expando_set(handle, CLOSE_ERROR_KEY, error);
         }
@@ -629,17 +637,15 @@ unsafe fn unshift(handle: i64, chunk: f64, encoding: f64) -> f64 {
 
 // ── Writing ─────────────────────────────────────────────────────────────────
 
+/// Throws for a chunk that is no string and no view, `undefined` and `null` too.
 fn chunk_bytes(chunk: f64, encoding: f64) -> Vec<u8> {
-    if js_is_undefined_or_null(chunk) || is_closure_value(chunk) {
-        return Vec::new();
-    }
-    perry_runtime::validators::refuse_key_chunk(chunk);
     // SAFETY: both are live values, which the conversion roots.
     unsafe { perry_ext_net::jsvalue_to_encoded_socket_bytes(chunk, encoding) }.unwrap_or_default()
 }
 
-/// `(chunk, encoding, callback)`, each of the last two optional.
-fn write_args(args: &[f64]) -> (Vec<u8>, i64) {
+/// `(chunk, encoding, callback)`, each of the last two optional; with `end` the
+/// chunk too.
+fn write_args(args: &[f64], end: bool) -> (Vec<u8>, i64) {
     let scope = RuntimeHandleScope::new();
     let arg = |i: usize| args.get(i).copied().unwrap_or_else(undefined);
     let callback = args.iter().copied().find(|arg| is_closure_value(*arg));
@@ -649,13 +655,17 @@ fn write_args(args: &[f64]) -> (Vec<u8>, i64) {
     } else {
         arg(1)
     };
-    let bytes = chunk_bytes(arg(0), encoding);
+    let bytes = if end && (js_is_undefined_or_null(arg(0)) || is_closure_value(arg(0))) {
+        Vec::new()
+    } else {
+        chunk_bytes(arg(0), encoding)
+    };
     let callback = callback.and_then(|callback| pointer_addr(callback.get_nanbox_f64()));
     (bytes, callback.unwrap_or(0) as i64)
 }
 
 fn write(handle: i64, args: &[f64]) -> f64 {
-    let (bytes, callback) = write_args(args);
+    let (bytes, callback) = write_args(args, false);
     let accepted = with_flow(handle, |flow| {
         if let Some(refusal) = flow.refuses_bytes() {
             flow.refuse(handle, callback, refusal);
@@ -675,7 +685,7 @@ fn write(handle: i64, args: &[f64]) -> f64 {
 }
 
 fn end(handle: i64, args: &[f64]) -> f64 {
-    let (bytes, callback) = write_args(args);
+    let (bytes, callback) = write_args(args, true);
     let first = with_flow(handle, |flow| {
         let refusal = match flow.refuses_bytes() {
             Some(ENDED_BY_PEER) if !bytes.is_empty() => Some(AFTER_END),
@@ -710,7 +720,7 @@ fn fail_after_end(handle: i64) {
     }
 }
 
-fn destroy(handle: i64, error: f64) -> f64 {
+pub(super) fn destroy(handle: i64, error: f64) -> f64 {
     let first = with_flow(handle, |flow| {
         if std::mem::replace(&mut flow.destroyed, true) {
             return false;
@@ -756,7 +766,7 @@ pub(super) fn was_accepted(handle: i64) -> bool {
 /// `write()` and `end()` of a closed socket: the callback gets the error in the
 /// next tick.
 pub(super) fn after_close(handle: i64, method: &str, args: &[f64]) -> f64 {
-    let (bytes, callback) = write_args(args);
+    let (bytes, callback) = write_args(args, method == "end");
     let ends = method == "end";
     let scope = RuntimeHandleScope::new();
     let callback = scope.root_nanbox_f64(boxed(callback));
@@ -797,6 +807,17 @@ pub(super) unsafe fn on_finish(handle: i64) {
 /// What came too late fails.
 pub(super) unsafe fn on_late_write(handle: i64) {
     fail_writes(handle, |write| write.refused.is_some());
+}
+
+/// The error that a callback refused a client with. Without a listener of its
+/// own the socket does not emit it.
+pub(super) fn refusal(handle: i64) -> Option<f64> {
+    let heard = listens(handle, &"error".into());
+    with_flow(handle, |flow| {
+        flow.error_emitted |= !heard;
+        flow.error
+    })
+    .flatten()
 }
 
 /// The transport failed: that destroys the socket with this error, unless the
@@ -921,7 +942,16 @@ pub(super) unsafe fn dispatch(handle: i64, method: &str, args: &[f64]) -> f64 {
             .unwrap_or_else(undefined),
         "write" => write(handle, args),
         "end" => end(handle, args),
-        "destroy" => destroy(handle, first),
+        "destroy" => {
+            let scope = RuntimeHandleScope::new();
+            let callback = args.get(1).copied().unwrap_or_else(undefined);
+            let [callback, error] = [callback, first].map(|value| scope.root_nanbox_f64(value));
+            let over = with_flow(handle, |flow| flow.destroyed) == Some(true);
+            destroy(handle, first);
+            let [callback, error] = [callback, error].map(|value| value.get_nanbox_f64());
+            perry_ffi::call_destroy_callback(callback, over, error);
+            nanbox_handle(handle)
+        }
         "read" => read(handle, first),
         "unshift" => unshift(
             handle,

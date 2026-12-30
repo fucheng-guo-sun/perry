@@ -124,14 +124,13 @@ mod expr_object;
 mod stmt;
 mod unimpl_hints;
 pub(crate) use stmt::*;
+mod collection_items;
+pub(crate) use collection_items::collection_binding_types;
 mod for_head;
 pub(crate) use for_head::{
-    for_await_head_binding_stmts, for_head_binding_stmts, guard_for_in_body, map_entry_pair,
-    map_index_fast_path_head, predefine_for_head, resolve_for_of_iterable_type,
-    rewrite_collection_view_for_of,
+    for_await_head_binding_stmts, for_head_binding_stmts, guard_for_in_body, new_map_type,
+    predefine_for_head, resolve_for_of_iterable_type,
 };
-mod collection_walk;
-pub(crate) use collection_walk::{CollectionView, CollectionWalk, collection_item_type};
 pub(crate) mod for_of_guard;
 pub(crate) use for_of_guard::{lower_body_literal_for_of, lower_stmt_for_of};
 pub(crate) mod stmt_loops;
@@ -155,7 +154,9 @@ pub(crate) mod fn_ctor_env;
 mod generator_bindings;
 mod global_eval_hoist;
 mod run_once;
+mod top_level_receiver;
 pub use run_once::class_names as run_once_class_names;
+pub use top_level_receiver::{CJS_THIS, TopLevelThis, top_level_receiver_uses, top_level_this};
 mod capture_census;
 mod definition_closures;
 mod late_capture_cells;
@@ -185,7 +186,8 @@ mod jump_targets;
 pub(crate) use jump_targets::{JumpFrameKind, jump_frame_kind, label_lowered_loop};
 mod lowering_context;
 pub(crate) use lowering_context::{
-    DeferredNamedImport, LoweringContext, MixinFn, PrivKind, PrivMember, PrivateScope, WithEnvFrame,
+    ClassExprCaptures, DeferredNamedImport, FuncDefaults, LoweringContext, MixinFn, PrivKind,
+    PrivMember, PrivateScope, WithEnvFrame,
 };
 
 mod locals;
@@ -204,10 +206,9 @@ mod module_assigned_bindings;
 mod module_strict;
 pub mod module_tdz;
 pub use lower_module_fn::{
-    lower_module, lower_module_full, lower_module_full_with_browser_context,
-    lower_module_full_with_class_ids, lower_module_full_with_platform_globals,
+    LowerOptions, lower_module, lower_module_full, lower_module_full_with_class_ids,
     lower_module_with_class_id, lower_module_with_class_id_and_types,
-    lower_module_with_class_id_types_and_seed, lower_module_with_class_id_types_seed_and_entry,
+    lower_module_with_class_id_types_and_seed,
 };
 pub(crate) use module_strict::{
     is_sloppy_commonjs_wrap_import, module_has_module_goal, module_has_strict_mode,
@@ -235,7 +236,7 @@ mod builtin_proto_alias_tests;
 #[cfg(test)]
 mod bun_sql_tests;
 #[cfg(test)]
-mod collection_view_tests;
+mod collection_items_tests;
 #[cfg(test)]
 mod compound_assign_temp_type_tests;
 #[cfg(test)]

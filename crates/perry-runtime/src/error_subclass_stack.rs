@@ -1,7 +1,7 @@
 //! #9410 — the own `stack` an `Error` SUBCLASS instance gets at construction.
 //!
 //! Split out of `error.rs` to keep that file under the 2,000-line CI cap
-//! (`scripts/check_file_size.sh`). Included from there with
+//! (`scripts/check/check_file_size.sh`). Included from there with
 //! `#[path = "error_subclass_stack.rs"] mod subclass_stack;` plus a
 //! `pub use`, so `use super::*` resolves against `error.rs` and the
 //! `#[unsafe(no_mangle)]` entry keeps its symbol.
@@ -115,6 +115,15 @@ extern "C" fn error_subclass_stack_getter(
         let ptr = js_string_from_bytes(s.as_ptr(), s.len() as u32);
         crate::value::js_nanbox_string(ptr as i64)
     }
+}
+
+/// Whether the `stack` of the Error at `object` is an accessor of the runtime:
+/// that of a subclass's construction or of `Error.captureStackTrace`.
+pub(crate) fn has_captured_subclass_stack(object: usize) -> bool {
+    let getter = crate::object::get_accessor_descriptor(object, "stack").map(|stack| stack.get);
+    let getter = getter.unwrap_or(0) & crate::value::POINTER_MASK;
+    let code = crate::closure::get_valid_func_ptr(getter as *const crate::closure::ClosureHeader);
+    code == error_subclass_stack_getter as *const u8 || super::capture_stack::is_lazy_getter(code)
 }
 
 /// Setter half of the subclass `stack` accessor (#9410).

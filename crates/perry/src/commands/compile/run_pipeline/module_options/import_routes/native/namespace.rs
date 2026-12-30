@@ -4,17 +4,28 @@
 use super::super::super::*;
 use super::super::ImportRoutes;
 
-#[allow(clippy::too_many_arguments)]
+/// An import bound to a module's namespace.
+pub(super) struct NamespaceImport<'a> {
+    pub(super) import: &'a perry_hir::Import,
+    pub(super) spec: &'a perry_hir::ImportSpecifier,
+    pub(super) local: &'a str,
+    pub(super) resolved_path_str: &'a str,
+    pub(super) source_module: Option<&'a perry_hir::Module>,
+}
+
 pub(super) fn register(
     env: &ModuleOptionsEnv<'_>,
-    import: &perry_hir::Import,
-    spec: &perry_hir::ImportSpecifier,
-    local: &String,
-    resolved_path_str: &String,
-    source_module: Option<&perry_hir::Module>,
+    namespace: NamespaceImport<'_>,
     bound_import_locals: &HashSet<&str>,
     routes: &mut ImportRoutes,
 ) {
+    let NamespaceImport {
+        import,
+        spec,
+        local,
+        resolved_path_str,
+        source_module,
+    } = namespace;
     let ModuleOptionsEnv {
         all_module_export_origin_names,
         all_module_exports,
@@ -56,13 +67,13 @@ pub(super) fn register(
         ..
     } = routes;
     if import.is_deferred {
-        deferred_namespace_imports.insert(local.clone());
+        deferred_namespace_imports.insert(local.to_string());
     }
-    namespace_imports.push(local.clone());
+    namespace_imports.push(local.to_string());
     namespace_source_prefixes.insert(
-        local.clone(),
+        local.to_string(),
         compute_module_prefix(
-            &resolved_path_str,
+            resolved_path_str,
             &ctx.project_root,
             &ctx.module_prefix_overrides,
         ),
@@ -90,96 +101,95 @@ pub(super) fn register(
     // that actually HAS a `default` export qualify — the
     // #4872 default-import-of-a-named-only-barrel case that
     // also lands here has no `default` and is skipped.
-    if matches!(spec, perry_hir::ImportSpecifier::Namespace { .. }) {
-        if let Some(default_origin_path) = all_module_exports
+    if matches!(spec, perry_hir::ImportSpecifier::Namespace { .. })
+        && let Some(default_origin_path) = all_module_exports
             .get(resolved_path_str)
             .and_then(|exports| exports.get("default"))
             .cloned()
+    {
+        let default_prefix = compute_module_prefix(
+            &default_origin_path,
+            &ctx.project_root,
+            &ctx.module_prefix_overrides,
+        );
+        let default_suffix = all_module_export_origin_names
+            .get(resolved_path_str)
+            .and_then(|m| m.get("default"))
+            .cloned()
+            .unwrap_or_else(|| "default".to_string());
+        import_function_prefixes
+            .entry(local.to_string())
+            .or_insert(default_prefix.clone());
+        import_function_origin_names
+            .entry(local.to_string())
+            .or_insert(default_suffix.clone());
+        // The metadata maps are keyed by
+        // (declaring-path, exported-name); the default
+        // is declared at `default_origin_path` under
+        // `default_suffix` (== "default" unless a
+        // re-export renamed it).
+        let key = (default_origin_path.clone(), default_suffix);
+        // A CJS `module.exports = <expr>` becomes a
+        // var-shaped default: a value binding emitted as
+        // a zero-arg getter. A direct call must fetch the
+        // closure via that getter and THEN invoke it with
+        // the args (`js_closure_callN`), so mark the local
+        // as an imported var — otherwise the call site
+        // treats the getter's return value AS the call
+        // result and `equal(1, 1)` yields the function
+        // itself instead of `true`. Mirrors the
+        // Default-import var classification below.
+        if exported_var_names.contains(&key)
+            || exported_var_names.contains(&(resolved_path_str.to_string(), "default".to_string()))
         {
-            let default_prefix = compute_module_prefix(
-                &default_origin_path,
+            imported_vars.insert(local.to_string());
+        }
+        // A non-var-shaped default — a `module.exports =
+        // function foo(){}` static-function or a
+        // `module.exports = class Foo{}` — is called /
+        // instantiated through the direct
+        // `perry_fn_<mod>__default` symbol, so it needs
+        // the same arity / rest / synthetic-arguments /
+        // return-type / async / class / enum metadata the
+        // Default specifier propagates below. Without it a
+        // rest-param default mis-bundles its trailing args
+        // and a class default has no ImportedClass entry
+        // (so `new ns()` can't resolve). Key everything by
+        // the namespace LOCAL, the name the consumer's
+        // ExternFuncRef carries.
+        if let Some(&param_count) = exported_func_param_counts.get(&key) {
+            imported_param_counts.insert(local.to_string(), param_count);
+        }
+        if exported_func_has_rest.get(&key).copied().unwrap_or(false) {
+            imported_has_rest.insert(local.to_string());
+        }
+        if exported_func_synthetic_arguments.contains(&key) {
+            imported_synthetic_arguments.insert(local.to_string());
+        }
+        if exported_func_rest_and_arguments.contains(&key) {
+            imported_rest_and_arguments.insert(local.to_string());
+        }
+        if let Some(return_type) = exported_func_return_types.get(&key) {
+            imported_return_types.insert(local.to_string(), return_type.clone());
+        }
+        if let Some(class) = exported_classes.get(&key) {
+            let class_prefix = canonical_class_source_prefix(
+                class,
+                class_canonical_path,
                 &ctx.project_root,
                 &ctx.module_prefix_overrides,
+                &default_prefix,
             );
-            let default_suffix = all_module_export_origin_names
-                .get(resolved_path_str)
-                .and_then(|m| m.get("default"))
-                .cloned()
-                .unwrap_or_else(|| "default".to_string());
-            import_function_prefixes
-                .entry(local.clone())
-                .or_insert(default_prefix.clone());
-            import_function_origin_names
-                .entry(local.clone())
-                .or_insert(default_suffix.clone());
-            // The metadata maps are keyed by
-            // (declaring-path, exported-name); the default
-            // is declared at `default_origin_path` under
-            // `default_suffix` (== "default" unless a
-            // re-export renamed it).
-            let key = (default_origin_path.clone(), default_suffix);
-            // A CJS `module.exports = <expr>` becomes a
-            // var-shaped default: a value binding emitted as
-            // a zero-arg getter. A direct call must fetch the
-            // closure via that getter and THEN invoke it with
-            // the args (`js_closure_callN`), so mark the local
-            // as an imported var — otherwise the call site
-            // treats the getter's return value AS the call
-            // result and `equal(1, 1)` yields the function
-            // itself instead of `true`. Mirrors the
-            // Default-import var classification below.
-            if exported_var_names.contains(&key)
-                || exported_var_names.contains(&(resolved_path_str.clone(), "default".to_string()))
-            {
-                imported_vars.insert(local.clone());
-            }
-            // A non-var-shaped default — a `module.exports =
-            // function foo(){}` static-function or a
-            // `module.exports = class Foo{}` — is called /
-            // instantiated through the direct
-            // `perry_fn_<mod>__default` symbol, so it needs
-            // the same arity / rest / synthetic-arguments /
-            // return-type / async / class / enum metadata the
-            // Default specifier propagates below. Without it a
-            // rest-param default mis-bundles its trailing args
-            // and a class default has no ImportedClass entry
-            // (so `new ns()` can't resolve). Key everything by
-            // the namespace LOCAL, the name the consumer's
-            // ExternFuncRef carries.
-            if let Some(&param_count) = exported_func_param_counts.get(&key) {
-                imported_param_counts.insert(local.clone(), param_count);
-            }
-            if exported_func_has_rest.get(&key).copied().unwrap_or(false) {
-                imported_has_rest.insert(local.clone());
-            }
-            if exported_func_synthetic_arguments.contains(&key) {
-                imported_synthetic_arguments.insert(local.clone());
-            }
-            if exported_func_rest_and_arguments.contains(&key) {
-                imported_rest_and_arguments.insert(local.clone());
-            }
-            if let Some(return_type) = exported_func_return_types.get(&key) {
-                imported_return_types.insert(local.clone(), return_type.clone());
-            }
-            if let Some(class) = exported_classes.get(&key) {
-                let class_prefix = canonical_class_source_prefix(
-                    class,
-                    &class_canonical_path,
-                    &ctx.project_root,
-                    &ctx.module_prefix_overrides,
-                    &default_prefix,
-                );
-                imported_classes.push(imported_class_from_hir(
-                    class,
-                    class_prefix,
-                    Some(local.clone()),
-                    proven_this_methods_for_import(class, &class_proven_this_methods),
-                    proven_this_methods_for_import(class, &class_proven_this_tower_methods),
-                ));
-            }
-            if let Some(members) = exported_enums.get(&key) {
-                imported_enums.add(&local, members);
-            }
+            imported_classes.push(imported_class_from_hir(
+                class,
+                class_prefix,
+                Some(local.to_string()),
+                proven_this_methods_for_import(class, class_proven_this_methods),
+                proven_this_methods_for_import(class, class_proven_this_tower_methods),
+            ));
+        }
+        if let Some(members) = exported_enums.get(&key) {
+            imported_enums.add(local, members);
         }
     }
     // Register all exports from the source module
@@ -241,17 +251,18 @@ pub(super) fn register(
                 .get(resolved_path_str)
                 .and_then(|m| m.get(export_name))
                 .cloned();
-            if let Some(ref origin_name) = resolved_origin_name {
-                if flat && origin_name != export_name {
-                    // Issue #5927: same `or_insert`
-                    // rationale as `import_function_prefixes`
-                    // above — never let a namespace
-                    // member's origin-name rename
-                    // overwrite a plain import's entry.
-                    import_function_origin_names
-                        .entry(export_name.clone())
-                        .or_insert_with(|| origin_name.clone());
-                }
+            if let Some(ref origin_name) = resolved_origin_name
+                && flat
+                && origin_name != export_name
+            {
+                // Issue #5927: same `or_insert`
+                // rationale as `import_function_prefixes`
+                // above — never let a namespace
+                // member's origin-name rename
+                // overwrite a plain import's entry.
+                import_function_origin_names
+                    .entry(export_name.clone())
+                    .or_insert_with(|| origin_name.clone());
             }
             // Issue #5924: unconditionally register every
             // member under the per-namespace key —
@@ -268,7 +279,7 @@ pub(super) fn register(
             // consumer treat a namespace hit as
             // authoritative and never fall through.
             namespace_member_origin_names.insert(
-                (local.clone(), export_name.clone()),
+                (local.to_string(), export_name.clone()),
                 resolved_origin_name
                     .clone()
                     .unwrap_or_else(|| export_name.clone()),
@@ -276,8 +287,10 @@ pub(super) fn register(
             // Issue #680: also register under the
             // per-namespace key so `random.make` and
             // `tracer.make` can be disambiguated.
-            namespace_member_prefixes
-                .insert((local.clone(), export_name.clone()), origin_prefix.clone());
+            namespace_member_prefixes.insert(
+                (local.to_string(), export_name.clone()),
+                origin_prefix.clone(),
+            );
 
             let key = (origin_path.clone(), export_name.clone());
             // A renamed re-export keeps the callee signature under its origin name.
@@ -376,7 +389,7 @@ pub(super) fn register(
             if let Some(class) = imported_class {
                 let class_prefix = canonical_class_source_prefix(
                     class,
-                    &class_canonical_path,
+                    class_canonical_path,
                     &ctx.project_root,
                     &ctx.module_prefix_overrides,
                     &origin_prefix,
@@ -390,15 +403,15 @@ pub(super) fn register(
                     class,
                     class_prefix,
                     local_alias,
-                    proven_this_methods_for_import(class, &class_proven_this_methods),
-                    proven_this_methods_for_import(class, &class_proven_this_tower_methods),
+                    proven_this_methods_for_import(class, class_proven_this_methods),
+                    proven_this_methods_for_import(class, class_proven_this_tower_methods),
                 );
                 // A namespace member is reachable only as
                 // `local.export_name`; it is not a lexical
                 // binding named `export_name`. Keeping that
                 // ownership explicit prevents same-named
                 // classes from replacing direct imports.
-                imported_class.namespace = Some(local.clone());
+                imported_class.namespace = Some(local.to_string());
                 imported_classes.push(imported_class);
             }
             // Enums likewise: `local.Kind.Value` is a runtime
@@ -416,16 +429,16 @@ pub(super) fn register(
                 &ctx.project_root,
                 &ctx.module_prefix_overrides,
             );
-            namespace_member_prefixes.insert((local.clone(), alias.clone()), target_prefix);
-            namespace_member_nested.insert((local.clone(), alias.clone()));
+            namespace_member_prefixes.insert((local.to_string(), alias.clone()), target_prefix);
+            namespace_member_nested.insert((local.to_string(), alias.clone()));
         }
     }
-    if source_module.is_some_and(|module| is_wrapped_cjs(module)) {
+    if source_module.is_some_and(is_wrapped_cjs) {
         if ctx.bun_platform {
-            cjs_interop_namespaces.insert(local.clone());
+            cjs_interop_namespaces.insert(local.to_string());
         }
         let default_prefix = compute_module_prefix(
-            &resolved_path_str,
+            resolved_path_str,
             &ctx.project_root,
             &ctx.module_prefix_overrides,
         );
@@ -440,17 +453,21 @@ pub(super) fn register(
                     .unwrap_or_else(|| "default".to_string());
                 exported_var_names.contains(&(origin_path.clone(), origin_name))
             })
-            || exported_var_names.contains(&(resolved_path_str.clone(), "default".to_string()));
+            || exported_var_names.contains(&(resolved_path_str.to_string(), "default".to_string()));
         // CJS namespace exotic objects expose both names
         // as aliases of the evaluated exports object. The
         // per-namespace origin map makes `module.exports`
         // call the existing `default` getter rather than a
         // nonexistent dotted symbol.
         for member in ["default", "module.exports"] {
-            namespace_member_prefixes
-                .insert((local.clone(), member.to_string()), default_prefix.clone());
-            namespace_member_origin_names
-                .insert((local.clone(), member.to_string()), "default".to_string());
+            namespace_member_prefixes.insert(
+                (local.to_string(), member.to_string()),
+                default_prefix.clone(),
+            );
+            namespace_member_origin_names.insert(
+                (local.to_string(), member.to_string()),
+                "default".to_string(),
+            );
             import_function_prefixes
                 .entry(member.to_string())
                 .or_insert_with(|| default_prefix.clone());

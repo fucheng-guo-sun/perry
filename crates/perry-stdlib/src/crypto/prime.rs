@@ -125,7 +125,7 @@ unsafe fn prime_value(prime: &[u8], bigint: bool) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_generate_prime_sync(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_generate_prime_sync(
     size_bits: f64,
     options_bits: f64,
 ) -> f64 {
@@ -157,7 +157,7 @@ fn check_prime_options(options: f64) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_check_prime_sync(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_check_prime_sync(
     candidate_bits: f64,
     options_bits: f64,
 ) -> f64 {
@@ -216,7 +216,7 @@ fn submit_prime_job<T: Send + 'static>(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_generate_prime_async(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_generate_prime_async(
     size_bits: f64,
     options_bits: f64,
     callback_bits: f64,
@@ -241,7 +241,7 @@ pub unsafe extern "C-unwind" fn js_crypto_generate_prime_async(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_check_prime_async(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_check_prime_async(
     candidate_bits: f64,
     options_bits: f64,
     callback_bits: f64,
@@ -391,7 +391,7 @@ fn bit_length(value: &RsaBigUint) -> usize {
 
 #[cfg(any(target_os = "wasi", test))]
 fn generate_candidate_bytes(bits: usize) -> Vec<u8> {
-    let len = ((bits + 7) / 8).max(1);
+    let len = bits.div_ceil(8).max(1);
     let mut bytes = vec![0; len];
     rand::rng().fill_bytes(&mut bytes);
     let excess = len * 8 - bits;

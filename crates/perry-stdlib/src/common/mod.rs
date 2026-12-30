@@ -17,7 +17,7 @@ pub(crate) mod dispatch_http;
 pub mod feature_hooks;
 pub mod net_method_values;
 mod net_socket_bridge;
-pub(crate) mod wrapper_imports;
+pub mod wrapper_imports;
 
 #[cfg(feature = "async-bridge")]
 pub use async_bridge::*;
@@ -35,6 +35,14 @@ pub use handle::*;
 ///
 /// `ptr` must be null, a native handle-band value, or point to a live Perry
 /// [`StringHeader`].
+#[cfg(any(
+    feature = "bundled-events",
+    feature = "container",
+    feature = "crypto",
+    feature = "database-sqlite",
+    feature = "tls-runtime",
+    feature = "web-fetch"
+))]
 pub(crate) unsafe fn string_from_header(ptr: *const StringHeader) -> Option<String> {
     map_string_header_bytes(ptr, |bytes| {
         std::str::from_utf8(bytes).ok().map(str::to_owned)
@@ -76,7 +84,7 @@ mod string_header_tests {
     fn string_readers_reject_null_and_handle_band_values() {
         for ptr in [
             std::ptr::null(),
-            1usize as *const StringHeader,
+            std::ptr::without_provenance::<StringHeader>(1),
             (perry_runtime::value::addr_class::HANDLE_BAND_MAX - 1) as *const StringHeader,
         ] {
             assert!(unsafe { string_from_header(ptr) }.is_none());

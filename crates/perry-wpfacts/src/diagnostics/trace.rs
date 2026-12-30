@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Trace {
     pub census: Option<BirthCensus>,
     pub pred: BTreeMap<NodeId, (NodeId, String)>,
-    pub contract_inputs: BTreeMap<NodeId, (String, String)>,
     pub seeds: BTreeMap<NodeId, String>,
     pub bound_origins: BTreeMap<u32, CallId>,
     pub source_calls: BTreeSet<CallId>,
@@ -37,13 +36,6 @@ pub(crate) struct Trace {
     /// that slot: what an instance holds without a recorded predecessor it
     /// holds as its summary does.
     pub inst_orig: BTreeMap<NodeId, NodeId>,
-    /// UEB census: the operation each parameter marker first escaped by
-    /// (`Model::mark_escape_why`), and the stack of those running.
-    pub esc_why: BTreeMap<Tok, (String, Option<NodeId>)>,
-    pub esc_ctx: Vec<String>,
-    /// UEB census: a stand-in function's parameter node its contract sinks
-    /// (node, callee, index, reach key: `Some("")` the whole reach).
-    pub stand_in_params: Vec<(NodeId, String, u32, Option<String>)>,
     /// `Model::top_predecessors`, built when a chain needs it.
     pub top_in: std::cell::OnceCell<FxHashMap<NodeId, Vec<NodeId>>>,
     /// ROOTS1: the escaped function whose entry run (unknown code calls
@@ -248,28 +240,29 @@ impl Model {
                 .get(reason as usize)
                 .is_some_and(|s| !s.is_empty());
         if let Some(d) = &mut self.diagnostic {
-            if ruled && !d.pred.contains_key(&dst) {
-                if let Some(&b) = d.seed_by.last().or(d.escaping.last()) {
-                    d.top_by.entry(dst).or_insert(b);
-                }
+            if ruled
+                && !d.pred.contains_key(&dst)
+                && let Some(&b) = d.seed_by.last().or(d.escaping.last())
+            {
+                d.top_by.entry(dst).or_insert(b);
             }
-            if let Some(c) = &mut d.census {
-                if !c.arrivals.contains_key(&dst) {
-                    let inj = c.inject_at.take().filter(|(n, _)| *n == dst);
-                    let seq = c.tick();
-                    c.arrivals.insert(
-                        dst,
-                        Arrival {
-                            seq,
-                            src: if inj.is_some() { NO_NODE } else { src },
-                            cause: d.cause_node.unwrap_or(NO_NODE),
-                            call: d.cur_call.unwrap_or(u32::MAX),
-                            parent: d.escaping.last().copied().unwrap_or(u32::MAX),
-                            injected: inj.is_some(),
-                            gate: inj.and_then(|(_, g)| g),
-                        },
-                    );
-                }
+            if let Some(c) = &mut d.census
+                && !c.arrivals.contains_key(&dst)
+            {
+                let inj = c.inject_at.take().filter(|(n, _)| *n == dst);
+                let seq = c.tick();
+                c.arrivals.insert(
+                    dst,
+                    Arrival {
+                        seq,
+                        src: if inj.is_some() { NO_NODE } else { src },
+                        cause: d.cause_node.unwrap_or(NO_NODE),
+                        call: d.cur_call.unwrap_or(u32::MAX),
+                        parent: d.escaping.last().copied().unwrap_or(u32::MAX),
+                        injected: inj.is_some(),
+                        gate: inj.and_then(|(_, g)| g),
+                    },
+                );
             }
             d.pred.entry(dst).or_insert_with(|| {
                 (
@@ -566,17 +559,6 @@ impl Model {
                 self.aborted = true;
             }
         }
-    }
-    /// Marks `t` escaped (`mark_use`) by operation `why`; the dump names
-    /// the first one per parameter marker (UEB census, dump only).
-    pub(crate) fn mark_escape_why(&mut self, t: Tok, why: &dyn Fn(&Self) -> String) {
-        if self.diagnostic.is_none() {
-            return self.mark_use(t, crate::model::MARK_ESCAPE);
-        }
-        let w = why(self);
-        self.diagnostic.as_mut().unwrap().esc_ctx.push(w);
-        self.mark_use(t, crate::model::MARK_ESCAPE);
-        self.diagnostic.as_mut().unwrap().esc_ctx.pop();
     }
     pub(crate) fn diagnostic_sink(&mut self, n: NodeId, reason: u32) {
         let gen_fn = self.cur_fn;

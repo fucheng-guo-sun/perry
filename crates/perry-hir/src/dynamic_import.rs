@@ -30,12 +30,15 @@ pub const DYNAMIC_IMPORT_PATH_CAP: usize = 64;
 mod binding_origin;
 mod export_bindings;
 mod top_level_await;
+mod url_address;
 mod visitors;
 mod worker_entries;
 mod worker_paths;
+pub use binding_origin::local_definitions;
 use binding_origin::{BindingOrigin, resolve_binding_origin};
 pub use export_bindings::ExportBindings;
 pub use top_level_await::detect_top_level_await;
+pub use url_address::import_url_address;
 pub use visitors::{
     for_each_dynamic_import, for_each_dynamic_import_mut, for_each_module_expr,
     for_each_worker_new, for_each_worker_new_mut,
@@ -1858,8 +1861,8 @@ fn split_static_path_prefix(path: &str) -> (&str, &str) {
         let trimmed = path.trim_start_matches('/');
         return ("//", trimmed);
     }
-    if path.starts_with('/') {
-        return ("/", &path[1..]);
+    if let Some(rest) = path.strip_prefix('/') {
+        return ("/", rest);
     }
     if path.as_bytes().get(1).is_some_and(|b| *b == b':') {
         return (&path[..2], &path[2..]);

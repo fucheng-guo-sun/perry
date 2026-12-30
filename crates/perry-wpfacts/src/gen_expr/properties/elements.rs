@@ -70,7 +70,7 @@ impl<'a> Gen<'a> {
                 let o = self.expr(fx, object);
                 let i = self.index_key_node(fx, index);
                 self.m.nodes[i as usize].set_int_use(true);
-                self.to_property_key(i);
+                self.convert_to_property_key(i);
                 let key = self.read_key(fx.module, index);
                 let idx = self.for_in_key_of(fx.module, index).unwrap_or(i);
                 // A split region's output read is no site of any kind.
@@ -193,19 +193,17 @@ impl<'a> Gen<'a> {
                 let o = self.expr(fx, object);
                 let i = self.index_key_node(fx, index);
                 self.m.nodes[i as usize].set_int_use(true);
-                self.to_property_key(i);
+                self.convert_to_property_key(i);
                 let v = self.expr_zs(fx, value);
                 if let Some(kp) = self.for_in_key_of(fx.module, index) {
                     // A for-in run's key decides the stored key (FVA 4.3b);
                     // rooted as any element store (DECISIONS 149b).
                     let site = self.store_site(fx.module, fx.f, "[]=".into(), None, false);
-                    self.mark_rooted(e, site);
                     let named = self.same_key_proto_src(fx, index, value);
                     if let Some((nm, _)) = named {
                         self.m.stores[site as usize].proto_named = true;
                         let ps = self.store_site(fx.module, fx.f, "[]=-proto".into(), None, false);
                         self.m.stores[ps as usize].proto_of = Some(site);
-                        self.mark_rooted(e, ps);
                         let key = Key::Named(self.m.atom("__proto__"));
                         self.m.cons(
                             o,
@@ -241,7 +239,7 @@ impl<'a> Gen<'a> {
                     // One of a few constant keys: a named store under each.
                     for s in ks {
                         let key = Key::Named(self.m.atom(&s));
-                        self.store_elem(fx, e, o, key, i, v, "[]=");
+                        self.store_elem(fx, o, key, i, v, "[]=");
                     }
                 } else {
                     // A key built from literal parts writes only names
@@ -253,7 +251,7 @@ impl<'a> Gen<'a> {
                         }
                         k => (k, None),
                     };
-                    let site = self.store_elem(fx, e, o, key, i, v, "[]=");
+                    let site = self.store_elem(fx, o, key, i, v, "[]=");
                     // Rule SF-PAIR: what a replaced `Symbol.for` returns
                     // stores under any key.
                     if let Some(w) = widen {
@@ -285,7 +283,7 @@ impl<'a> Gen<'a> {
                 let o = self.expr(fx, object);
                 let i = self.index_key_node(fx, index);
                 self.m.nodes[i as usize].set_int_use(true);
-                self.to_property_key(i);
+                self.convert_to_property_key(i);
                 let key = self.key_of(fx.module, index);
                 self.element_site(fx, e, o, i, key, crate::derive::ElementOp::Read);
                 self.element_site(fx, e, o, i, key, crate::derive::ElementOp::Write);
@@ -336,7 +334,7 @@ impl<'a> Gen<'a> {
                     1
                 };
                 self.range_rule(crate::model::RangeOp::Step(step), cur, None, nv);
-                self.store_elem(fx, e, o, key, i, nv, "[]++");
+                self.store_elem(fx, o, key, i, nv, "[]++");
                 nv
             }
             _ => unreachable!(

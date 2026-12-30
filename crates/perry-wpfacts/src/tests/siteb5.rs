@@ -7,12 +7,9 @@ use perry_hir::Module;
 fn facts_at(path: &str, src: &str) -> crate::ProgramFacts {
     let module = perry_parser::parse_typescript(src, path).expect("parses");
     let hir = perry_hir::lower_module(&module, "a", path).expect("lowers");
-    let h = vec![(path.to_string(), hir)];
+    let h = [(path.to_string(), hir)];
     let list: Vec<(String, &Module)> = h.iter().map(|(p, m)| (p.clone(), m)).collect();
-    let cfg = FactsConfig {
-        unit_io: true,
-        ..Default::default()
-    };
+    let cfg = FactsConfig::default();
     crate::compute(&list, &cfg)
 }
 
@@ -23,18 +20,11 @@ fn whole(mods: &[(&str, String)]) -> crate::ProgramFacts {
             let path = format!("{name}.ts");
             let module = perry_parser::parse_typescript(src, &path).expect("parses");
             let mut hir = perry_hir::lower_module(&module, name, &path).expect("lowers");
-            for imp in &mut hir.imports {
-                if let Some(n) = imp.source.strip_prefix("./") {
-                    imp.resolved_path = Some(format!("{n}.ts"));
-                }
-            }
+            super::resolve_siblings(&mut hir);
             (path, hir)
         })
         .collect();
-    let cfg = FactsConfig {
-        unit_io: true,
-        ..Default::default()
-    };
+    let cfg = FactsConfig::default();
     let list: Vec<(String, &Module)> = hirs.iter().map(|(p, m)| (p.clone(), m)).collect();
     crate::compute(&list, &cfg)
 }

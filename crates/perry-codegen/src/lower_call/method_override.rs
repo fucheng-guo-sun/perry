@@ -6,10 +6,13 @@
 //! class-method site's `perry_probe_own_method` found, ahead of any prototype
 //! body.
 
+use crate::expr::record_value::ValueRecord;
 use crate::expr::{
     FnCtx, TypedFeedbackContract, TypedFeedbackKind, emit_typed_feedback_register_site,
     i32_bool_to_nanbox, i32_to_nanbox,
 };
+use crate::lower_call::console_promise::SplitCallOperands;
+use crate::lower_call::direct_method_guard::ExpectedShape;
 use crate::nanbox::double_literal;
 use crate::native_value::LoweredValue;
 use crate::types::{DOUBLE, I1, I8, I32, I64};
@@ -210,31 +213,6 @@ pub(super) fn publish_constructive_method_truthy(
 fn total_value_truthy(ctx: &mut FnCtx<'_>, value: &str) -> String {
     let raw = ctx.block().call(I32, "js_is_truthy", &[(DOUBLE, value)]);
     ctx.block().icmp_ne(I32, &raw, "0")
-}
-
-/// Emit the single-arm equivalent of `js_method_direct_shape_guard` directly
-/// into the generated module. The guard remains dynamic at every call site:
-/// arbitrary callback code may replace a prototype method or mutate the
-/// receiver between loop iterations.
-///
-/// The first block proves that the value is a tagged heap pointer or the raw
-/// object-address form used by internal method ABIs before any dereference.
-/// The second block reproduces the runtime helper's production contract: the
-/// receiver is a non-forwarded ordinary object without own descriptors,
-/// and its exact `(class_id, ShapeId)` pair still matches the
-/// compiler-published pair. Any failed proof takes the unchanged dynamic
-/// method fallback.
-/// Kill switch for the probe-before-runtime-guard emission
-/// (`PERRY_METHOD_INLINE_PROBE=0` restores the guard-first form for A/B).
-fn method_inline_probe_enabled() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_METHOD_INLINE_PROBE").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
 }
 
 /// Resolve the live receiver identity and admission predicate for packed
@@ -509,12 +487,14 @@ pub(super) fn emit_pshape_argument_dispatch(
             None,
             "proven_shape_argument_method_call",
             &LoweredValue::js_value(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            notes,
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes,
+            },
         );
         return Some(result);
     }
@@ -602,69 +582,16 @@ pub(super) fn emit_pshape_argument_dispatch(
         None,
         "proven_shape_argument_method_call",
         &LoweredValue::js_value(merged.clone()),
-        None,
-        None,
-        None,
-        false,
-        false,
-        notes,
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes,
+        },
     );
     Some(merged)
-}
-
-#[cfg(test)]
-mod packed_guard_tests {
-    use super::*;
-
-    /// Anti-drift gate for the runtime fields packed into the i32 load at
-    /// `obj - 8`. Keep this alongside the emitter so a flag move changes a
-    /// failing test instead of silently weakening a generated guard.
-    #[test]
-    fn gc_header_mask_preserves_the_direct_method_contract() {
-        let obj_type_mask = 0x0000_00ffu32;
-        let forwarded = u32::from(0x80u8) << 8;
-        let has_descriptors = 0x0800u32 << 16;
-        let method_mask = obj_type_mask | forwarded;
-        let field_mask = method_mask | has_descriptors;
-        let expected = u32::from(2u8);
-
-        assert_eq!(GC_OBJECT_METHOD_GUARD_MASK_I32, method_mask.to_string());
-        assert_eq!(GC_OBJECT_FIELD_GUARD_MASK_I32, field_mask.to_string());
-        for mask in [method_mask, field_mask] {
-            assert_eq!(expected & mask, expected);
-            assert_ne!((expected | forwarded) & mask, expected);
-            assert_ne!((expected ^ 1) & mask, expected);
-        }
-        // An attribute on some key is a shape fact the method word already
-        // answers; a raw field store still needs the header filter.
-        assert_eq!((expected | has_descriptors) & method_mask, expected);
-        assert_ne!((expected | has_descriptors) & field_mask, expected);
-    }
-
-    /// `ObjectHeader::{class_id,parent_class_id}` are adjacent u32 fields.
-    /// Perry's supported native targets are little-endian, so one i64 load
-    /// sees class in the low word and ShapeId in the high word.
-    #[test]
-    fn class_shape_word_uses_the_supported_little_endian_layout() {
-        let class_id = 0x1234_5678u32;
-        let shape_id = 0x89ab_cdefu32;
-        let mut bytes = [0u8; 8];
-        bytes[..4].copy_from_slice(&class_id.to_le_bytes());
-        bytes[4..].copy_from_slice(&shape_id.to_le_bytes());
-        assert_eq!(
-            u64::from_le_bytes(bytes),
-            (u64::from(shape_id) << 32) | u64::from(class_id)
-        );
-
-        for triple in [
-            "aarch64-apple-darwin",
-            "x86_64-unknown-linux-gnu",
-            "aarch64-linux-android",
-            "x86_64-pc-windows-msvc",
-        ] {
-            assert!(!triple.starts_with("s390") && !triple.starts_with("powerpc64-"));
-        }
-    }
 }
 
 fn typed_i1_method_signature_note(reps: &[crate::codegen::TypedParamRep]) -> String {
@@ -797,26 +724,48 @@ fn subclass_layout_clone(
     })
 }
 
+/// The bodies the call may reach directly, and its operands.
+pub(super) struct DirectMethodCall<'a> {
+    pub(super) direct_fn: &'a str,
+    pub(super) direct_call_fn: Option<&'a str>,
+    pub(super) direct_arg_slices: &'a [(crate::types::LlvmType, &'a str)],
+    pub(super) source_args: &'a [perry_hir::Expr],
+    pub(super) fallback_user_args: &'a [String],
+    pub(super) nonnegative_index_direct_fn: Option<&'a str>,
+    pub(super) typed_direct_fn: Option<(&'a str, Vec<crate::codegen::TypedParamRep>)>,
+    pub(super) typed_f64_receiver_direct_fn:
+        Option<(&'a str, usize, &'a crate::codegen::TypedReceiverMethodInfo)>,
+    pub(super) typed_i32_direct_fn: Option<(&'a str, Vec<crate::codegen::TypedParamRep>)>,
+    pub(super) typed_i1_direct_fn: Option<(&'a str, Vec<crate::codegen::TypedParamRep>)>,
+    pub(super) typed_string_direct_fn: Option<(&'a str, Vec<crate::codegen::TypedParamRep>)>,
+    pub(super) shape_only_guard: bool,
+    pub(super) subclass_arms: &'a [SubclassDispatchArm],
+    pub(super) certificate: Option<&'a ConstantMethodSelection<'a>>,
+    pub(super) call_byte_offset: u32,
+}
+
 pub(super) fn emit_guarded_direct_method_call(
     ctx: &mut FnCtx<'_>,
     recv_box: &str,
     receiver_class_name: &str,
     property: &str,
-    direct_fn: &str,
-    direct_call_fn: Option<&str>,
-    direct_arg_slices: &[(crate::types::LlvmType, &str)],
-    source_args: &[perry_hir::Expr],
-    fallback_user_args: &[String],
-    nonnegative_index_direct_fn: Option<&str>,
-    typed_direct_fn: Option<(&str, Vec<crate::codegen::TypedParamRep>)>,
-    typed_f64_receiver_direct_fn: Option<(&str, usize, &crate::codegen::TypedReceiverMethodInfo)>,
-    typed_i32_direct_fn: Option<(&str, Vec<crate::codegen::TypedParamRep>)>,
-    typed_i1_direct_fn: Option<(&str, Vec<crate::codegen::TypedParamRep>)>,
-    typed_string_direct_fn: Option<(&str, Vec<crate::codegen::TypedParamRep>)>,
-    shape_only_guard: bool,
-    subclass_arms: &[SubclassDispatchArm],
-    certificate: Option<&ConstantMethodSelection<'_>>,
-    call_byte_offset: u32,
+    DirectMethodCall {
+        direct_fn,
+        direct_call_fn,
+        direct_arg_slices,
+        source_args,
+        fallback_user_args,
+        nonnegative_index_direct_fn,
+        typed_direct_fn,
+        typed_f64_receiver_direct_fn,
+        typed_i32_direct_fn,
+        typed_i1_direct_fn,
+        typed_string_direct_fn,
+        shape_only_guard,
+        subclass_arms,
+        certificate,
+        call_byte_offset,
+    }: DirectMethodCall<'_>,
 ) -> Option<String> {
     // `class C { m = fn; m() {} }` and an inherited field with the same name
     // both require ordinary own-property lookup. Falling back here reaches
@@ -921,8 +870,7 @@ pub(super) fn emit_guarded_direct_method_call(
     let probe_before_runtime_guard = !shape_only_guard
         && certificate.is_none()
         && !multi_arm
-        && !crate::expr::typed_feedback_emission_enabled()
-        && method_inline_probe_enabled();
+        && !crate::expr::typed_feedback_emission_enabled();
     // Legacy feedback sites keep their learned arm. Constant-selected sites
     // never allocate this separate memo.
     let learned_joins_fast_arm = typed_f64_receiver_direct_fn.is_none()
@@ -1141,9 +1089,11 @@ pub(super) fn emit_guarded_direct_method_call(
         emit_inline_direct_method_shape_guard(
             ctx,
             recv_box,
-            &expected_class_id_str,
-            &expected_shape_id,
-            &holder_ok,
+            ExpectedShape {
+                expected_class_id: &expected_class_id_str,
+                expected_shape_id: &expected_shape_id,
+                holder_ok: &holder_ok,
+            },
             &fast_label,
             &fallback_label,
             false,
@@ -1156,9 +1106,11 @@ pub(super) fn emit_guarded_direct_method_call(
         emit_inline_direct_method_shape_guard(
             ctx,
             recv_box,
-            &expected_class_id_str,
-            &expected_shape_id,
-            &holder_ok,
+            ExpectedShape {
+                expected_class_id: &expected_class_id_str,
+                expected_shape_id: &expected_shape_id,
+                holder_ok: &holder_ok,
+            },
             &fast_label,
             &runtime_guard_label,
             false,
@@ -1254,9 +1206,8 @@ pub(super) fn emit_guarded_direct_method_call(
             // because the intact bit is object-wide, ONE precheck vouches for
             // every receiver field at once. Its miss edge runs the unchanged
             // per-field runtime guard chain, so nothing is lost.
-            let inline_fields_proof = !receiver_info.fields.is_empty()
-                && !crate::expr::typed_feedback_emission_enabled()
-                && method_inline_probe_enabled();
+            let inline_fields_proof =
+                !receiver_info.fields.is_empty() && !crate::expr::typed_feedback_emission_enabled();
             let (fields_proven_idx, fields_merge_idx) = if inline_fields_proof {
                 let proven_idx = ctx.new_block("typed_f64_recv_method.fields_proven");
                 let proven_label = ctx.block_label(proven_idx);
@@ -1402,19 +1353,21 @@ pub(super) fn emit_guarded_direct_method_call(
                 None,
                 "typed_f64_receiver_method_direct_call",
                 &LoweredValue::f64(result.clone()),
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![
-                    format!("typed_clone={typed_fn}"),
-                    format!("generic_method={generic_body_fn}"),
-                    format!("receiver_class={receiver_class_name}"),
-                    format!("method={property}"),
-                    "receiver_arg=i64".to_string(),
-                    "raw_f64_field_guard=required".to_string(),
-                ],
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: vec![
+                        format!("typed_clone={typed_fn}"),
+                        format!("generic_method={generic_body_fn}"),
+                        format!("receiver_class={receiver_class_name}"),
+                        format!("method={property}"),
+                        "receiver_arg=i64".to_string(),
+                        "raw_f64_field_guard=required".to_string(),
+                    ],
+                },
             );
             result
         } else if let Some((typed_fn, typed_param_reps)) = typed_direct_fn {
@@ -1487,18 +1440,20 @@ pub(super) fn emit_guarded_direct_method_call(
                 None,
                 "typed_f64_method_direct_call",
                 &LoweredValue::f64(result.clone()),
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![
-                    format!("typed_clone={typed_fn}"),
-                    format!("generic_method={generic_body_fn}"),
-                    format!("receiver_class={receiver_class_name}"),
-                    format!("method={property}"),
-                    typed_method_signature_note("f64", &typed_param_reps),
-                ],
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: vec![
+                        format!("typed_clone={typed_fn}"),
+                        format!("generic_method={generic_body_fn}"),
+                        format!("receiver_class={receiver_class_name}"),
+                        format!("method={property}"),
+                        typed_method_signature_note("f64", &typed_param_reps),
+                    ],
+                },
             );
             result
         } else if let Some((typed_fn, typed_param_reps)) = typed_i32_direct_fn {
@@ -1572,19 +1527,21 @@ pub(super) fn emit_guarded_direct_method_call(
                 None,
                 "typed_i32_method_direct_call",
                 &LoweredValue::js_value(result.clone()),
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![
-                    format!("typed_clone={typed_fn}"),
-                    format!("generic_method={generic_body_fn}"),
-                    format!("receiver_class={receiver_class_name}"),
-                    format!("method={property}"),
-                    typed_method_signature_note("i32", &typed_param_reps),
-                    "boxed_result_at=direct_call_boundary".to_string(),
-                ],
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: vec![
+                        format!("typed_clone={typed_fn}"),
+                        format!("generic_method={generic_body_fn}"),
+                        format!("receiver_class={receiver_class_name}"),
+                        format!("method={property}"),
+                        typed_method_signature_note("i32", &typed_param_reps),
+                        "boxed_result_at=direct_call_boundary".to_string(),
+                    ],
+                },
             );
             result
         } else if let Some((typed_fn, typed_param_reps)) = typed_i1_direct_fn {
@@ -1659,19 +1616,21 @@ pub(super) fn emit_guarded_direct_method_call(
                 None,
                 "typed_i1_method_direct_call",
                 &LoweredValue::js_value(result.clone()),
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![
-                    format!("typed_clone={typed_fn}"),
-                    format!("generic_method={generic_body_fn}"),
-                    format!("receiver_class={receiver_class_name}"),
-                    format!("method={property}"),
-                    typed_i1_method_signature_note(&typed_param_reps),
-                    "boxed_result_at=direct_call_boundary".to_string(),
-                ],
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: vec![
+                        format!("typed_clone={typed_fn}"),
+                        format!("generic_method={generic_body_fn}"),
+                        format!("receiver_class={receiver_class_name}"),
+                        format!("method={property}"),
+                        typed_i1_method_signature_note(&typed_param_reps),
+                        "boxed_result_at=direct_call_boundary".to_string(),
+                    ],
+                },
             );
             result
         } else if let Some((typed_fn, typed_param_reps)) = typed_string_direct_fn {
@@ -1747,19 +1706,21 @@ pub(super) fn emit_guarded_direct_method_call(
                 None,
                 "typed_string_method_direct_call",
                 &LoweredValue::js_value(result.clone()),
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![
-                    format!("typed_clone={typed_fn}"),
-                    format!("generic_method={generic_body_fn}"),
-                    format!("receiver_class={receiver_class_name}"),
-                    format!("method={property}"),
-                    typed_method_signature_note("string", &typed_param_reps),
-                    "boxed_result_at=direct_call_boundary".to_string(),
-                ],
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: vec![
+                        format!("typed_clone={typed_fn}"),
+                        format!("generic_method={generic_body_fn}"),
+                        format!("receiver_class={receiver_class_name}"),
+                        format!("method={property}"),
+                        typed_method_signature_note("string", &typed_param_reps),
+                        "boxed_result_at=direct_call_boundary".to_string(),
+                    ],
+                },
             );
             result
         } else {
@@ -1847,25 +1808,27 @@ pub(super) fn emit_guarded_direct_method_call(
                     }
                     None => ctx.block().call(DOUBLE, target, direct_arg_slices),
                 };
-                if nonnegative_index_direct_fn.is_none() {
-                    if let Some(pshape) = pshape_fn.as_deref() {
-                        let receiver_provenance =
-                            if ctx.imported_class_sources.contains_key(receiver_class_name) {
-                                "imported_class_metadata"
-                            } else {
-                                "module_local_analysis"
-                            };
-                        ctx.record_lowered_value(
-                            "MethodCall",
-                            None,
-                            "proven_this_method_direct_call",
-                            &LoweredValue::js_value(result.clone()),
-                            None,
-                            None,
-                            None,
-                            false,
-                            false,
-                            vec![
+                if nonnegative_index_direct_fn.is_none()
+                    && let Some(pshape) = pshape_fn.as_deref()
+                {
+                    let receiver_provenance =
+                        if ctx.imported_class_sources.contains_key(receiver_class_name) {
+                            "imported_class_metadata"
+                        } else {
+                            "module_local_analysis"
+                        };
+                    ctx.record_lowered_value(
+                        "MethodCall",
+                        None,
+                        "proven_this_method_direct_call",
+                        &LoweredValue::js_value(result.clone()),
+                        ValueRecord {
+                            bounds_state: None,
+                            alias_state: None,
+                            materialization_reason: None,
+                            emitted_inbounds: false,
+                            emitted_noalias: false,
+                            notes: vec![
                                 format!("typed_clone={pshape}"),
                                 format!("generic_method={direct_fn}"),
                                 format!("receiver_class={receiver_class_name}"),
@@ -1875,8 +1838,8 @@ pub(super) fn emit_guarded_direct_method_call(
                                 "method_identity_guard=required".to_string(),
                                 "generic_dispatch_fallback=js_native_call_method_by_id".to_string(),
                             ],
-                        );
-                    }
+                        },
+                    );
                 }
                 result
             }
@@ -2001,9 +1964,11 @@ pub(super) fn emit_guarded_direct_method_call(
         Some((cert, (lookup, value))) => super::console_promise::emit_split_call_half(
             ctx,
             lookup,
-            recv_box,
-            value,
-            fallback_user_args,
+            SplitCallOperands {
+                recv_box,
+                value,
+                lowered_args: fallback_user_args,
+            },
             property,
             cert.call_byte_offset,
             &method_id,
@@ -2122,4 +2087,59 @@ fn fallback_args_buffer(ctx: &mut FnCtx<'_>, args: &[String]) -> (String, String
         ptr_reg, n, buf_reg
     ));
     (ptr_reg, n.to_string())
+}
+
+#[cfg(test)]
+mod packed_guard_tests {
+    use super::*;
+
+    /// Anti-drift gate for the runtime fields packed into the i32 load at
+    /// `obj - 8`. Keep this alongside the emitter so a flag move changes a
+    /// failing test instead of silently weakening a generated guard.
+    #[test]
+    fn gc_header_mask_preserves_the_direct_method_contract() {
+        let obj_type_mask = 0x0000_00ffu32;
+        let forwarded = u32::from(0x80u8) << 8;
+        let has_descriptors = 0x0800u32 << 16;
+        let method_mask = obj_type_mask | forwarded;
+        let field_mask = method_mask | has_descriptors;
+        let expected = u32::from(2u8);
+
+        assert_eq!(GC_OBJECT_METHOD_GUARD_MASK_I32, method_mask.to_string());
+        assert_eq!(GC_OBJECT_FIELD_GUARD_MASK_I32, field_mask.to_string());
+        for mask in [method_mask, field_mask] {
+            assert_eq!(expected & mask, expected);
+            assert_ne!((expected | forwarded) & mask, expected);
+            assert_ne!((expected ^ 1) & mask, expected);
+        }
+        // An attribute on some key is a shape fact the method word already
+        // answers; a raw field store still needs the header filter.
+        assert_eq!((expected | has_descriptors) & method_mask, expected);
+        assert_ne!((expected | has_descriptors) & field_mask, expected);
+    }
+
+    /// `ObjectHeader::{class_id,parent_class_id}` are adjacent u32 fields.
+    /// Perry's supported native targets are little-endian, so one i64 load
+    /// sees class in the low word and ShapeId in the high word.
+    #[test]
+    fn class_shape_word_uses_the_supported_little_endian_layout() {
+        let class_id = 0x1234_5678u32;
+        let shape_id = 0x89ab_cdefu32;
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&class_id.to_le_bytes());
+        bytes[4..].copy_from_slice(&shape_id.to_le_bytes());
+        assert_eq!(
+            u64::from_le_bytes(bytes),
+            (u64::from(shape_id) << 32) | u64::from(class_id)
+        );
+
+        for triple in [
+            "aarch64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-linux-android",
+            "x86_64-pc-windows-msvc",
+        ] {
+            assert!(!triple.starts_with("s390") && !triple.starts_with("powerpc64-"));
+        }
+    }
 }

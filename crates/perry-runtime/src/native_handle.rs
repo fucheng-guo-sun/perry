@@ -81,7 +81,7 @@ const _: () = assert!(std::mem::size_of::<NativeHandleHeader>() == CELL_SIZE);
 pub(crate) fn current_thread_id() -> u64 {
     // Cached per thread: a Rust-payload method checks it on every call, and
     // hashing `std::thread::current().id()` clones an `Arc` and runs SipHash.
-    std::thread_local! {
+    thread_local! {
         static CURRENT_THREAD_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
     #[cold]
@@ -634,12 +634,12 @@ pub(crate) unsafe fn native_handle_release_rust_payload(handle: *mut NativeHandl
         return true;
     }
     (*handle).flags |= crate::native_payload::CLOSING;
-    if (*handle).ownership == OWNERSHIP_OWNED {
-        if let Some(finalizer) = cell_drop_fn(handle) {
-            #[cfg(feature = "native-payload-test-census")]
-            crate::native_payload::test_census::dropped((*handle).type_id);
-            finalizer((*handle).resource_ptr, ptr::null_mut());
-        }
+    if (*handle).ownership == OWNERSHIP_OWNED
+        && let Some(finalizer) = cell_drop_fn(handle)
+    {
+        #[cfg(feature = "native-payload-test-census")]
+        crate::native_payload::test_census::dropped((*handle).type_id);
+        finalizer((*handle).resource_ptr, ptr::null_mut());
     }
     (*handle).resource_ptr = ptr::null_mut();
     (*handle).ownership = OWNERSHIP_NULL;

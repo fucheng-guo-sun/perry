@@ -78,10 +78,8 @@ fn lower_expr_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     }
     // R-STDOUT-WRITE-UNBORN: `process.stdout.on(e, f);` registers without
     // reading the stream, whose value is the only thing that read births.
-    if value_discarded {
-        if let Expr::ProcessStdoutOn { event, handler } = expr {
-            return super::misc_methods::lower_process_stdout_on(ctx, event, handler, true);
-        }
+    if value_discarded && let Expr::ProcessStdoutOn { event, handler } = expr {
+        return super::misc_methods::lower_process_stdout_on(ctx, event, handler, true);
     }
     // #9856: under `--debug-symbols`, record this expression's source line
     // for the DWARF line table (`crate::debug_info`). No-op otherwise.
@@ -417,9 +415,6 @@ fn lower_expr_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         | Expr::MapEntries(..)
         | Expr::MapKeys(..)
         | Expr::MapValues(..)
-        | Expr::MapEntryKeyAt { .. }
-        | Expr::MapEntryValueAt { .. }
-        | Expr::SetValueAt { .. }
         | Expr::SetValues(..)
         | Expr::ObjectIsFrozen(..)
         | Expr::ObjectIsSealed(..)
@@ -943,12 +938,7 @@ pub(crate) fn math_intrinsic_operands(e: &Expr) -> Option<&[Expr]> {
 /// of `expr_is_inert_primitive` and everything that reads it).
 pub(crate) fn inert_math_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_INERT_MATH").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_INERT_MATH"))
 }
 
 /// The operand lowers to a plain double by construction.

@@ -39,12 +39,7 @@ use crate::types::{DOUBLE, I1, I32, I64};
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_INT32_OPERANDS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_INT32_OPERANDS"))
 }
 
 fn int32_literal(e: &Expr) -> bool {
@@ -168,10 +163,10 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<String> {
     if let Expr::Integer(n) = e {
         return Ok((*n as i32).to_string());
     }
-    if super::rest_fields::is_int32_read(ctx, e) {
-        if let Some(word) = crate::try_lower!(ctx, super::rest_fields::try_lower_i32(ctx, e))? {
-            return Ok(word);
-        }
+    if super::rest_fields::is_int32_read(ctx, e)
+        && let Some(word) = crate::try_lower!(ctx, super::rest_fields::try_lower_i32(ctx, e))?
+    {
+        return Ok(word);
     }
     if let Some(word) = super::int32_shadow::load(ctx, e) {
         return Ok(word);
@@ -179,10 +174,9 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<String> {
     if let Expr::Binary {
         op, left, right, ..
     } = e
+        && admitted(ctx, *op, left, right)
     {
-        if admitted(ctx, *op, left, right) {
-            return lower_bitwise(ctx, *op, left, right);
-        }
+        return lower_bitwise(ctx, *op, left, right);
     }
     let value = super::lower_expr(ctx, e)?;
     witness(ctx, &value);

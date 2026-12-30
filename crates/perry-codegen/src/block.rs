@@ -239,8 +239,11 @@ impl LlBlock {
                 *frame = self.counter.copied_frame();
             }
             crate::inst::LlInst::Store { ptr, .. } => {
-                if let Some(guard) = self.counter.thread_guard(ptr) {
-                    let (callee, args) = guard.before_store();
+                if let Some((callee, args)) = self
+                    .counter
+                    .thread_guard(ptr)
+                    .and_then(|guard| guard.before_store())
+                {
                     self.emit_thread_guard(callee, args);
                 }
             }
@@ -371,7 +374,7 @@ impl LlBlock {
     /// Invoke-EH (#7302): emit the continuation label that follows an
     /// `invoke` inline in this block's instruction stream. Flush-left (no
     /// two-space instruction indent) so IR-consuming tools that anchor
-    /// labels at column 0 (`scripts/gc_root_dominance_check.py`'s LABEL_RE)
+    /// labels at column 0 (`scripts/gc/gc_root_dominance_check.py`'s LABEL_RE)
     /// keep parsing the block structure correctly.
     fn emit_inline_label(&mut self, label: &str) {
         if self.terminated {
@@ -396,7 +399,14 @@ impl LlBlock {
     pub(crate) fn reclaim_emission_storage(&mut self) {
         self.i64_from_double = HashMap::new();
         self.double_from_i64 = HashMap::new();
-        self.instructions.shrink_to_fit();
+        // Moved to a new block of the exact size, not `shrink_to_fit`: the
+        // compiler's allocator (mimalloc) leaves a block in place that is
+        // still half used, and a grown vector is.
+        if self.instructions.len() < self.instructions.capacity() {
+            let mut exact = Vec::with_capacity(self.instructions.len());
+            exact.append(&mut self.instructions);
+            self.instructions = exact;
+        }
     }
 
     /// The block's instructions. Used by `LlFunction::to_ir` (entry-block
@@ -479,14 +489,14 @@ impl LlBlock {
     /// Returns whether that phi and incoming edge exist.
     pub(crate) fn set_phi_incoming(&mut self, dst: &str, pred: &str, value: &str) -> bool {
         for inst in &mut self.instructions {
-            if let crate::inst::LlInst::Phi { dst: d, pairs, .. } = inst {
-                if d == dst {
-                    if let Some(pair) = pairs.iter_mut().find(|(_, l)| l == pred) {
-                        pair.0 = value.to_string();
-                        return true;
-                    }
-                    return false;
+            if let crate::inst::LlInst::Phi { dst: d, pairs, .. } = inst
+                && d == dst
+            {
+                if let Some(pair) = pairs.iter_mut().find(|(_, l)| l == pred) {
+                    pair.0 = value.to_string();
+                    return true;
                 }
+                return false;
             }
         }
         false
@@ -495,8 +505,8 @@ impl LlBlock {
     // -------- Arithmetic (double) --------
     //
     // FP ops are emitted with no LLVM fast-math flags by default. Setting
-    // `FpFlags::fast_math = true` (driven by the `--fast-math` CLI flag,
-    // `PERRY_FAST_MATH=1` env var, or `perry.fastMath` in package.json)
+    // `FpFlags::fast_math = true` (driven by the `--fast-math` CLI flag
+    // or `perry.fastMath` in package.json)
     // adds `reassoc`; setting `fp_contract_mode` to `on` or `fast`
     // adds `contract` to every fadd/fsub/fmul/fdiv/frem/fneg.
     //
@@ -1075,18 +1085,20 @@ impl LlBlock {
 
     pub fn fptosi(&mut self, from_ty: LlvmType, val: &str, to_ty: LlvmType) -> String {
         // INTSUM1: a double an exact integer chain made is its i64 exactly.
-        if from_ty == crate::types::DOUBLE && to_ty == crate::types::I64 {
-            if let Some(int) = self.counter.exact_double_source(val) {
-                return int;
-            }
+        if from_ty == crate::types::DOUBLE
+            && to_ty == crate::types::I64
+            && let Some(int) = self.counter.exact_double_source(val)
+        {
+            return int;
         }
         // Where the conversion to i32 is defined (the double is an int32)
         // it is the low half of that i64. LLVM does not fold
         // `fptosi (sitofp i64)`.
-        if from_ty == crate::types::DOUBLE && to_ty == crate::types::I32 {
-            if let Some(int) = self.counter.exact_double_source(val) {
-                return self.trunc(crate::types::I64, &int, crate::types::I32);
-            }
+        if from_ty == crate::types::DOUBLE
+            && to_ty == crate::types::I32
+            && let Some(int) = self.counter.exact_double_source(val)
+        {
+            return self.trunc(crate::types::I64, &int, crate::types::I32);
         }
         let r = self.reg();
         self.push_inst(crate::inst::LlInst::Cast {
@@ -1525,12 +1537,7 @@ impl LlBlock {
     /// `0..32`: `1 << -1`, `x << 33` in a variable).
     pub fn js_shift_count(&mut self, count: &str) -> String {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            !matches!(
-                std::env::var("PERRY_SHIFT_COUNT_MASK").as_deref(),
-                Ok("0") | Ok("off") | Ok("false")
-            )
-        });
+        let on = *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_SHIFT_COUNT_MASK"));
         if !on || count.parse::<u32>().is_ok_and(|k| k < 32) {
             return count.to_string();
         }
@@ -2008,11 +2015,11 @@ impl LlBlock {
     /// edge into an earlier block). False when no such phi exists.
     pub fn add_phi_incoming(&mut self, dst: &str, value: &str, label: &str) -> bool {
         for inst in &mut self.instructions {
-            if let crate::inst::LlInst::Phi { dst: d, pairs, .. } = inst {
-                if d == dst {
-                    pairs.push((value.to_string(), label.to_string()));
-                    return true;
-                }
+            if let crate::inst::LlInst::Phi { dst: d, pairs, .. } = inst
+                && d == dst
+            {
+                pairs.push((value.to_string(), label.to_string()));
+                return true;
             }
         }
         false

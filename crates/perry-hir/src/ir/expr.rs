@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::types::{FuncId, GlobalId, LocalId, Type};
-use std::borrow::Cow;
 
 /// The layout an array birth's named properties are born in: the keys whose
 /// writes reach this birth through value flow, in the order of their first
@@ -1601,8 +1600,8 @@ pub enum Expr {
     /// `crypto.subtle.wrapKey(format, key, wrappingKey, wrapAlgorithm)`
     /// → Promise<Uint8Array>. Initial implementation covers AES-KW
     /// + AES-GCM wrap (the shape jose's `wrapKey` reaches for);
-    /// asymmetric (RSA-OAEP) wrap is a TODO follow-up tracked
-    /// alongside #561.
+    ///   asymmetric (RSA-OAEP) wrap is a TODO follow-up tracked
+    ///   alongside #561.
     WebCryptoWrapKey {
         format: Box<Expr>,
         key: Box<Expr>,
@@ -2121,19 +2120,6 @@ pub enum Expr {
     MapEntries(Box<Expr>),      // map.entries() -> Array<[key, value]>
     MapKeys(Box<Expr>),         // map.keys() -> Array<key>
     MapValues(Box<Expr>),       // map.values() -> Array<value>
-    /// `js_map_entry_key_at(map, idx)` — read the key at flat entry
-    /// index `idx`. Used by the `for (const [k, v] of mapExpr)` fast
-    /// path so the loop reads entries directly without allocating a
-    /// pair Array per iteration. Caller bounds the loop with `MapSize`.
-    MapEntryKeyAt {
-        map: Box<Expr>,
-        idx: Box<Expr>,
-    },
-    /// Companion to `MapEntryKeyAt` — read the value at `idx`.
-    MapEntryValueAt {
-        map: Box<Expr>,
-        idx: Box<Expr>,
-    },
 
     // Set operations
     SetNew,                     // new Set() -> empty set
@@ -2153,14 +2139,6 @@ pub enum Expr {
     SetSize(Box<Expr>),         // set.size -> number
     SetClear(Box<Expr>),        // set.clear() -> void
     SetValues(Box<Expr>),       // set.values() -> Array (via js_set_to_array)
-    /// `js_set_value_at(set, idx)` — read the i-th element in insertion
-    /// order. Used by the `for (const x of setExpr)` fast path so the loop
-    /// reads elements directly without materializing the buffer into an
-    /// Array via `js_set_to_array`. Caller bounds the loop with `SetSize`.
-    SetValueAt {
-        set: Box<Expr>,
-        idx: Box<Expr>,
-    },
 
     // Sequence expression (comma operator)
     Sequence(Vec<Expr>),
@@ -3062,6 +3040,8 @@ pub enum Expr {
         /// rather than failing the whole build. `None` is the normal case
         /// (`paths` resolved to a finite set). In strict mode such a site is a
         /// compile error instead and never produces a node with this set.
+        /// With non-empty `paths` the site loads those modules, and `msg` is
+        /// the error of a run-time address that names none of them.
         deferred_error: Option<String>,
         /// #5389 Tier 2: `true` when this node came from a **synchronous**
         /// CommonJS `require(expr)` in a compiled external/compilePackages
@@ -3129,91 +3109,8 @@ pub enum PathWin32Method {
     MatchesGlob,
 }
 
-impl Expr {
-    /// The spelling of the symbol this expression names when the compiler knows
-    /// it: `@@__perry_wk_<name>` for a well-known symbol, the registry key for
-    /// `Symbol.for("key")`. A registry key in the well-known form has no
-    /// spelling, so a spelling names one symbol.
-    pub fn known_symbol(&self) -> Option<Cow<'_, str>> {
-        const WELL_KNOWN: &str = "@@__perry_wk_";
-        match self {
-            Expr::WellKnownSymbol(name) => Some(Cow::Owned(format!("{WELL_KNOWN}{name}"))),
-            Expr::SymbolFor(key) => match key.as_ref() {
-                Expr::String(key) if !key.starts_with(WELL_KNOWN) => Some(Cow::Borrowed(key)),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Source byte offset of the expression, for the variants that carry one
-    /// (the construct's own position; 0 = built by the compiler with none).
-    pub fn byte_offset(&self) -> Option<u32> {
-        match self {
-            Expr::Binary { byte_offset, .. }
-            | Expr::Compare { byte_offset, .. }
-            | Expr::Call { byte_offset, .. }
-            | Expr::CallSpread { byte_offset, .. }
-            | Expr::NativeMethodCall { byte_offset, .. }
-            | Expr::PropertyGet { byte_offset, .. }
-            | Expr::PropertySet { byte_offset, .. }
-            | Expr::PropertyUpdate { byte_offset, .. }
-            | Expr::IndexGet { byte_offset, .. }
-            | Expr::IndexSet { byte_offset, .. }
-            | Expr::IndexUpdate { byte_offset, .. }
-            | Expr::Yield { byte_offset, .. }
-            | Expr::New { byte_offset, .. }
-            | Expr::NewDynamic { byte_offset, .. }
-            | Expr::NewDynamicSpread { byte_offset, .. }
-            | Expr::Closure { byte_offset, .. }
-            | Expr::Conditional { byte_offset, .. }
-            | Expr::StaticFieldSet { byte_offset, .. }
-            | Expr::Logical { byte_offset, .. }
-            | Expr::PutValueSet { byte_offset, .. }
-            | Expr::DynamicImport { byte_offset, .. }
-            | Expr::StaticMethodCall { byte_offset, .. }
-            | Expr::ObjectSuperMethodCall { byte_offset, .. } => Some(*byte_offset),
-            Expr::Await(_, o) | Expr::SuperCall(_, o) => Some(*o),
-            _ => None,
-        }
-    }
-}
-
-impl Expr {
-    /// A compound `o.k op= v` (13.15.3): the `PropertySet` whose value is a
-    /// `Binary` with a read of the same key at the same offset on its left.
-    /// That read is the compound's GetValue (step 2), its `UpdateGet` site;
-    /// the store is its PutValue. `None` for every other expression. A site
-    /// is (module, start, kind): the GetValue shares its start with the
-    /// store, and with any ordinary read standing at the same member start,
-    /// so a lookup tells them apart by this kind, never by the offset alone.
-    pub fn compound_get(&self) -> Option<&Expr> {
-        let Expr::PropertySet {
-            object,
-            property,
-            value,
-            byte_offset,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        if *byte_offset == 0 || matches!(object.as_ref(), Expr::PrivateGuard { .. }) {
-            return None;
-        }
-        let Expr::Binary { left, .. } = value.as_ref() else {
-            return None;
-        };
-        match left.as_ref() {
-            Expr::PropertyGet {
-                property: p,
-                byte_offset: at,
-                ..
-            } if p == property && at == byte_offset => Some(left.as_ref()),
-            _ => None,
-        }
-    }
-}
+#[path = "expr_sources.rs"]
+mod sources;
 
 impl Expr {
     /// A closure literal with an empty capture list, as an object literal's

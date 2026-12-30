@@ -167,12 +167,7 @@ pub(super) fn witness_proven_number(
 /// of a birth keeps its plain-finite-number test.
 pub(crate) fn number_births() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_NUMBER_BIRTHS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_FACTS_NUMBER_BIRTHS"))
 }
 
 /// The facts prove `arg` a Number (a Number's representation is its raw
@@ -396,7 +391,6 @@ fn param_store(stmt: &perry_hir::Stmt) -> Option<(&str, u32, Option<f64>)> {
             key,
             value,
             receiver,
-            strict: _,
             ..
         }) if matches!(target.as_ref(), Expr::This) && matches!(receiver.as_ref(), Expr::This) => {
             let Expr::String(property) = key.as_ref() else {

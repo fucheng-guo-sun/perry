@@ -2,6 +2,7 @@
 //! `codegen/mod.rs`). Behavior is unchanged — this only contains
 //! `compile_function`.
 
+use crate::collectors::hir_facts::TypeFactInputs;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
@@ -649,25 +650,46 @@ fn emit_public_spec_function_trampoline(
     );
 }
 
+/// The module tables a function body reads.
+pub(crate) struct FnTables<'a> {
+    pub(crate) func_names: &'a HashMap<u32, String>,
+    pub(crate) strings: &'a mut StringPool,
+    pub(crate) classes: &'a HashMap<String, &'a perry_hir::Class>,
+    pub(crate) methods: &'a HashMap<(String, String), String>,
+    pub(crate) module_globals: &'a HashMap<u32, String>,
+    pub(crate) module_global_types: &'a HashMap<u32, perry_hir::types::Type>,
+    pub(crate) import_function_prefixes: &'a HashMap<String, String>,
+    pub(crate) enums: &'a crate::EnumTable,
+    pub(crate) static_field_globals: &'a HashMap<(String, String), String>,
+    pub(crate) class_ids: &'a HashMap<String, u32>,
+    pub(crate) func_signatures: &'a HashMap<u32, (usize, bool, bool)>,
+    pub(crate) func_synthetic_arguments: &'a std::collections::HashSet<u32>,
+    pub(crate) module_boxed_vars: &'a std::collections::HashSet<u32>,
+    pub(crate) closure_rest_params: &'a HashMap<u32, usize>,
+    pub(crate) cross_module: &'a CrossModuleCtx<'a>,
+}
+
 /// Compile a single user function into the module.
 pub(super) fn compile_function(
     llmod: &mut LlModule,
     f: &Function,
-    func_names: &HashMap<u32, String>,
-    strings: &mut StringPool,
-    classes: &HashMap<String, &perry_hir::Class>,
-    methods: &HashMap<(String, String), String>,
-    module_globals: &HashMap<u32, String>,
-    module_global_types: &HashMap<u32, perry_hir::types::Type>,
-    import_function_prefixes: &HashMap<String, String>,
-    enums: &crate::EnumTable,
-    static_field_globals: &HashMap<(String, String), String>,
-    class_ids: &HashMap<String, u32>,
-    func_signatures: &HashMap<u32, (usize, bool, bool)>,
-    func_synthetic_arguments: &std::collections::HashSet<u32>,
-    module_boxed_vars: &std::collections::HashSet<u32>,
-    closure_rest_params: &HashMap<u32, usize>,
-    cross_module: &CrossModuleCtx,
+    FnTables {
+        func_names,
+        strings,
+        classes,
+        methods,
+        module_globals,
+        module_global_types,
+        import_function_prefixes,
+        enums,
+        static_field_globals,
+        class_ids,
+        func_signatures,
+        func_synthetic_arguments,
+        module_boxed_vars,
+        closure_rest_params,
+        cross_module,
+    }: FnTables<'_>,
     typed_public_trampoline: Option<TypedFunctionTrampolineKind>,
     spec_entry: Option<&SpecFnPlan>,
 ) -> Result<()> {
@@ -677,16 +699,16 @@ pub(super) fn compile_function(
         .ok_or_else(|| anyhow!("function name not resolved for {}", f.name))?;
     // P2: a typed function's public symbol is its boxed entry (§3.3); its
     // one body is `F$sig`, compiled through the spec path below.
-    if spec_entry.is_none() && typed_public_trampoline.is_none() {
-        if let Some(plan) = cross_module
+    if spec_entry.is_none()
+        && typed_public_trampoline.is_none()
+        && let Some(plan) = cross_module
             .spec_abi_functions
             .get(&f.id)
             .filter(|plan| plan.signature.is_some())
-        {
-            super::signature_entry::emit_boxed_entry(llmod, f, &public_llvm_name, plan);
-            apply_boxed_entry_inline_attrs(llmod, f, &public_llvm_name, plan, cross_module);
-            return Ok(());
-        }
+    {
+        super::signature_entry::emit_boxed_entry(llmod, f, &public_llvm_name, plan);
+        apply_boxed_entry_inline_attrs(llmod, f, &public_llvm_name, plan, cross_module);
+        return Ok(());
     }
     let guarded_public_plan = if typed_public_trampoline.is_none() && spec_entry.is_none() {
         cross_module
@@ -922,7 +944,7 @@ pub(super) fn compile_function(
     let _ = lf.create_block("entry");
     let _verify_body = crate::verify_facts::body_scope(&lf.name);
     crate::verify_facts::raw_body_entry(lf, f.id);
-    let _cold = crate::verify_facts::cold_body(f.id);
+    let _cold = crate::verify_facts::cold_body(lf, f.id);
 
     let mut boxed_vars = module_boxed_vars.clone();
     super::arguments::add_arguments_mapped_boxes(&f.params, Some(&f.body), &mut boxed_vars);
@@ -1279,26 +1301,28 @@ pub(super) fn compile_function(
     let mut native_facts = crate::collectors::collect_native_region_fact_graph_with_spec_params(
         &f.body,
         &f.params,
-        &flat_const_ids,
-        &clamp_fn_ids,
-        &cross_module.clamp3_functions,
-        &boxed_vars,
-        module_globals,
-        // #6369: declared types of module-scope bindings this body reads through.
-        &local_types,
-        classes,
-        &cross_module.compile_time_constants,
-        &cross_module.module_dispatch,
-        &spec_ta_lens,
-        &spec_ta_params,
-        &spec_i32_params,
-        &spec_numeric_params,
-        &spec_number_array_params,
-        // #9363: module-scope bindings whose CONSTRUCTION (not annotation)
-        // proves a numeric typed-array/Uint8Array kind, so `g[i]` off one is
-        // Number-or-`undefined` exactly as a body-local `const` view is.
-        &cross_module.module_global_proven_types,
-        &facts_int32_lets,
+        TypeFactInputs {
+            flat_const_ids: &flat_const_ids,
+            clamp_fn_ids: &clamp_fn_ids,
+            arg_dependent_clamp_fn_ids: &cross_module.clamp3_functions,
+            boxed_vars: &boxed_vars,
+            module_globals,
+            // #6369: declared types of module-scope bindings this body reads through.
+            binding_types: &local_types,
+            classes,
+            compile_time_constants: &cross_module.compile_time_constants,
+            module_dispatch: &cross_module.module_dispatch,
+            spec_ta_lens: &spec_ta_lens,
+            spec_ta_params: &spec_ta_params,
+            spec_i32_params: &spec_i32_params,
+            spec_numeric_params: &spec_numeric_params,
+            spec_number_array_params: &spec_number_array_params,
+            // #9363: module-scope bindings whose CONSTRUCTION (not annotation)
+            // proves a numeric typed-array/Uint8Array kind, so `g[i]` off one is
+            // Number-or-`undefined` exactly as a body-local `const` view is.
+            module_global_proven_types: &cross_module.module_global_proven_types,
+            proven_int32: &facts_int32_lets,
+        },
     );
     crate::collectors::bigint64_locals::refine(
         &mut native_facts,
@@ -1591,6 +1615,7 @@ pub(super) fn compile_function(
         closure_captures: HashMap::new(),
         current_closure_ptr: None,
         current_closure_slot: None,
+        step_cells: None,
         enums,
         is_async_fn: f.is_async,
         is_strict_fn: f.is_strict,
@@ -1678,6 +1703,7 @@ pub(super) fn compile_function(
         pending_helpers: Vec::new(),
         array_record_length_local: None,
         array_stack_records: Default::default(),
+        collection_loop: None,
         integer_locals: native_facts.integer_locals(),
         int_valued_i64_locals: native_facts.int_valued_i64_locals(),
         not_bigint_locals: native_facts.not_bigint_locals(),
@@ -1849,6 +1875,8 @@ pub(super) fn compile_function(
         typed_string_methods: &cross_module.typed_string_methods,
         typed_i1_method_param_reps: &cross_module.typed_i1_method_param_reps,
         typed_f64_closures: &cross_module.typed_f64_closures,
+        env_free_closures: &cross_module.env_free_closures,
+        closure_object_unread: false,
         closure_signatures: &cross_module.closure_signatures,
         typed_i32_closures: &cross_module.typed_i32_closures,
         typed_i1_closures: &cross_module.typed_i1_closures,
@@ -2063,15 +2091,12 @@ pub(super) fn compile_function(
             }
             let object = perry_hir::Expr::LocalGet(param.id);
             crate::lower_call::dataview_intrinsic::install_param_proof(&mut ctx, &f.body, param.id);
-            if crate::expr::u8_buffer_read::loop_param_is_accessed(&f.body, param.id) {
-                if let Some(kind) = crate::expr::ta_element_read::receiver_kind(&ctx, &object) {
-                    if let Some(slot) = ctx.locals.get(&param.id).cloned() {
-                        let boxed = ctx.block().load(DOUBLE, &slot);
-                        crate::expr::ta_element_read::materialize_param(
-                            &mut ctx, param.id, &boxed, kind,
-                        );
-                    }
-                }
+            if crate::expr::u8_buffer_read::loop_param_is_accessed(&f.body, param.id)
+                && let Some(kind) = crate::expr::ta_element_read::receiver_kind(&ctx, &object)
+                && let Some(slot) = ctx.locals.get(&param.id).cloned()
+            {
+                let boxed = ctx.block().load(DOUBLE, &slot);
+                crate::expr::ta_element_read::materialize_param(&mut ctx, param.id, &boxed, kind);
             }
             if !crate::expr::u8_buffer_read::u8_buffer_receiver_eligible(&ctx, &object)
                 || !crate::expr::u8_buffer_read::byte_view_param_is_used(&f.body, param.id)
@@ -2125,11 +2150,11 @@ pub(super) fn compile_function(
     // does `f() === undefined` / `f() !== undefined` observes the
     // correct value. For async functions, wrap undefined in a
     // resolved promise so callers can await the result.
-    if !ctx.block().is_terminated() {
-        if let Some(r) = ctx.sig_record_return {
-            // A completion without `return` is the absent record.
-            super::record_sig::lower_return(&mut ctx, r, None)?;
-        }
+    if !ctx.block().is_terminated()
+        && let Some(r) = ctx.sig_record_return
+    {
+        // A completion without `return` is the absent record.
+        super::record_sig::lower_return(&mut ctx, r, None)?;
     }
     if !ctx.block().is_terminated() && ctx.sig_return == Some(super::FactsRep::I32) {
         // P2: the facts prove an I32 entry never completes normally.
@@ -2190,20 +2215,20 @@ pub(super) fn compile_function(
         && std::env::var("PERRY_SPEC_INLINE").as_deref() != Ok("0")
     {
         let callable_worker = llmod.callable_worker;
-        if let Some(lowered) = llmod.function_named_mut(&llvm_name) {
-            if !lowered.is_preserve_none() {
-                lowered.frame_gated_preinline = true;
-                if callable_worker {
-                    lowered.defer_self_preinline(f.body.len());
-                } else if super::helpers::guarded_specialization_admits_preinline(
-                    lowered.estimated_ir_bytes(),
-                    f.body.len(),
-                ) {
-                    lowered.pre_statepoint_inline = true;
-                    // Under the physical-site growth bound with the other
-                    // guarded bodies (`preinline_growth`).
-                    lowered.guarded_preinline = true;
-                }
+        if let Some(lowered) = llmod.function_named_mut(&llvm_name)
+            && !lowered.is_preserve_none()
+        {
+            lowered.frame_gated_preinline = true;
+            if callable_worker {
+                lowered.defer_self_preinline(f.body.len());
+            } else if super::helpers::guarded_specialization_admits_preinline(
+                lowered.estimated_ir_bytes(),
+                f.body.len(),
+            ) {
+                lowered.pre_statepoint_inline = true;
+                // Under the physical-site growth bound with the other
+                // guarded bodies (`preinline_growth`).
+                lowered.guarded_preinline = true;
             }
         }
     }
@@ -2232,11 +2257,11 @@ pub(super) fn compile_function(
                     });
                 if admits {
                     for name in [&llvm_name, &public_llvm_name] {
-                        if let Some(lowered) = llmod.function_named_mut(name) {
-                            if !lowered.is_preserve_none() {
-                                lowered.pre_statepoint_inline = true;
-                                lowered.frame_gated_preinline = true;
-                            }
+                        if let Some(lowered) = llmod.function_named_mut(name)
+                            && !lowered.is_preserve_none()
+                        {
+                            lowered.pre_statepoint_inline = true;
+                            lowered.frame_gated_preinline = true;
                         }
                     }
                 }
@@ -2261,161 +2286,10 @@ pub(super) fn compile_function(
     Ok(())
 }
 
-/// P2 (CWN 11-09): a typed function's boxed entry takes the attributes of
-/// the public symbol main emitted (`plan.sig_public`): the guarded
-/// trampoline's (`emit_public_spec_function_trampoline`: an optimization
-/// boundary, admitted to the early inliner by the size of the body it
-/// enters, here `F$sig`), the typed_abi trampoline's (none), or the public
-/// body's (`apply_public_inline_attrs`).
-fn apply_boxed_entry_inline_attrs(
-    llmod: &mut LlModule,
-    f: &Function,
-    public_name: &str,
-    plan: &SpecFnPlan,
-    cross_module: &CrossModuleCtx,
-) {
-    use super::spec_abi::MainPublic;
-    let sig_name = super::spec_abi::spec_entry_name(public_name, plan);
-    let statements = f.body.len();
-    let admit = std::env::var("PERRY_SPEC_INLINE").as_deref() != Ok("0")
-        && !f.is_async
-        && !f.is_generator
-        && !f.was_plain_async;
-    let callable_worker = llmod.callable_worker;
-    let preinline = admit
-        && !callable_worker
-        && llmod
-            .function_estimated_ir_bytes(&sig_name)
-            .is_some_and(|ir_bytes| {
-                super::helpers::guarded_specialization_admits_preinline(ir_bytes, statements)
-            });
-    let Some(entry) = llmod.function_named_mut(public_name) else {
-        return;
-    };
-    match plan.sig_public {
-        MainPublic::GuardedSpec => {
-            entry.no_inline = true;
-            entry.pre_statepoint_inline = preinline;
-            entry.frame_gated_preinline = true;
-            if admit && callable_worker {
-                entry.defer_body_preinline(statements, sig_name);
-            }
-        }
-        MainPublic::TypedTrampoline => {}
-        MainPublic::Body | MainPublic::SpecBody => {
-            apply_public_inline_attrs(entry, f, cross_module)
-        }
-    }
-}
-
-/// The inline attributes of `f`'s public body. Backend-bounding chunks and
-/// split regions never inline (#8595). P2 (CWN 11-09): a typed function's
-/// boxed entry is that public symbol and takes the same attributes.
-///
-/// Small leaf functions (≤ 8 statements) get alwaysinline so LLVM
-/// exposes their operations to the caller's optimizer context — critical
-/// for vectorizing clamp helpers and similar patterns. Excluded:
-/// async/generator functions, AND functions rewritten by the
-/// async-to-generator pre-pass (was_plain_async=true). Inlining the
-/// rewritten wrapper into its caller breaks GC-root coverage of the
-/// step closure's iter capture, hanging async chains (issue #447).
-/// Inline-hot-small (PERRY_INLINE_HOT_SMALL, default ON): bias — do not
-/// force — LLVM toward inlining a *small* function that has a *hot* (in-loop)
-/// call site. `inlinehint` only raises LLVM's inline threshold for this
-/// callee; its `-O3` growth budget still refuses cold/oversized inlines, so
-/// cold utility functions never bloat the binary (that is the anti-bloat
-/// property, proved by the binary-size gate). We skip `alwaysinline`
-/// functions (the hint would be redundant) and async/generator forms.
-/// Try-containing functions are ordinary inline candidates: invoke-based EH needs no
-/// noinline (#7302).
-pub(super) fn apply_public_inline_attrs(
-    lf: &mut crate::function::LlFunction,
-    f: &Function,
-    cross_module: &CrossModuleCtx,
-) {
-    let entry_outline_chunk = super::entry_outline::is_entry_chunk(f);
-    let split_region = super::split_regions::is_region_function(f);
-    lf.no_inline = entry_outline_chunk || split_region;
-    let plain = !entry_outline_chunk
-        && !split_region
-        && !f.is_async
-        && !f.is_generator
-        && !f.was_plain_async;
-    if plain && f.body.len() <= 8 {
-        lf.force_inline = true;
-    }
-    if plain
-        && !lf.force_inline
-        && inline_hot_small_enabled()
-        && (INLINE_HOT_SMALL_MIN..=inline_hot_small_size_cap()).contains(&f.body.len())
-        && cross_module.hot_loop_callees.contains(&f.id)
-    {
-        lf.inline_hint = true;
-    }
-}
-
-/// A counted body is called with a constant count, which lets the inliner fold
-/// its branches and drop its `Error.stack` frame; the public symbol it replaces
-/// kept the frame. `closed_targets::apply` keeps it a call unless the body is
-/// frame-silent, the rule a size-admitted specialized clone already follows.
-fn keep_counted_frame(lf: &mut crate::function::LlFunction) {
-    lf.frame_gated_inline = true;
-}
-
-/// The public `perry_fn_*` symbol of a this-reading function: every direct
-/// call binds no receiver, so it forwards to the receiver-taking body with
-/// `undefined`.
-fn emit_public_receiverless_forwarder(
-    llmod: &mut LlModule,
-    f: &Function,
-    public_name: &str,
-    receiver_body_name: &str,
-) {
-    let params: Vec<(LlvmType, String)> = f
-        .params
-        .iter()
-        .map(|p| (DOUBLE, format!("%arg{}", p.id)))
-        .collect();
-    let wf = llmod.define_function(public_name, DOUBLE, params.clone());
-    wf.force_inline = true;
-    let _ = wf.create_block("entry");
-    let mut call_args: Vec<(LlvmType, &str)> =
-        vec![(I64, crate::expr::body_call::JS_THIS_UNDEFINED)];
-    call_args.extend(params.iter().map(|(ty, a)| (*ty, a.as_str())));
-    let blk = wf.block_mut(0).unwrap();
-    let value = blk.call(DOUBLE, receiver_body_name, &call_args);
-    blk.ret(DOUBLE, &value);
-}
-
-/// R-ARGC: the public `perry_fn_*` symbol of an argument-counting function.
-/// A caller that only knows the public ABI (another module, a spread call)
-/// passes the argument bundle; the body wants its length. The length read
-/// can collect, so the arguments cross it in rooted slots.
-fn emit_public_bundle_adapter(
-    llmod: &mut LlModule,
-    f: &Function,
-    public_name: &str,
-    counted_body: &str,
-) {
-    let names: Vec<String> = f.params.iter().map(|p| format!("%arg{}", p.id)).collect();
-    let params = names.iter().map(|n| (DOUBLE, n.clone())).collect();
-    let wf = llmod.define_function(public_name, DOUBLE, params);
-    wf.enable_shadow_frame(names.len() as u32);
-    let _ = wf.create_block("entry");
-    let slots: Vec<String> = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| crate::call_entry::bind(wf, i, DOUBLE, name))
-        .collect();
-    let (bundle, declared) = slots.split_last().expect("a counting function has a slot");
-    let blk = wf.block_mut(0).unwrap();
-    let bundle = blk.load(DOUBLE, bundle);
-    let bundle = blk.bitcast_double_to_i64(&bundle);
-    let count = blk.call(I32, "js_array_length", &[(I64, &bundle)]);
-    let count = blk.uitofp(I32, &count, DOUBLE);
-    let mut values: Vec<String> = declared.iter().map(|s| blk.load(DOUBLE, s)).collect();
-    values.push(count);
-    let args: Vec<(LlvmType, &str)> = values.iter().map(|v| (DOUBLE, v.as_str())).collect();
-    let value = blk.call(DOUBLE, counted_body, &args);
-    blk.ret(DOUBLE, &value);
-}
+#[path = "function_entry_adapters.rs"]
+mod entry_adapters;
+pub(super) use entry_adapters::apply_public_inline_attrs;
+use entry_adapters::{
+    apply_boxed_entry_inline_attrs, emit_public_bundle_adapter, emit_public_receiverless_forwarder,
+    keep_counted_frame,
+};

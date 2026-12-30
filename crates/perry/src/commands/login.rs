@@ -11,17 +11,13 @@ use crate::OutputFormat;
 
 #[derive(Args, Debug)]
 pub struct LoginArgs {
-    /// Dashboard server URL
-    #[arg(long, default_value = "https://app.perryts.com")]
+    /// Address of the dashboard
+    #[arg(long, default_value = "https://app.perryts.com", value_name = "URL")]
     pub server: Option<String>,
 }
 
-// #854: deserialized OAuth start response; `ok` is part of the wire shape
-// but the client only consumes `authorize_url`.
-#[allow(dead_code)]
 #[derive(Deserialize)]
 struct StartResponse {
-    ok: bool,
     authorize_url: String,
 }
 
@@ -40,7 +36,7 @@ pub fn run(args: LoginArgs, format: OutputFormat, _use_color: bool) -> Result<()
     let server_url = args.server.as_deref().unwrap_or("https://app.perryts.com");
 
     // Check if already logged in
-    let saved = super::publish::load_config();
+    let saved = super::saved_config::load_config();
     if let Some(ref token) = saved.api_token {
         if let Some(ref username) = saved.github_username {
             if let OutputFormat::Text = format {
@@ -78,7 +74,7 @@ pub fn run(args: LoginArgs, format: OutputFormat, _use_color: bool) -> Result<()
     let client = Client::new();
     let start_resp = client
         .execute(
-            Request::post(&format!("{}/api/cli/start", server_url))
+            Request::post(format!("{}/api/cli/start", server_url))
                 .json_body(serde_json::json!({ "device_code": device_code }).to_string()),
         )
         .context("Failed to connect to dashboard")?;
@@ -113,15 +109,15 @@ pub fn run(args: LoginArgs, format: OutputFormat, _use_color: bool) -> Result<()
         Err(std::io::Error::other("unsupported platform"))
     };
 
-    if open_result.is_err() {
-        if let OutputFormat::Text = format {
-            println!(
-                "  {} Could not open browser. Visit this URL manually:",
-                style("!").yellow()
-            );
-            println!("  {}", style(&authorize_url).underlined());
-            println!();
-        }
+    if open_result.is_err()
+        && let OutputFormat::Text = format
+    {
+        println!(
+            "  {} Could not open browser. Visit this URL manually:",
+            style("!").yellow()
+        );
+        println!("  {}", style(&authorize_url).underlined());
+        println!();
     }
 
     if let OutputFormat::Text = format {
@@ -141,7 +137,7 @@ pub fn run(args: LoginArgs, format: OutputFormat, _use_color: bool) -> Result<()
             bail!("Login timed out. Please try again.");
         }
 
-        let poll_resp = client.execute(Request::get(&format!(
+        let poll_resp = client.execute(Request::get(format!(
             "{}/api/cli/poll?code={}",
             server_url, device_code
         )));
@@ -166,10 +162,10 @@ pub fn run(args: LoginArgs, format: OutputFormat, _use_color: bool) -> Result<()
             let tier = poll.tier.unwrap_or_else(|| "free".to_string());
 
             // Save to config
-            let mut config = super::publish::load_config();
+            let mut config = super::saved_config::load_config();
             config.api_token = Some(api_token);
             config.github_username = Some(github_username.clone());
-            super::publish::save_config(&config).ok();
+            super::saved_config::save_config(&config).ok();
 
             if let OutputFormat::Text = format {
                 println!(" {}", style("done").green());
@@ -187,11 +183,11 @@ pub fn run(args: LoginArgs, format: OutputFormat, _use_color: bool) -> Result<()
         }
 
         // Print a dot to show progress
-        if attempts % 5 == 0 {
-            if let OutputFormat::Text = format {
-                print!(".");
-                std::io::stdout().flush().ok();
-            }
+        if attempts % 5 == 0
+            && let OutputFormat::Text = format
+        {
+            print!(".");
+            std::io::stdout().flush().ok();
         }
     }
 }

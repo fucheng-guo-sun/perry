@@ -18,6 +18,9 @@
 //! consumed in the block that produced them, so there is no raw-pointer
 //! register to root: `call_rooted` has no site here.
 
+use crate::expr::index_get::guarded_array::ArrayReadMode;
+use crate::expr::index_get::runtime_key::CanonicalReadMode;
+use crate::expr::record_value::AccessRecord;
 use anyhow::Result;
 use perry_hir::types::Type as HirType;
 use perry_hir::{BinaryOp, Expr};
@@ -27,7 +30,10 @@ use crate::native_value::{
     BoundsState, BufferAccessMode, LoweredValue, MaterializationReason, NativeRep, SemanticKind,
 };
 use crate::rooting;
-use crate::type_analysis::{is_array_expr, is_numeric_expr, is_string_expr, receiver_class_name};
+use crate::type_analysis::{
+    is_array_expr, is_claimed_string_key, is_numeric_expr, is_string_expr, reads_as_string,
+    receiver_class_name,
+};
 use crate::types::{DOUBLE, I1, I8, I32, I64};
 
 use super::{
@@ -147,8 +153,11 @@ pub(crate) fn numeric_index_has_integer_array_index_proof(ctx: &FnCtx<'_>, index
         Expr::Integer(i) => (0..=i32::MAX as i64).contains(i),
         Expr::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= i32::MAX as f64,
         Expr::Binary {
-            op, left, right, ..
-        } if matches!(op, BinaryOp::BitAnd) => bitand_has_nonnegative_i32_mask(left, right),
+            op: BinaryOp::BitAnd,
+            left,
+            right,
+            ..
+        } => bitand_has_nonnegative_i32_mask(left, right),
         Expr::LocalGet(id) => {
             (ctx.integer_locals.contains(id)
                 || matches!(ctx.local_slot_reps.get(id), Some(super::SlotRep::I32)))
@@ -229,6 +238,16 @@ fn numeric_index_needs_runtime_key(ctx: &FnCtx<'_>, object: &Expr, index: &Expr)
 fn typed_array_index_needs_runtime_key(ctx: &FnCtx<'_>, object: &Expr, index: &Expr) -> bool {
     !numeric_index_has_integer_array_index_proof(ctx, index)
         && !numeric_index_has_loop_array_index_proof(ctx, object, index)
+}
+
+/// The runtime entry of `s[index]` on a string: a key proven a Number names no
+/// method, so its entry never yields a function value.
+pub(crate) fn string_index_entry(ctx: &FnCtx<'_>, index: &Expr) -> &'static str {
+    if crate::type_analysis::is_numeric_expr(ctx, index) {
+        "js_string_index_get_number"
+    } else {
+        "js_string_index_get_boxed"
+    }
 }
 
 fn is_proven_canonical_numeric_string_literal(key: &[u8]) -> bool {
@@ -458,19 +477,18 @@ fn lower_guard_proven_packed_read(
     };
     if let Some((fact, idx_id, offset, needs_bounds_check)) =
         packed_f64_loop_offset_read(ctx, *arr_id, index)
+        && let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned()
     {
-        if let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned() {
-            let arr_box = packed_read_receiver_box(ctx, object, *arr_id, needs_bounds_check)?;
-            let idx_i32 = load_packed_loop_index_i32(ctx, &i32_slot, offset);
-            return Ok(Some(lower_packed_f64_loop_index_get(
-                ctx,
-                *arr_id,
-                &arr_box,
-                &idx_i32,
-                &fact,
-                needs_bounds_check,
-            )));
-        }
+        let arr_box = packed_read_receiver_box(ctx, object, *arr_id, needs_bounds_check)?;
+        let idx_i32 = load_packed_loop_index_i32(ctx, &i32_slot, offset);
+        return Ok(Some(lower_packed_f64_loop_index_get(
+            ctx,
+            *arr_id,
+            &arr_box,
+            &idx_i32,
+            &fact,
+            needs_bounds_check,
+        )));
     }
     Ok(None)
 }
@@ -533,16 +551,15 @@ pub(crate) fn lower_numeric_index_get_for_number_context(
     // static index window at loop entry, so the read needs neither the static
     // layout proof below nor a per-access guard. The fact can only exist for
     // a range-loop-eligible binding (never scalar-replaced or aliased).
-    if let Expr::LocalGet(arr_id) = object.as_ref() {
-        if let Some(fact) =
+    if let Expr::LocalGet(arr_id) = object.as_ref()
+        && let Some(fact) =
             super::masked_window::masked_window_fact_for_index(ctx, *arr_id, index.as_ref())
-        {
-            let arr_box = lower_expr(ctx, object)?;
-            let idx_i32 = lower_expr_as_i32(ctx, index)?;
-            return Ok(Some(super::masked_window::lower_masked_window_index_get(
-                ctx, *arr_id, &arr_box, &idx_i32, &fact,
-            )));
-        }
+    {
+        let arr_box = lower_expr(ctx, object)?;
+        let idx_i32 = lower_expr_as_i32(ctx, index)?;
+        return Ok(Some(super::masked_window::lower_masked_window_index_get(
+            ctx, *arr_id, &arr_box, &idx_i32, &fact,
+        )));
     }
     if !is_array_expr(ctx, object) || !expr_has_numeric_pointer_free_array_layout(ctx, object) {
         return lower_guard_proven_packed_read(ctx, object, index);
@@ -556,13 +573,12 @@ pub(crate) fn lower_numeric_index_get_for_number_context(
     // `const a = [1, 2, 3]; a[0] + 1` produced NaN while a bare `a[0]` (which
     // `lower` serves from the scalar slot) was correct. Leave these locals to
     // `lower`, exactly as the inline-TA path already does.
-    if let Expr::LocalGet(id) = object.as_ref() {
-        if ctx.scalar_replaced_arrays.contains_key(id)
+    if let Expr::LocalGet(id) = object.as_ref()
+        && (ctx.scalar_replaced_arrays.contains_key(id)
             || ctx.array_row_aliases.contains_key(id)
-            || ctx.scalar_replaced.contains_key(id)
-        {
-            return Ok(None);
-        }
+            || ctx.scalar_replaced.contains_key(id))
+    {
+        return Ok(None);
     }
 
     // Repsel Phase 4a.3: guard-free `Ptr<NumArray>` load — supersedes the
@@ -579,19 +595,18 @@ pub(crate) fn lower_numeric_index_get_for_number_context(
     if let Expr::LocalGet(arr_id) = object.as_ref() {
         if let Some((fact, idx_id, offset, needs_bounds_check)) =
             packed_f64_loop_offset_read(ctx, *arr_id, index.as_ref())
+            && let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned()
         {
-            if let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned() {
-                let arr_box = packed_read_receiver_box(ctx, object, *arr_id, needs_bounds_check)?;
-                let idx_i32 = load_packed_loop_index_i32(ctx, &i32_slot, offset);
-                return Ok(Some(lower_packed_f64_loop_index_get(
-                    ctx,
-                    *arr_id,
-                    &arr_box,
-                    &idx_i32,
-                    &fact,
-                    needs_bounds_check,
-                )));
-            }
+            let arr_box = packed_read_receiver_box(ctx, object, *arr_id, needs_bounds_check)?;
+            let idx_i32 = load_packed_loop_index_i32(ctx, &i32_slot, offset);
+            return Ok(Some(lower_packed_f64_loop_index_get(
+                ctx,
+                *arr_id,
+                &arr_box,
+                &idx_i32,
+                &fact,
+                needs_bounds_check,
+            )));
         }
         // The same clone, read at an index that is NOT its counter: an
         // enclosing loop's i32 counter, admitted by
@@ -604,35 +619,36 @@ pub(crate) fn lower_numeric_index_get_for_number_context(
         if let Some(v) = lower_affine_packed_read(ctx, object, *arr_id, index)? {
             return Ok(Some(v));
         }
-        if let Some((fact, idx_id)) = foreign_packed_loop_read(ctx, *arr_id, index.as_ref()) {
-            if let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned() {
-                let arr_box = lower_expr(ctx, object)?;
-                let idx_i32 = ctx.block().load(I32, &i32_slot);
-                return Ok(Some(lower_packed_f64_loop_index_get(
-                    ctx, *arr_id, &arr_box, &idx_i32, &fact, true,
-                )));
-            }
+        if let Some((fact, idx_id)) = foreign_packed_loop_read(ctx, *arr_id, index.as_ref())
+            && let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned()
+        {
+            let arr_box = lower_expr(ctx, object)?;
+            let idx_i32 = ctx.block().load(I32, &i32_slot);
+            return Ok(Some(lower_packed_f64_loop_index_get(
+                ctx, *arr_id, &arr_box, &idx_i32, &fact, true,
+            )));
         }
     }
-    if let (Expr::LocalGet(arr_id), Expr::LocalGet(idx_id)) = (object.as_ref(), index.as_ref()) {
-        if ctx.receiver_descriptors.has_bounded_index(*arr_id, *idx_id) {
-            if let Some(i32_slot) = ctx.i32_counter_slots.get(idx_id).cloned() {
-                let repair_slot = receiver_repair_slot(ctx, object);
-                let arr_box = lower_expr(ctx, object)?;
-                let idx_i32 = ctx.block().load(I32, &i32_slot);
-                return lower_region_validated_array_index_get(
-                    ctx,
-                    *arr_id,
-                    &arr_box,
-                    &idx_i32,
-                    "bidx.num",
-                    true,
-                    true,
-                    repair_slot.as_deref(),
-                )
-                .map(Some);
-            }
-        }
+    if let (Expr::LocalGet(arr_id), Expr::LocalGet(idx_id)) = (object.as_ref(), index.as_ref())
+        && ctx.receiver_descriptors.has_bounded_index(*arr_id, *idx_id)
+        && let Some(i32_slot) = ctx.i32_counter_slots.get(idx_id).cloned()
+    {
+        let repair_slot = receiver_repair_slot(ctx, object);
+        let arr_box = lower_expr(ctx, object)?;
+        let idx_i32 = ctx.block().load(I32, &i32_slot);
+        return lower_region_validated_array_index_get(
+            ctx,
+            *arr_id,
+            &arr_box,
+            &idx_i32,
+            "bidx.num",
+            ArrayReadMode {
+                require_numeric_layout: true,
+                coerce_numeric_fallback: true,
+                receiver_slot: repair_slot.as_deref(),
+            },
+        )
+        .map(Some);
     }
 
     let repair_slot = receiver_repair_slot(ctx, object);
@@ -644,12 +660,14 @@ pub(crate) fn lower_numeric_index_get_for_number_context(
                 &vals[0],
                 &vals[1],
                 index,
-                true,
-                true,
-                false,
-                repair_slot.as_deref(),
-                proven,
-                super::index_key::split_key_fact(ctx, *element_offset),
+                CanonicalReadMode {
+                    require_numeric_layout: true,
+                    coerce_numeric_fallback: true,
+                    preserve_claimed_receiver_fallback: false,
+                    receiver_slot: repair_slot.as_deref(),
+                    proven,
+                    key: super::index_key::split_key_fact(ctx, *element_offset),
+                },
             )
             .map(Some)
         });
@@ -768,7 +786,7 @@ pub(crate) fn lower_unknown_local_index_get_for_number_context(
     let index_is_static_string_or_symbol = matches!(
         index.as_ref(),
         Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_) | Expr::WellKnownSymbol(_)
-    ) || is_string_expr(ctx, index)
+    ) || reads_as_string(ctx, index)
         || super::compare::is_proven_symbol_expr(ctx, index);
     if index_is_static_string_or_symbol {
         return Ok(None);
@@ -1007,25 +1025,21 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 args,
                 ..
             } = index.as_ref()
+                && module == "__perry_runtime"
+                && method == "arrayRecordIndex"
             {
-                if module == "__perry_runtime" && method == "arrayRecordIndex" {
-                    if let Some(value) = crate::array_record_stack::read(ctx, object, &args[0])? {
-                        return Ok(value);
-                    }
-                    let repair_slot = receiver_repair_slot(ctx, object);
-                    return rooting::with_operands_rooted(
-                        ctx,
-                        &[object, &args[0]],
-                        |ctx, values| {
-                            guarded_array::lower_unsigned_array_index_get(
-                                ctx,
-                                &values[0],
-                                &values[1],
-                                repair_slot.as_deref(),
-                            )
-                        },
-                    );
+                if let Some(value) = crate::array_record_stack::read(ctx, object, &args[0])? {
+                    return Ok(value);
                 }
+                let repair_slot = receiver_repair_slot(ctx, object);
+                return rooting::with_operands_rooted(ctx, &[object, &args[0]], |ctx, values| {
+                    guarded_array::lower_unsigned_array_index_get(
+                        ctx,
+                        &values[0],
+                        &values[1],
+                        repair_slot.as_deref(),
+                    )
+                });
             }
             // #10509: must precede every receiver-proof tier below.
             if let Some(v) = crate::try_lower!(
@@ -1043,10 +1057,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 return Ok(value);
             }
             // A declared array keeps its own tier order below.
-            if !is_array_expr(ctx, object) {
-                if let Some(value) = lower_guard_proven_packed_read(ctx, object, index)? {
-                    return Ok(value);
-                }
+            if !is_array_expr(ctx, object)
+                && let Some(value) = lower_guard_proven_packed_read(ctx, object, index)?
+            {
+                return Ok(value);
             }
             if let Some(value) =
                 crate::stmt::stable_packed_loop::try_lower_index_get(ctx, object, index)
@@ -1103,7 +1117,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // real singleton (`js_get_global_this`) when receiver is
             // GlobalGet AND the key is string-typed.
             if matches!(object.as_ref(), Expr::GlobalGet(_))
-                && (matches!(index.as_ref(), Expr::String(_)) || is_string_expr(ctx, index))
+                && is_string_expr(ctx, index)
+                && !is_claimed_string_key(ctx, index)
             {
                 let key_box = lower_expr(ctx, index)?;
                 // A computed key can name `process` / `console` (or read a
@@ -1172,16 +1187,15 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     return Ok(value);
                 }
                 if typed_array_index_needs_runtime_key(ctx, object.as_ref(), index.as_ref()) {
-                    if runtime_key_may_expose_typed_array_backing_buffer(index) {
-                        if let Expr::LocalGet(id) = object.as_ref() {
-                            if ctx.receiver_descriptors.contains_buffer_view(id) {
-                                invalidate_buffer_view_pointer(
-                                    ctx,
-                                    *id,
-                                    MaterializationReason::MutableAlias,
-                                );
-                            }
-                        }
+                    if runtime_key_may_expose_typed_array_backing_buffer(index)
+                        && let Expr::LocalGet(id) = object.as_ref()
+                        && ctx.receiver_descriptors.contains_buffer_view(id)
+                    {
+                        invalidate_buffer_view_pointer(
+                            ctx,
+                            *id,
+                            MaterializationReason::MutableAlias,
+                        );
                     }
                     return rooting::with_operands_rooted(ctx, &[object, index], |ctx, vals| {
                         // An unproven index on a DECLARED typed array takes the guarded inline typed-array arm
@@ -1198,13 +1212,19 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             None,
                             "TypedArrayGet.slow_path",
                             &slow,
-                            Some(BoundsState::Unknown),
-                            None,
-                            Some(BufferAccessMode::DynamicFallback),
-                            Some(buffer_access_materialization_reason(ctx, object)),
-                            false,
-                            false,
-                            vec!["typed_array_fallback=untracked_or_unproven".to_string()],
+                            AccessRecord {
+                                bounds_state: Some(BoundsState::Unknown),
+                                alias_state: None,
+                                access_mode: Some(BufferAccessMode::DynamicFallback),
+                                materialization_reason: Some(buffer_access_materialization_reason(
+                                    ctx, object,
+                                )),
+                                emitted_inbounds: false,
+                                emitted_noalias: false,
+                                notes: vec![
+                                    "typed_array_fallback=untracked_or_unproven".to_string(),
+                                ],
+                            },
                         );
                         attach_buffer_view_pointer_state_for_expr(ctx, object);
                         Ok(result)
@@ -1261,13 +1281,17 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         None,
                         "TypedArrayGet.slow_path",
                         &slow,
-                        Some(BoundsState::Unknown),
-                        None,
-                        Some(BufferAccessMode::DynamicFallback),
-                        Some(buffer_access_materialization_reason(ctx, object)),
-                        false,
-                        false,
-                        vec!["typed_array_fallback=untracked_or_unproven".to_string()],
+                        AccessRecord {
+                            bounds_state: Some(BoundsState::Unknown),
+                            alias_state: None,
+                            access_mode: Some(BufferAccessMode::DynamicFallback),
+                            materialization_reason: Some(buffer_access_materialization_reason(
+                                ctx, object,
+                            )),
+                            emitted_inbounds: false,
+                            emitted_noalias: false,
+                            notes: vec!["typed_array_fallback=untracked_or_unproven".to_string()],
+                        },
                     );
                     attach_buffer_view_pointer_state_for_expr(ctx, object);
                     Ok(result)
@@ -1349,65 +1373,72 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // `[...]` and never escaped, and k is a compile-time index in
             // range. Loads directly from the kth stack alloca — no heap,
             // no runtime call, no bounds check. See `collect_non_escaping_arrays`.
-            if let Expr::LocalGet(id) = object.as_ref() {
-                if let Some(slots) = ctx.scalar_replaced_arrays.get(id).cloned() {
-                    let k = match index.as_ref() {
-                        Expr::Integer(k) if *k >= 0 => Some(*k as usize),
-                        Expr::Number(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 => {
-                            Some(*f as usize)
-                        }
-                        _ => None,
-                    };
-                    if let Some(k) = k {
-                        if k < slots.len() {
-                            let value = ctx.block().load(DOUBLE, &slots[k]);
-                            let raw_f64_element =
-                                crate::type_analysis::scalar_replaced_array_element_is_raw_f64(
-                                    ctx,
-                                    object.as_ref(),
-                                    index.as_ref(),
-                                );
-                            let lowered_js = LoweredValue {
-                                semantic: SemanticKind::JsValue,
-                                rep: NativeRep::JsValue,
-                                llvm_ty: DOUBLE,
-                                value: value.clone(),
-                            };
-                            ctx.record_lowered_value_with_access_mode(
-                                "ScalarArrayIndexGet",
-                                Some(*id),
-                                "scalar_array_element_load",
-                                &lowered_js,
-                                None,
-                                None,
-                                None,
-                                None,
-                                false,
-                                false,
-                                vec![
-                                    format!("index={}", k),
-                                    format!("raw_f64_element={}", raw_f64_element as u8),
-                                ],
-                            );
-                            if raw_f64_element {
-                                let lowered_f64 = LoweredValue::f64(value.clone());
-                                ctx.record_lowered_value_with_access_mode(
-                                    "ScalarArrayIndexGet",
-                                    Some(*id),
-                                    "scalar_array_element_load.raw_f64",
-                                    &lowered_f64,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    false,
-                                    false,
-                                    vec![format!("index={}", k), "raw_f64_element=1".to_string()],
-                                );
-                            }
-                            return Ok(value);
-                        }
+            if let Expr::LocalGet(id) = object.as_ref()
+                && let Some(slots) = ctx.scalar_replaced_arrays.get(id).cloned()
+            {
+                let k = match index.as_ref() {
+                    Expr::Integer(k) if *k >= 0 => Some(*k as usize),
+                    Expr::Number(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 => {
+                        Some(*f as usize)
                     }
+                    _ => None,
+                };
+                if let Some(k) = k
+                    && k < slots.len()
+                {
+                    let value = ctx.block().load(DOUBLE, &slots[k]);
+                    let raw_f64_element =
+                        crate::type_analysis::scalar_replaced_array_element_is_raw_f64(
+                            ctx,
+                            object.as_ref(),
+                            index.as_ref(),
+                        );
+                    let lowered_js = LoweredValue {
+                        semantic: SemanticKind::JsValue,
+                        rep: NativeRep::JsValue,
+                        llvm_ty: DOUBLE,
+                        value: value.clone(),
+                    };
+                    ctx.record_lowered_value_with_access_mode(
+                        "ScalarArrayIndexGet",
+                        Some(*id),
+                        "scalar_array_element_load",
+                        &lowered_js,
+                        AccessRecord {
+                            bounds_state: None,
+                            alias_state: None,
+                            access_mode: None,
+                            materialization_reason: None,
+                            emitted_inbounds: false,
+                            emitted_noalias: false,
+                            notes: vec![
+                                format!("index={}", k),
+                                format!("raw_f64_element={}", raw_f64_element as u8),
+                            ],
+                        },
+                    );
+                    if raw_f64_element {
+                        let lowered_f64 = LoweredValue::f64(value.clone());
+                        ctx.record_lowered_value_with_access_mode(
+                            "ScalarArrayIndexGet",
+                            Some(*id),
+                            "scalar_array_element_load.raw_f64",
+                            &lowered_f64,
+                            AccessRecord {
+                                bounds_state: None,
+                                alias_state: None,
+                                access_mode: None,
+                                materialization_reason: None,
+                                emitted_inbounds: false,
+                                emitted_noalias: false,
+                                notes: vec![
+                                    format!("index={}", k),
+                                    "raw_f64_element=1".to_string(),
+                                ],
+                            },
+                        );
+                    }
+                    return Ok(value);
                 }
             }
 
@@ -1430,13 +1461,15 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // String indexing fast path: `s[i]` returns the char at
             // position i as a single-char string. Handled before the
             // array path so `str[0]` doesn't fall through to a raw
-            // double load.
-            if is_string_expr(ctx, object) {
+            // double load. The entry tests the tag of the receiver, so a claim
+            // is enough.
+            if reads_as_string(ctx, object) {
                 // #7640 section B: the receiver is a HEAP STRING and the index
                 // is unconstrained here — `s[f()]` lowers arbitrary user code
                 // between the two. The group states the decision; when the
                 // index provably cannot collect (a literal, a plain local)
                 // `operand_protection` answers `Reuse` and this emits nothing.
+                let entry = string_index_entry(ctx, index);
                 return rooting::with_operands_rooted(ctx, &[object, index], |ctx, vals| {
                     let (s_box, idx_d) = (vals[0].clone(), vals[1].clone());
                     let blk = ctx.block();
@@ -1452,11 +1485,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     // the characters themselves, so the mask produced a garbage
                     // pointer and `(a + b)[0]` segfaulted on any short
                     // concatenation. The boxed entry point decides by tag.
-                    Ok(blk.call(
-                        DOUBLE,
-                        "js_string_index_get_boxed",
-                        &[(DOUBLE, &s_box), (DOUBLE, &idx_d)],
-                    ))
+                    Ok(blk.call(DOUBLE, entry, &[(DOUBLE, &s_box), (DOUBLE, &idx_d)]))
                 });
             }
             if let Some(value) = crate::try_lower!(
@@ -1471,16 +1500,15 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // the whole static index window — the read is a bare inline load
             // even though the STATIC type is erased (`any` parameter). Must
             // run before the unknown-receiver `js_dyn_index_get` route below.
-            if let Expr::LocalGet(arr_id) = object.as_ref() {
-                if let Some(fact) =
+            if let Expr::LocalGet(arr_id) = object.as_ref()
+                && let Some(fact) =
                     super::masked_window::masked_window_fact_for_index(ctx, *arr_id, index.as_ref())
-                {
-                    let arr_box = lower_expr(ctx, object)?;
-                    let idx_i32 = lower_expr_as_i32(ctx, index)?;
-                    return Ok(super::masked_window::lower_masked_window_index_get(
-                        ctx, *arr_id, &arr_box, &idx_i32, &fact,
-                    ));
-                }
+            {
+                let arr_box = lower_expr(ctx, object)?;
+                let idx_i32 = lower_expr_as_i32(ctx, index)?;
+                return Ok(super::masked_window::lower_masked_window_index_get(
+                    ctx, *arr_id, &arr_box, &idx_i32, &fact,
+                ));
             }
             // Issue #514: when the receiver's static type is genuinely
             // unknown (`Type::Any` / `Type::Unknown`) and the index is
@@ -1516,7 +1544,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     | Expr::WtfString(_)
                     | Expr::SymbolFor(_)
                     | Expr::WellKnownSymbol(_)
-            ) || is_string_expr(ctx, index)
+            ) || reads_as_string(ctx, index)
                 || super::compare::is_proven_symbol_expr(ctx, index);
             // #7854 recovered a receiver's declared array type for a LOCAL
             // (`const names = e.names`), never for the read used directly as a
@@ -1646,12 +1674,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 &vals[0],
                                 &vals[1],
                                 index,
-                                false,
-                                false,
-                                true,
-                                repair_slot.as_deref(),
-                                proven,
-                                super::index_key::split_key_fact(ctx, *element_offset),
+                                CanonicalReadMode {
+                                    require_numeric_layout: false,
+                                    coerce_numeric_fallback: false,
+                                    preserve_claimed_receiver_fallback: true,
+                                    receiver_slot: repair_slot.as_deref(),
+                                    proven,
+                                    key: super::index_key::split_key_fact(ctx, *element_offset),
+                                },
                             )
                         })
                     });
@@ -1682,16 +1712,18 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                         &vals[0],
                                         &key,
                                         index,
-                                        false,
-                                        false,
-                                        false,
-                                        repair_slot.as_deref(),
-                                        proven,
-                                        // The key is already its i32 here
-                                        // (`int32_key::lower`): the split
-                                        // takes it as a native key, so no
-                                        // key-sign fact applies to it.
-                                        None,
+                                        CanonicalReadMode {
+                                            require_numeric_layout: false,
+                                            coerce_numeric_fallback: false,
+                                            preserve_claimed_receiver_fallback: false,
+                                            receiver_slot: repair_slot.as_deref(),
+                                            proven,
+                                            // The key is already its i32 here
+                                            // (`int32_key::lower`): the split
+                                            // takes it as a native key, so no
+                                            // key-sign fact applies to it.
+                                            key: None,
+                                        },
                                     )
                                 })
                             },
@@ -1704,12 +1736,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 &vals[0],
                                 &vals[1],
                                 index,
-                                false,
-                                false,
-                                false,
-                                repair_slot.as_deref(),
-                                proven,
-                                super::index_key::split_key_fact(ctx, *element_offset),
+                                CanonicalReadMode {
+                                    require_numeric_layout: false,
+                                    coerce_numeric_fallback: false,
+                                    preserve_claimed_receiver_fallback: false,
+                                    receiver_slot: repair_slot.as_deref(),
+                                    proven,
+                                    key: super::index_key::split_key_fact(ctx, *element_offset),
+                                },
                             )
                         })
                     });
@@ -1726,31 +1760,29 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 if let Expr::LocalGet(arr_id) = object.as_ref() {
                     if let Some((fact, idx_id, offset, needs_bounds_check)) =
                         packed_f64_loop_offset_read(ctx, *arr_id, index.as_ref())
+                        && let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned()
                     {
-                        if let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned() {
-                            let arr_box =
-                                packed_read_receiver_box(ctx, object, *arr_id, needs_bounds_check)?;
-                            let idx_i32 = load_packed_loop_index_i32(ctx, &i32_slot, offset);
-                            return Ok(lower_packed_f64_loop_index_get(
-                                ctx,
-                                *arr_id,
-                                &arr_box,
-                                &idx_i32,
-                                &fact,
-                                needs_bounds_check,
-                            ));
-                        }
+                        let arr_box =
+                            packed_read_receiver_box(ctx, object, *arr_id, needs_bounds_check)?;
+                        let idx_i32 = load_packed_loop_index_i32(ctx, &i32_slot, offset);
+                        return Ok(lower_packed_f64_loop_index_get(
+                            ctx,
+                            *arr_id,
+                            &arr_box,
+                            &idx_i32,
+                            &fact,
+                            needs_bounds_check,
+                        ));
                     }
                     if let Some((fact, idx_id)) =
                         foreign_packed_loop_read(ctx, *arr_id, index.as_ref())
+                        && let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned()
                     {
-                        if let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned() {
-                            let arr_box = lower_expr(ctx, object)?;
-                            let idx_i32 = ctx.block().load(I32, &i32_slot);
-                            return Ok(lower_packed_f64_loop_index_get(
-                                ctx, *arr_id, &arr_box, &idx_i32, &fact, true,
-                            ));
-                        }
+                        let arr_box = lower_expr(ctx, object)?;
+                        let idx_i32 = ctx.block().load(I32, &i32_slot);
+                        return Ok(lower_packed_f64_loop_index_get(
+                            ctx, *arr_id, &arr_box, &idx_i32, &fact, true,
+                        ));
                     }
                     if let Some(v) = lower_affine_packed_read(ctx, object, *arr_id, index)? {
                         return Ok(v);
@@ -1769,27 +1801,27 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 }
                 if let (Expr::LocalGet(arr_id), Expr::LocalGet(idx_id)) =
                     (object.as_ref(), index.as_ref())
+                    && ctx.receiver_descriptors.has_bounded_index(*arr_id, *idx_id)
+                    && let Some(i32_slot) = ctx.i32_counter_slots.get(idx_id).cloned()
                 {
-                    if ctx.receiver_descriptors.has_bounded_index(*arr_id, *idx_id) {
-                        if let Some(i32_slot) = ctx.i32_counter_slots.get(idx_id).cloned() {
-                            let repair_slot = receiver_repair_slot(ctx, object);
-                            let arr_box = lower_expr(ctx, object)?;
-                            let idx_i32 = ctx.block().load(I32, &i32_slot);
-                            if require_numeric_layout {
-                                return lower_region_validated_array_index_get(
-                                    ctx,
-                                    *arr_id,
-                                    &arr_box,
-                                    &idx_i32,
-                                    "bidx.num",
-                                    true,
-                                    false,
-                                    repair_slot.as_deref(),
-                                );
-                            }
-                            return lower_bounded_array_index_get(ctx, *arr_id, &arr_box, &idx_i32);
-                        }
+                    let repair_slot = receiver_repair_slot(ctx, object);
+                    let arr_box = lower_expr(ctx, object)?;
+                    let idx_i32 = ctx.block().load(I32, &i32_slot);
+                    if require_numeric_layout {
+                        return lower_region_validated_array_index_get(
+                            ctx,
+                            *arr_id,
+                            &arr_box,
+                            &idx_i32,
+                            "bidx.num",
+                            ArrayReadMode {
+                                require_numeric_layout: true,
+                                coerce_numeric_fallback: false,
+                                receiver_slot: repair_slot.as_deref(),
+                            },
+                        );
                     }
+                    return lower_bounded_array_index_get(ctx, *arr_id, &arr_box, &idx_i32);
                 }
 
                 let repair_slot = receiver_repair_slot(ctx, object);
@@ -1877,7 +1909,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     handle_read,
                 ));
             }
-            if is_string_expr(ctx, index) {
+            if reads_as_string(ctx, index) {
+                let claimed_key = is_claimed_string_key(ctx, index);
                 // Dynamic string key: pass the key VALUE. It may be an SSO
                 // value (e.g. from JSON.parse, .slice, or any
                 // short-string-producing op); the by-key entry's generic
@@ -1931,7 +1964,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     // (`perry_probe_get_keyed`, a GC leaf); only a decline
                     // takes the complete keyed read.
                     Ok(symbol_ic::emit_keyed_probe(ctx, obj_box, key_box, |ctx| {
-                        symbol_ic::keyed_slow(ctx, obj_box, key_box, &site_id, false)
+                        symbol_ic::keyed_slow(ctx, obj_box, key_box, &site_id, claimed_key)
                     }))
                 });
             }
@@ -2129,14 +2162,14 @@ pub(crate) fn lower_record_index(
 pub(crate) fn lower_record_next(
     ctx: &mut FnCtx<'_>,
     array: &str,
-    index: &str,
+    index: (u32, &str),
     protocol: &str,
-    record: &str,
-    index_slot: &str,
-    value_slot: &str,
+    record: &crate::array_record_stack::Record,
 ) -> Result<(String, String)> {
-    guarded_array::lower_record_next(ctx, array, index, protocol, record, index_slot, value_slot)
+    guarded_array::lower_record_next(ctx, array, index, protocol, record)
 }
+
+pub(crate) use guarded_array::{lower_live_element, lower_live_index};
 
 /// The receiver box a packed fast read consumes: only its foreign-index
 /// bounds check and a clone with no hoisted handle read it

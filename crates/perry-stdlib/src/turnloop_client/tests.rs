@@ -25,16 +25,18 @@ fn ids_are_disjoint_from_the_binding_bands() {
         super::ID_BASE > common_end,
         "the HTTP client band must start above the handle registries' shared range"
     );
-    assert!(
-        super::ID_CEILING < (1i64 << 56),
-        "an id must fit turnloop_net's 56-bit token field"
-    );
-    assert!(super::SUBSYSTEM != 0, "slot 0 belongs to perry-ext-net");
-    assert!(
-        (super::SUBSYSTEM as usize) < perry_runtime::turnloop_net::MAX_SUBSYSTEMS,
-        "register_sink refuses an out-of-range slot, and a binding that picked \
-         one would look like a socket that never produces events"
-    );
+    const {
+        assert!(
+            super::ID_CEILING < (1i64 << 56),
+            "an id must fit turnloop_net's 56-bit token field"
+        );
+        assert!(super::SUBSYSTEM != 0, "slot 0 belongs to perry-ext-net");
+        assert!(
+            (super::SUBSYSTEM as usize) < perry_runtime::turnloop_net::MAX_SUBSYSTEMS,
+            "register_sink refuses an out-of-range slot, and a binding that picked \
+             one would look like a socket that never produces events"
+        );
+    }
 }
 
 /// A complete, correctly framed response must reach `Event::End` — and it takes
@@ -127,16 +129,25 @@ fn start_get() -> tlc::Http1Connection {
 /// and reqwest both put on the wire.
 #[test]
 fn body_framing_matches_the_shape_both_engines_send() {
-    let empty_get = exchange::body_length_for_test("GET", 0);
+    let empty_get = exchange::body_length_for_test("GET", 0, false);
     assert!(matches!(empty_get, http1::BodyLength::Empty));
-    let empty_post = exchange::body_length_for_test("POST", 0);
+    let empty_post = exchange::body_length_for_test("POST", 0, false);
     assert!(matches!(empty_post, http1::BodyLength::Known(0)));
-    let sized = exchange::body_length_for_test("POST", 7);
+    let sized = exchange::body_length_for_test("POST", 7, false);
     assert!(matches!(sized, http1::BodyLength::Known(7)));
     // A bodyless DELETE sends no content-length, the same as a GET.
     assert!(matches!(
-        exchange::body_length_for_test("DELETE", 0),
+        exchange::body_length_for_test("DELETE", 0, false),
         http1::BodyLength::Empty
+    ));
+    // A declared 0 is no length for a method without a payload.
+    assert!(matches!(
+        exchange::body_length_for_test("DELETE", 7, true),
+        http1::BodyLength::Chunked
+    ));
+    assert!(matches!(
+        exchange::body_length_for_test("POST", 7, true),
+        http1::BodyLength::Known(7)
     ));
 
     // And the encoder really writes what that implies.

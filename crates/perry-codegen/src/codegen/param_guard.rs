@@ -697,10 +697,8 @@ fn descriptor_for_type_with_walk_bound(
         .iter_mut()
         .zip(visit_tracking_bits(&builder.nodes, root))
     {
-        if tracked {
-            if let Some(op) = body.first_mut() {
-                *op |= OP_TRACK_VISIT;
-            }
+        if tracked && let Some(op) = body.first_mut() {
+            *op |= OP_TRACK_VISIT;
         }
     }
     let node_count: u32 = bodies.len().try_into().ok()?;
@@ -733,6 +731,14 @@ fn descriptor_for_type(
         .map(|(descriptor, _)| descriptor)
 }
 
+/// The declarations a parameter type may name.
+pub(crate) struct DeclaredTypes<'a> {
+    pub(crate) type_aliases: &'a crate::TypeAliases,
+    pub(crate) interfaces: &'a HashMap<String, perry_hir::Interface>,
+    pub(crate) classes: &'a HashMap<String, &'a perry_hir::Class>,
+    pub(crate) class_ids: &'a HashMap<String, u32>,
+}
+
 pub(crate) fn declaration_guards(
     function_id: u32,
     module_prefix: &str,
@@ -743,10 +749,12 @@ pub(crate) fn declaration_guards(
     // parameter that cannot keep a descriptor proof can still be passed in a
     // raw slot.
     guard_blocked: &[bool],
-    type_aliases: &crate::TypeAliases,
-    interfaces: &HashMap<String, perry_hir::Interface>,
-    classes: &HashMap<String, &perry_hir::Class>,
-    class_ids: &HashMap<String, u32>,
+    DeclaredTypes {
+        type_aliases,
+        interfaces,
+        classes,
+        class_ids,
+    }: DeclaredTypes<'_>,
 ) -> Vec<Option<SpecParamGuard>> {
     params
         .iter()
@@ -1418,10 +1426,12 @@ mod tests {
             &params,
             &[false],
             &[false],
-            aliases,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
+            DeclaredTypes {
+                type_aliases: aliases,
+                interfaces: &HashMap::new(),
+                classes: &HashMap::new(),
+                class_ids: &HashMap::new(),
+            },
         )
         .into_iter()
         .next()
@@ -1611,7 +1621,7 @@ mod tests {
             "recursive graph unexpectedly expanded"
         );
         assert!(
-            descriptor.iter().any(|byte| *byte == 14),
+            descriptor.contains(&14),
             "recursive aliases must close with a finite graph edge"
         );
     }
@@ -1990,7 +2000,7 @@ mod tests {
             &HashMap::new(),
         )
         .unwrap();
-        assert!(descriptor.iter().any(|byte| *byte == 15));
+        assert!(descriptor.contains(&15));
 
         let descriptor = descriptor_for_type(
             &Type::Generic {
@@ -2003,6 +2013,6 @@ mod tests {
             &HashMap::new(),
         )
         .unwrap();
-        assert!(descriptor.iter().any(|byte| *byte == 16));
+        assert!(descriptor.contains(&16));
     }
 }

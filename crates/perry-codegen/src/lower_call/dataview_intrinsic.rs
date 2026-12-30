@@ -79,10 +79,9 @@ pub(crate) const DATA_VIEW_BRAND: u8 = crate::runtime_abi::GC_TYPE_BUFFER_DATA_V
 fn classify_data_view_accessor(method: &str) -> Option<(bool, i32)> {
     let (is_set, suffix) = if let Some(s) = method.strip_prefix("get") {
         (false, s)
-    } else if let Some(s) = method.strip_prefix("set") {
-        (true, s)
     } else {
-        return None;
+        let s = method.strip_prefix("set")?;
+        (true, s)
     };
     let kind_code = match suffix {
         "Int8" => 0,
@@ -120,12 +119,7 @@ fn inline_width(kind_code: i32) -> Option<u32> {
 /// runtime entry.
 fn bigint_inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_DV_BIGINT").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_DV_BIGINT"))
 }
 
 fn lane_type(width: u32) -> crate::types::LlvmType {
@@ -161,12 +155,7 @@ enum Admission {
 /// without the lane note and without the ToInt32 operand leaf.
 pub(crate) fn lane_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_DV_LANE").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_DV_LANE"))
 }
 
 /// R-DV-LANE: `e` is `dv.getInt8/Uint8/Int16/Uint16/Int32/Uint32(..)` at a
@@ -317,7 +306,7 @@ pub(super) fn try_emit_data_view_accessor(
     let mut nullish_test = |ctx: &mut FnCtx<'_>, recv: &str| {
         emit_nullish_receiver_throw(ctx, recv, is_set, kind_code, args.len(), call_byte_offset);
     };
-    let check: Option<&mut dyn FnMut(&mut FnCtx<'_>, &str)> = if receiver_first {
+    let check: crate::lower_call::OperandCheck<'_> = if receiver_first {
         Some(&mut nullish_test)
     } else {
         None
@@ -339,13 +328,15 @@ pub(super) fn try_emit_data_view_accessor(
                 proof.as_ref(),
                 &recv,
                 &lowered,
-                is_set,
-                kind_code,
-                width,
-                admission,
-                little,
-                args.len(),
-                call_byte_offset,
+                DataViewOp {
+                    is_set,
+                    kind_code,
+                    width,
+                    admission,
+                    little,
+                    argc: args.len(),
+                    call_byte_offset,
+                },
             )
         }
         None => emit_direct_call(
@@ -509,15 +500,8 @@ fn emit_direct_call(
     }
 }
 
-/// Steps 1 to 5 of the module docs, the access, and the runtime entry on
-/// every miss. `little`: the static byte order, or `None` to test the
-/// operand at run time.
-#[allow(clippy::too_many_arguments)]
-fn emit_inline(
-    ctx: &mut FnCtx<'_>,
-    proof: Option<&crate::collectors::ByteViewParamAccess>,
-    recv: &str,
-    lowered: &[String],
+/// The DataView method that is called.
+struct DataViewOp {
     is_set: bool,
     kind_code: i32,
     width: u32,
@@ -525,6 +509,25 @@ fn emit_inline(
     little: Option<bool>,
     argc: usize,
     call_byte_offset: u32,
+}
+
+/// Steps 1 to 5 of the module docs, the access, and the runtime entry on
+/// every miss. `little`: the static byte order, or `None` to test the
+/// operand at run time.
+fn emit_inline(
+    ctx: &mut FnCtx<'_>,
+    proof: Option<&crate::collectors::ByteViewParamAccess>,
+    recv: &str,
+    lowered: &[String],
+    DataViewOp {
+        is_set,
+        kind_code,
+        width,
+        admission,
+        little,
+        argc,
+        call_byte_offset,
+    }: DataViewOp,
 ) -> String {
     // An integer read at a facts-proven site merges its lane as an i32 and
     // converts once after the merge (`int_merge` below).

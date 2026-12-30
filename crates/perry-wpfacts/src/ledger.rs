@@ -23,7 +23,7 @@ pub(crate) enum Unknown {
     /// The receiver of a function unknown code calls.
     EscapedThis,
     /// The result of (or a value handed back by) an unknown callee.
-    UnknownCalleeEscape,
+    CalleeEscape,
     /// ⊤ stored into an intrinsic prototype or builtin function value: every
     /// builtin method read through it is unknown.
     IntrinsicPrototypeTopStore,
@@ -47,7 +47,7 @@ pub(crate) enum Unknown {
     /// A function value without a known body.
     FunctionWithoutIdentity,
     /// An installed accessor whose callable body is unknown.
-    UnknownAccessorFunction,
+    AccessorFunction,
     /// Host input: native modules, process, host globals.
     ExternalInput,
     /// A reflective operation took the object (defineProperty, delete,
@@ -103,7 +103,7 @@ impl Unknown {
             UnitEdgeValue => "unit-edge-value",
             EscapedParameter => "escaped-parameter",
             EscapedThis => "escaped-this",
-            UnknownCalleeEscape => "unknown-callee-escape",
+            CalleeEscape => "unknown-callee-escape",
             IntrinsicPrototypeTopStore => "intrinsic-prototype-top-store",
             IntrinsicPrototypeWrite => "intrinsic-prototype-write",
             HostMemberOpen => "host-member-open",
@@ -112,7 +112,7 @@ impl Unknown {
             EscapedObjectField => "escaped-object-field",
             ModuleNamespace => "module-namespace",
             FunctionWithoutIdentity => "function-without-identity",
-            UnknownAccessorFunction => "unknown-accessor-function",
+            AccessorFunction => "unknown-accessor-function",
             ExternalInput => "external-input",
             ReflectiveOperation => "reflective-operation",
             DynamicCode => "dynamic-code",
@@ -178,6 +178,7 @@ pub(crate) fn route(why: &str) -> Option<Route> {
             || starts("native prototype may be written")
             || starts("keys of a replaced Object member")
             || starts("E21 native parent")
+            || starts("argument of written constructor ")
         {
             Route::Intrinsic
         } else if starts("dynamic import specifier")
@@ -245,6 +246,15 @@ pub(crate) fn route(why: &str) -> Option<Route> {
             || w.strip_prefix("argument of ").is_some_and(|r| r.contains('.') && !r.contains(' '))
             || starts("argument of unmodeled runtime entry")
             || starts("argument of runtime glue")
+            // A built-in that no description covers, called or with a method
+            // the model does not name (`unknown_method`).
+            || starts("call of builtin ")
+            || starts("computed method of ")
+            || starts("argument of a computed method of ")
+            || starts("argument of an unnamed method of ")
+            || starts("registered native handle method")
+            || starts("spread stream write arguments")
+            || starts("spread timer arguments")
             // A host stream's method (`process.stdout.write`, its TTY
             // layout's own and chain methods): beside foreign code or not.
             || starts("argument of host ")
@@ -317,9 +327,14 @@ pub(crate) fn head(what: &str) -> Option<Head> {
     Some(
         if what == "param of escaped function"
             || what.starts_with("constructor args from")
-            // Unknown code calls a once wrapper with arguments of its own
-            // (rule EE-ONCE): the cause is the escape reason.
-            || what == "once wrapper args from unknown code"
+            // Unknown code calls a native function it holds with arguments
+            // of its own (a once wrapper, rule EE-ONCE; a function that runs
+            // the callbacks of a runtime pool, rule HELD-POOL): the cause is
+            // the escape reason.
+            || what == "native function args from unknown code"
+            // The same code fills an internal slot a callback is handed
+            // (rule CHAN: a stream's cancel reason).
+            || what == "handed to a callback by unknown code holding its object"
             || what == "argument of another unit's method"
             // Unknown code that holds a Proxy calls its traps with operands
             // of its own (`solve/proxy.rs`): the cause is the escape reason.
@@ -362,7 +377,7 @@ fn composite(origin: &str) -> Option<Unknown> {
         (Route::Unknown, Head::Param) => EscapedParameter,
         (Route::Unknown, Head::This) => EscapedThis,
         (Route::Unknown, Head::Field) => EscapedObjectField,
-        (Route::Unknown, Head::Result) => UnknownCalleeEscape,
+        (Route::Unknown, Head::Result) => CalleeEscape,
     })
 }
 
@@ -409,11 +424,11 @@ pub(crate) fn classify(origin: &str) -> Option<Unknown> {
         {
             ModuleNamespace
         } else if starts("accessor of unknown function value") {
-            UnknownAccessorFunction
+            AccessorFunction
         } else if starts("unregistered function id") || starts("unresolved class value") {
             FunctionWithoutIdentity
         } else if starts("result of an unknown function") {
-            UnknownCalleeEscape
+            CalleeEscape
         } else if starts("`new` of an opaque builtin")
             || starts("result of an opaque builtin")
             // `ret_undescribed`: a builtin method the model gives no result.
@@ -483,7 +498,6 @@ pub(crate) fn classify(origin: &str) -> Option<Unknown> {
             || starts("unresolved `extends`")
             || starts("iteratorNextMethod")
             || starts("iteratorRestAppend")
-            || starts("collectionWalk")
             || starts("cjsRequireEdge")
             || starts("unknown result alternative")
             || starts("value a finally capability is resolved with")
@@ -496,7 +510,7 @@ pub(crate) fn classify(origin: &str) -> Option<Unknown> {
             // result`, `argument of native ...`).
             return route(origin).map(|r| match r {
                 Route::Unit => UnitEdgeValue,
-                Route::Unknown => UnknownCalleeEscape,
+                Route::Unknown => CalleeEscape,
                 Route::Intrinsic => IntrinsicPrototypeTopStore,
                 Route::Builtin => OpaqueBuiltin,
                 Route::Dynamic => DynamicCode,
@@ -585,6 +599,7 @@ pub(crate) fn verdict_cause(v: &crate::Verdict) -> Option<Result<Unknown, String
     } else if starts("key not a definite")
         || starts("method not found on the chain")
         || starts("the key may be read before its store has run")
+        || starts("the accessor may not be defined yet")
         // The chain or the primitive's family holds the key
         // (`own_data_or_absent_why`, `family_absent_why`, `accessor_one`,
         // `known_object_store`), or a private name is stored.
@@ -765,13 +780,16 @@ fn span(e: &Expr) -> (u32, u32) {
     }
 }
 
+/// Address, module, kind, span, callee position.
+type HirSite<'a> = (usize, &'a str, &'static str, (u32, u32), bool);
+
 /// The completeness census of one analysis mode (`<census>` unit): every
 /// HIR site of `modules` (the HIR the analyses walked), compared with the
 /// sites the analyses recorded (`recorded`, expression addresses). Each
 /// site no analysis recorded gets a `site` line with its reason, and each
 /// kind a `completeness` line: `hir` = `recorded` + `recordedThroughCopy`
 /// + `calleeOfCall` + `unrecorded`; `recordedNotInHir` (a recorded site
-/// with a source span that pairs with no HIR site) must be 0.
+///   with a source span that pairs with no HIR site) must be 0.
 pub(crate) fn census(
     modules: &[(&str, &Module)],
     sites: &[(usize, String, &'static str, u32)],
@@ -779,16 +797,16 @@ pub(crate) fn census(
     use crate::diagnostics::quote;
     let recorded: FxHashSet<usize> = sites.iter().map(|s| s.0).collect();
     // Every HIR site: address, module, kind, span, callee position.
-    let mut hir: Vec<(usize, &str, &'static str, (u32, u32), bool)> = Vec::new();
+    let mut hir: Vec<HirSite<'_>> = Vec::new();
     let mut seen: FxHashSet<usize> = FxHashSet::default();
     for (path, m) in modules {
         // Member reads in callee position belong to their call's record.
         let mut callees: FxHashSet<usize> = FxHashSet::default();
         perry_hir::tdz_check::for_each_module_expr(m, &mut |e| {
-            if let Expr::Call { callee, .. } | Expr::CallSpread { callee, .. } = e {
-                if matches!(**callee, Expr::PropertyGet { .. } | Expr::IndexGet { .. }) {
-                    callees.insert(&**callee as *const Expr as usize);
-                }
+            if let Expr::Call { callee, .. } | Expr::CallSpread { callee, .. } = e
+                && matches!(**callee, Expr::PropertyGet { .. } | Expr::IndexGet { .. })
+            {
+                callees.insert(&**callee as *const Expr as usize);
             }
         });
         perry_hir::tdz_check::for_each_module_expr(m, &mut |e| {

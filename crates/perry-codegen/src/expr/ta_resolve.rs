@@ -91,10 +91,7 @@ fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !cfg!(feature = "native-frontend-host")
-            && !matches!(
-                std::env::var("PERRY_TA_RESOLVE").as_deref(),
-                Ok("0") | Ok("off") | Ok("false")
-            )
+            && perry_hir::fact_flags::switch_on("PERRY_TA_RESOLVE")
     })
 }
 
@@ -255,7 +252,9 @@ fn give_back(block: &mut LlBlock, r: &Resolved) {
             let label = matches!(block.insts().get(at + 1),
                 Some(LlInst::Raw(next)) if next.trim_end().ends_with(':'));
             let behind = at + 1 + usize::from(label);
-            block.emit_before(behind, |b| b.keep_byte_owners(&[r.home.clone()]));
+            block.emit_before(behind, |b| {
+                b.keep_byte_owners(std::slice::from_ref(&r.home))
+            });
         }
         if code().any(|t| words(t).any(|w| w == r.data_slot)) {
             block.emit_before(at, |b| r.compute(b));

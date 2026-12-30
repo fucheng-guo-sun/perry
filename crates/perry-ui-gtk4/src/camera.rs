@@ -11,7 +11,7 @@ use std::sync::mpsc;
 
 thread_local! {
     static CAMERA_VIEWS: Mutex<HashMap<i64, CameraViewData>> = Mutex::new(HashMap::new());
-    static GST_INITIALIZED: RefCell<bool> = RefCell::new(false);
+    static GST_INITIALIZED: RefCell<bool> = const { RefCell::new(false) };
 }
 
 fn ensure_gst_init() -> Result<(), String> {
@@ -41,7 +41,6 @@ struct FrameData {
     width: i32,
     height: i32,
     format: String,
-    stride: i32,
 }
 
 pub fn create() -> i64 {
@@ -206,10 +205,12 @@ fn schedule_frame_processing(handle: i64) {
                 // outlives this tick and is valid for the whole deferred call.
                 if let Some(callback) = &view.frame_callback {
                     let last_frame = view.last_frame.borrow();
-                    if let Some((data, w, h)) = last_frame.as_ref() {
-                        if *w > 0 && *h > 0 && !data.is_empty() {
-                            pending_callback = Some((callback.clone(), data.clone(), *w, *h));
-                        }
+                    if let Some((data, w, h)) = last_frame.as_ref()
+                        && *w > 0
+                        && *h > 0
+                        && !data.is_empty()
+                    {
+                        pending_callback = Some((callback.clone(), data.clone(), *w, *h));
                     }
                 }
             }
@@ -240,13 +241,13 @@ fn yuy2_to_rgb(data: &[u8], width: usize, _height: usize) -> Vec<u8> {
         let y2 = data[i + 2] as f64;
         let v = data[i + 3] as f64 - 128.0;
 
-        let r1 = (y1 + 1.402 * v).max(0.0).min(255.0) as u8;
-        let g1 = (y1 - 0.344 * u - 0.714 * v).max(0.0).min(255.0) as u8;
-        let b1 = (y1 + 1.772 * u).max(0.0).min(255.0) as u8;
+        let r1 = (y1 + 1.402 * v).clamp(0.0, 255.0) as u8;
+        let g1 = (y1 - 0.344 * u - 0.714 * v).clamp(0.0, 255.0) as u8;
+        let b1 = (y1 + 1.772 * u).clamp(0.0, 255.0) as u8;
 
-        let r2 = (y2 + 1.402 * v).max(0.0).min(255.0) as u8;
-        let g2 = (y2 - 0.344 * u - 0.714 * v).max(0.0).min(255.0) as u8;
-        let b2 = (y2 + 1.772 * u).max(0.0).min(255.0) as u8;
+        let r2 = (y2 + 1.402 * v).clamp(0.0, 255.0) as u8;
+        let g2 = (y2 - 0.344 * u - 0.714 * v).clamp(0.0, 255.0) as u8;
+        let b2 = (y2 + 1.772 * u).clamp(0.0, 255.0) as u8;
 
         rgb.push(r1);
         rgb.push(g1);
@@ -336,9 +337,9 @@ fn nv12_to_rgb(data: &[u8], width: usize, height: usize) -> Vec<u8> {
             let u = uv_plane[uv_idx] as f64 - 128.0;
             let v = uv_plane[uv_idx + 1] as f64 - 128.0;
 
-            let r = (y_val + 1.402 * v).max(0.0).min(255.0) as u8;
-            let g = (y_val - 0.344 * u - 0.714 * v).max(0.0).min(255.0) as u8;
-            let b = (y_val + 1.772 * u).max(0.0).min(255.0) as u8;
+            let r = (y_val + 1.402 * v).clamp(0.0, 255.0) as u8;
+            let g = (y_val - 0.344 * u - 0.714 * v).clamp(0.0, 255.0) as u8;
+            let b = (y_val + 1.772 * u).clamp(0.0, 255.0) as u8;
 
             rgb.push(r);
             rgb.push(g);
@@ -368,9 +369,9 @@ fn i420_to_rgb(data: &[u8], width: usize, height: usize) -> Vec<u8> {
             let u = u_plane[(y / 2) * (width / 2) + (x / 2)] as f64 - 128.0;
             let v = v_plane[(y / 2) * (width / 2) + (x / 2)] as f64 - 128.0;
 
-            let r = (y_val + 1.402 * v).max(0.0).min(255.0) as u8;
-            let g = (y_val - 0.344 * u - 0.714 * v).max(0.0).min(255.0) as u8;
-            let b = (y_val + 1.772 * u).max(0.0).min(255.0) as u8;
+            let r = (y_val + 1.402 * v).clamp(0.0, 255.0) as u8;
+            let g = (y_val - 0.344 * u - 0.714 * v).clamp(0.0, 255.0) as u8;
+            let b = (y_val + 1.772 * u).clamp(0.0, 255.0) as u8;
 
             rgb.push(r);
             rgb.push(g);
@@ -407,7 +408,7 @@ fn create_pipeline(
     appsink.set_property("sync", false);
 
     pipeline
-        .add_many(&[&src, &videoconvert, &appsink])
+        .add_many([&src, &videoconvert, &appsink])
         .map_err(|e| format!("Failed to add elements to pipeline: {:?}", e))?;
 
     src.link(&videoconvert)
@@ -436,7 +437,6 @@ fn create_pipeline(
                     .get::<&str>("format")
                     .unwrap_or("UNKNOWN")
                     .to_string();
-                let stride = structure.get::<i32>("stride").unwrap_or(width * 3);
 
                 let map = buffer
                     .map_readable()
@@ -448,7 +448,6 @@ fn create_pipeline(
                     width,
                     height,
                     format,
-                    stride,
                 });
 
                 Ok(gstreamer::FlowSuccess::Ok)
@@ -469,10 +468,10 @@ fn camera_device_exists() -> bool {
 
     if let Ok(entries) = fs::read_dir(dev_dir) {
         for entry in entries.flatten() {
-            if let Some(file_name) = entry.file_name().to_str() {
-                if file_name.starts_with("video") {
-                    return true;
-                }
+            if let Some(file_name) = entry.file_name().to_str()
+                && file_name.starts_with("video")
+            {
+                return true;
             }
         }
     }
@@ -518,19 +517,20 @@ pub fn sample_color(x: f64, y: f64) -> f64 {
     CAMERA_VIEWS.with(|c| {
         let views = c.lock().unwrap();
         for view in views.values() {
-            if view.is_running.load(Ordering::Relaxed) && !view.is_frozen.load(Ordering::Relaxed) {
-                if let Some((data, width, height)) = view.last_frame.borrow().as_ref() {
-                    let px = (x * *width as f64) as usize;
-                    let py = (y * *height as f64) as usize;
+            if view.is_running.load(Ordering::Relaxed)
+                && !view.is_frozen.load(Ordering::Relaxed)
+                && let Some((data, width, height)) = view.last_frame.borrow().as_ref()
+            {
+                let px = (x * *width as f64) as usize;
+                let py = (y * *height as f64) as usize;
 
-                    if px < *width && py < *height {
-                        let idx = (py * *width + px) * 3;
-                        if idx + 2 < data.len() {
-                            let r = data[idx] as f64;
-                            let g = data[idx + 1] as f64;
-                            let b = data[idx + 2] as f64;
-                            return r * 65536.0 + g * 256.0 + b;
-                        }
+                if px < *width && py < *height {
+                    let idx = (py * *width + px) * 3;
+                    if idx + 2 < data.len() {
+                        let r = data[idx] as f64;
+                        let g = data[idx + 1] as f64;
+                        let b = data[idx + 2] as f64;
+                        return r * 65536.0 + g * 256.0 + b;
                     }
                 }
             }

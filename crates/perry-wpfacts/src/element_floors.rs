@@ -30,14 +30,14 @@ fn copy_floor(g: &Gen<'_>, recv: NodeId, idx: NodeId) -> Option<u32> {
     }
     let mut floor = u32::MAX;
     for t in node.pts.to_sorted() {
-        if !matches!(m.toks[t as usize], TokKind::Obj(..)) || !m.is_arr(t) || m.is_marker(t) {
+        if !matches!(m.toks[t as usize], TokKind::Obj(..)) || !m.is_arr(t) {
             return None;
         }
         let &ln = m.arr_len.get(&t)?;
         if m.elem_in_floor(t, idx) != Some(true) {
             return None;
         }
-        let lo = u32::try_from(m.nodes[ln as usize].range.lo).ok()?;
+        let lo = u32::try_from(m.nodes[ln as usize].range().lo).ok()?;
         floor = floor.min(lo);
     }
     Some(floor)
@@ -86,10 +86,10 @@ pub(crate) fn collect(g: &Gen<'_>, bindings: &mut [ModuleBindings]) {
         };
     }
     for ((mi, offset), floor) in sites {
-        if let (Some(floor), Some(mb)) = (floor, bindings.get_mut(mi as usize)) {
-            if floor > 0 {
-                mb.element_floors.push((offset, floor));
-            }
+        if let (Some(floor), Some(mb)) = (floor, bindings.get_mut(mi as usize))
+            && floor > 0
+        {
+            mb.element_floors.push((offset, floor));
         }
     }
 }

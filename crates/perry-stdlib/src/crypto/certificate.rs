@@ -60,7 +60,7 @@ fn read_der_node(input: &[u8], offset: usize) -> Option<DerNode> {
 
 fn decode_spkac_input(bytes: Vec<u8>) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(&bytes).ok()?.trim();
-    perry_base64::engine::general_purpose::STANDARD
+    perry_codec::base64::engine::general_purpose::STANDARD
         .decode(text.as_bytes())
         .ok()
 }
@@ -149,7 +149,7 @@ fn empty_result() -> f64 {
 }
 
 fn pem_from_spki_der(spki_der: &[u8]) -> String {
-    let b64 = perry_base64::engine::general_purpose::STANDARD.encode(spki_der);
+    let b64 = perry_codec::base64::engine::general_purpose::STANDARD.encode(spki_der);
     let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
     for chunk in b64.as_bytes().chunks(64) {
         pem.push_str(std::str::from_utf8(chunk).unwrap_or(""));
@@ -160,7 +160,7 @@ fn pem_from_spki_der(spki_der: &[u8]) -> String {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_certificate_verify_spkac(input: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_crypto_certificate_verify_spkac(input: f64) -> f64 {
     let bytes = bytes_from_value(input);
     if bytes.is_empty() {
         return empty_result();
@@ -222,7 +222,7 @@ fn verify_md5_rsa_pkcs1v15(public_key: &RsaPublicKey, data: &[u8], signature: &[
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_certificate_export_public_key(input: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_crypto_certificate_export_public_key(input: f64) -> f64 {
     let Some(der) = decode_spkac_input(bytes_from_value(input)) else {
         return empty_result();
     };
@@ -235,7 +235,7 @@ pub unsafe extern "C" fn js_crypto_certificate_export_public_key(input: f64) -> 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_certificate_export_challenge(input: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_crypto_certificate_export_challenge(input: f64) -> f64 {
     let Some(der) = decode_spkac_input(bytes_from_value(input)) else {
         return empty_result();
     };

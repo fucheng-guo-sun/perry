@@ -129,13 +129,10 @@ const SOURCE_FN_CACHE_MAX: usize = 4096;
 /// entry-count cap). Past this, new distinct sources still run — just uncached.
 const SOURCE_FN_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-// ── #6693 runtime A/B toggles ───────────────────────────────────────────────
+// ── #6693 runtime toggle ────────────────────────────────────────────────────
 // Read once per process, then a relaxed atomic load on the hot path. 0 =
-// unresolved, 1 = on, 2 = off. Let the SAME compiled binary A/B each win on
-// the real bundle without recompiling: `PERRY_DYN_NO_PARSE_CACHE=1` reverts to
-// re-parse-every-call, and `PERRY_DYN_FAST_SCOPE=1`
-// enables the lean plain-scope env accessor (the prototype surgical fix).
-static PARSE_CACHE_OFF: AtomicU8 = AtomicU8::new(0);
+// unresolved, 1 = on, 2 = off. `PERRY_DYN_FAST_SCOPE=1` enables the lean
+// plain-scope env accessor (the prototype surgical fix).
 static FAST_SCOPE_ON: AtomicU8 = AtomicU8::new(0);
 
 fn env_toggle(slot: &AtomicU8, var: &str) -> bool {
@@ -150,12 +147,6 @@ fn env_toggle(slot: &AtomicU8, var: &str) -> bool {
             on
         }
     }
-}
-
-/// Whether the source→`InterpFn` parse cache is active (default on; disabled by
-/// `PERRY_DYN_NO_PARSE_CACHE=1` to A/B its effect on the real grind).
-fn parse_cache_enabled() -> bool {
-    !env_toggle(&PARSE_CACHE_OFF, "PERRY_DYN_NO_PARSE_CACHE")
 }
 
 /// Whether the lean plain-scope env accessor is active (default off; enabled by
@@ -350,6 +341,7 @@ pub fn scan_dyn_eval_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) 
             visitor.visit_nanbox_u64_slot(slot);
         }
     });
+    crate::interp_proto_guard::scan_interp_guard_roots(visitor);
     env::scan_env_key_cache_mut(visitor);
     bridge::scan_member_key_cache_mut(visitor);
 }
@@ -607,7 +599,6 @@ fn eval_direct_in_context(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_direct_in_entered(
     source: &str,
     global_this: f64,
@@ -746,28 +737,23 @@ fn prepare_function_args(args: &[String]) -> f64 {
     // `InterpFn` (same native AST, same stable AST-node addresses that
     // the nested-function cache keys on) — skipping SWC parse + subset scan +
     // hoist prepass. A cache hit still builds a fresh root env + closure below.
-    let fn_id = if !parse_cache_enabled() {
-        prepare_source(&source)
-    } else {
-        match SOURCE_FN_CACHE.with(|c| c.borrow().get(&source).cloned()) {
-            Some(function) => function_cell::new(function),
-            None => {
-                let id = prepare_source(&source);
-                SOURCE_FN_CACHE.with(|c| {
-                    let mut c = c.borrow_mut();
-                    let bytes = SOURCE_FN_CACHE_BYTES.with(|b| b.get());
-                    if c.len() < SOURCE_FN_CACHE_MAX
-                        && bytes + source.len() <= SOURCE_FN_CACHE_MAX_BYTES
-                    {
-                        SOURCE_FN_CACHE_BYTES.with(|b| b.set(bytes + source.len()));
-                        c.insert(source, lookup_fn(id).expect("just prepared AST"));
-                    }
-                });
-                id
-            }
+    match SOURCE_FN_CACHE.with(|c| c.borrow().get(&source).cloned()) {
+        Some(function) => function_cell::new(function),
+        None => {
+            let id = prepare_source(&source);
+            SOURCE_FN_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                let bytes = SOURCE_FN_CACHE_BYTES.with(|b| b.get());
+                if c.len() < SOURCE_FN_CACHE_MAX
+                    && bytes + source.len() <= SOURCE_FN_CACHE_MAX_BYTES
+                {
+                    SOURCE_FN_CACHE_BYTES.with(|b| b.set(bytes + source.len()));
+                    c.insert(source, lookup_fn(id).expect("just prepared AST"));
+                }
+            });
+            id
         }
-    };
-    fn_id
+    }
 }
 
 /// Parse an assembled `(function anonymous(…){…})` source, reject
@@ -850,6 +836,8 @@ pub extern "C" fn js_eval_in_scope(
     this_value: f64,
     strict: f64,
 ) -> f64 {
+    // The build judged this text: a mark on it has done its work.
+    let _ = crate::text_rule::enter();
     let value = crate::value::JSValue::from_bits(source.to_bits());
     if !value.is_any_string() {
         return source;

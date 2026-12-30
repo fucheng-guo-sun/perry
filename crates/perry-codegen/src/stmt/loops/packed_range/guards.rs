@@ -44,6 +44,8 @@ fn emit_packed_range_receiver_forwarding_repair(ctx: &mut FnCtx<'_>, array_id: u
     let header_label = ctx.block_label(header_idx);
     let repair_label = ctx.block_label(repair_idx);
     let done_label = ctx.block_label(done_idx);
+    let heap_limit =
+        crate::target_layout::heap_addr_upper_bound_exclusive(ctx.target_triple).to_string();
     let handle = {
         let blk = ctx.block();
         let bits = blk.bitcast_double_to_i64(&arr0);
@@ -55,7 +57,7 @@ fn emit_packed_range_receiver_forwarding_repair(ctx: &mut FnCtx<'_>, array_id: u
             &handle,
             crate::expr::receiver_range::HANDLE_BAND_TOP_LITERAL,
         );
-        let below_limit = blk.icmp_ult(I64, &handle, "140737488355328");
+        let below_limit = blk.icmp_ult(I64, &handle, &heap_limit);
         let ok = blk.and(I1, &is_pointer, &above_band);
         let ok = blk.and(I1, &ok, &below_limit);
         blk.cond_br(&ok, &header_label, &done_label);
@@ -250,6 +252,15 @@ pub(super) fn emit_packed_f64_range_guards(
     ))
 }
 
+/// What is proven of the reads and stores.
+#[derive(Clone, Copy)]
+pub(crate) struct RangeProofs<'a> {
+    pub(crate) values_i32: bool,
+    pub(crate) allow_masked_stores: bool,
+    pub(crate) numeric_accumulators: &'a [u32],
+    pub(crate) affine_window_proven: &'a std::collections::BTreeSet<u32>,
+}
+
 /// Push the per-array facts for one fast-loop copy: counter accesses get a
 /// `PackedF64LoopFact` (hole-tolerant only in the classic non-dense mode),
 /// masked accesses get a `MaskedWindowArrayFact` (`values_i32` selects the
@@ -260,10 +271,12 @@ pub(super) fn push_packed_f64_range_facts(
     scope_id: u32,
     guard_id: &str,
     slow_pre_label: &str,
-    values_i32: bool,
-    allow_masked_stores: bool,
-    numeric_accumulators: &[u32],
-    affine_window_proven: &std::collections::BTreeSet<u32>,
+    RangeProofs {
+        values_i32,
+        allow_masked_stores,
+        numeric_accumulators,
+        affine_window_proven,
+    }: RangeProofs<'_>,
 ) {
     // The range guard tag-tested every admitted accumulator; the scope ends
     // with the caller's `dematerialize_scope(scope_id)`.

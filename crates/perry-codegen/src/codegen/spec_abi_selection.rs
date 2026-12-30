@@ -2,6 +2,7 @@
 //! top-level function, chosen after the typed clone sets so the two stay
 //! mutually exclusive.
 
+use crate::codegen::param_guard::DeclaredTypes;
 use std::collections::HashMap;
 
 use perry_hir::Module as HirModule;
@@ -13,18 +14,28 @@ use super::{
 };
 use crate::module::LlModule;
 
-#[allow(clippy::too_many_arguments)]
+/// The module tables the selection reads.
+pub(crate) struct SpecAbiTables<'a> {
+    pub(crate) class_table: &'a HashMap<String, &'a perry_hir::Class>,
+    pub(crate) class_ids: &'a HashMap<String, u32>,
+    pub(crate) func_names: &'a HashMap<u32, String>,
+    pub(crate) func_synthetic_arguments: &'a std::collections::HashSet<u32>,
+    pub(crate) triple: &'a str,
+}
+
 pub(super) fn select_spec_abi_entries(
     hir: &HirModule,
     cross_module: &mut CrossModuleCtx<'_>,
     llmod: &mut LlModule,
     typed_clone_rejection_records: &mut Vec<crate::native_value::NativeRepRecord>,
     module_prefix: &str,
-    class_table: &HashMap<String, &perry_hir::Class>,
-    class_ids: &HashMap<String, u32>,
-    func_names: &HashMap<u32, String>,
-    func_synthetic_arguments: &std::collections::HashSet<u32>,
-    triple: &str,
+    SpecAbiTables {
+        class_table,
+        class_ids,
+        func_names,
+        func_synthetic_arguments,
+        triple,
+    }: SpecAbiTables<'_>,
 ) {
     let proven_int32: std::collections::BTreeSet<u32> = if facts_int32_locals::enabled() {
         cross_module.wpfacts.int32_inputs.iter().copied().collect()
@@ -185,14 +196,16 @@ pub(super) fn select_spec_abi_entries(
             .collect();
         let declaration_guards = param_guard::declaration_guards(
             f.id,
-            &module_prefix,
+            module_prefix,
             &f.params,
             &demoted,
             &guard_blocked,
-            &cross_module.type_aliases,
-            &cross_module.interfaces,
-            &class_table,
-            &class_ids,
+            DeclaredTypes {
+                type_aliases: &cross_module.type_aliases,
+                interfaces: &cross_module.interfaces,
+                classes: class_table,
+                class_ids,
+            },
         );
         let plan = match sites
             .and_then(|sites| spec_abi::select_dominant_tuple(sites, f.params.len(), &demoted))
@@ -214,11 +227,11 @@ pub(super) fn select_spec_abi_entries(
                     if crate::collectors::guarded_number_array_param_eligible(&f.body, param.id) {
                         inferred_guards[index] = param_guard::inferred_guard(
                             perry_hir::types::Type::Array(Box::new(perry_hir::types::Type::Number)),
-                            param_guard::guard_descriptor_name(&module_prefix, f.id, index),
+                            param_guard::guard_descriptor_name(module_prefix, f.id, index),
                             &cross_module.type_aliases,
                             &cross_module.interfaces,
-                            &class_table,
-                            &class_ids,
+                            class_table,
+                            class_ids,
                         );
                     }
                 }
@@ -319,13 +332,13 @@ pub(super) fn select_spec_abi_entries(
     signature_entry::select(
         hir,
         cross_module,
-        &func_synthetic_arguments,
+        func_synthetic_arguments,
         &llmod.target_triple,
     );
     for f in &hir.functions {
         super::int_arg::raise(cross_module, f);
     }
-    signature_entry::select_methods(hir, cross_module, &class_ids);
+    signature_entry::select_methods(hir, cross_module, class_ids);
     signature_entry::select_closures(hir, cross_module);
 
     // The descriptor is immutable rodata, not a GC object. Emit in HIR
@@ -361,10 +374,7 @@ pub(super) fn select_spec_abi_entries(
     // a normal-CC caller saves ~20 CSRs once per entry, which amortizes
     // under a recursive tree and pessimizes a cheap non-recursive callee
     // in a hot loop.
-    if spec_abi::spec_preserve_none_enabled()
-        && spec_abi::preserve_none_target_ok(&triple)
-        && !cross_module.spec_abi_functions.is_empty()
-    {
+    if spec_abi::preserve_none_target_ok(triple) && !cross_module.spec_abi_functions.is_empty() {
         let recursive = crate::collectors::collect_recursion_participants(hir);
         let mut preserve_none: Vec<String> = hir
             .functions

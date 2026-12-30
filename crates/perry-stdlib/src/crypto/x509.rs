@@ -415,7 +415,7 @@ fn x509_time_millis(time: &x509_cert::time::Time) -> f64 {
 }
 
 fn x509_der_to_pem(der: &[u8]) -> String {
-    let b64 = perry_base64::engine::general_purpose::STANDARD.encode(der);
+    let b64 = perry_codec::base64::engine::general_purpose::STANDARD.encode(der);
     let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
     for chunk in b64.as_bytes().chunks(64) {
         pem.push_str(std::str::from_utf8(chunk).unwrap_or(""));
@@ -426,7 +426,7 @@ fn x509_der_to_pem(der: &[u8]) -> String {
 }
 
 fn x509_public_key_pem(spki_der: &[u8]) -> String {
-    let b64 = perry_base64::engine::general_purpose::STANDARD.encode(spki_der);
+    let b64 = perry_codec::base64::engine::general_purpose::STANDARD.encode(spki_der);
     let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
     for chunk in b64.as_bytes().chunks(64) {
         pem.push_str(std::str::from_utf8(chunk).unwrap_or(""));
@@ -640,98 +640,28 @@ unsafe fn x509_public_key_matches(handle: &X509Handle, private_key: f64) -> bool
 }
 
 fn x509_handle_value(handle: Handle) -> f64 {
-    perry_runtime::value::js_nanbox_pointer(handle as i64)
-}
-
-fn throw_x509_parse_error(message: &str) -> ! {
-    let msg = js_string_from_bytes(message.as_ptr(), message.len() as u32);
-    perry_runtime::exception::throw_core(perry_runtime::error::CoreError::error(msg))
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn decode_x509_pem(bytes: &[u8]) -> Option<Vec<u8>> {
-    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
-    const END: &[u8] = b"-----END CERTIFICATE-----";
-
-    let start = bytes.strip_prefix(BEGIN)?;
-    let end = find_bytes(start, END)?;
-    let mut body = Vec::with_capacity(end);
-    for &byte in &start[..end] {
-        if !matches!(byte, b'\r' | b'\n' | b'\t' | b' ') {
-            body.push(byte);
-        }
-    }
-    if body.is_empty() {
-        return None;
-    }
-    perry_base64::engine::general_purpose::STANDARD
-        .decode(body)
-        .ok()
-}
-
-fn complete_der_sequence_len(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < 2 || bytes[0] != 0x30 {
-        return None;
-    }
-    let first_len = bytes[1];
-    if first_len & 0x80 == 0 {
-        return Some(2 + first_len as usize);
-    }
-
-    let len_bytes = (first_len & 0x7f) as usize;
-    if len_bytes == 0 || len_bytes > std::mem::size_of::<usize>() || bytes.len() < 2 + len_bytes {
-        return None;
-    }
-    let mut payload_len = 0usize;
-    for &byte in &bytes[2..2 + len_bytes] {
-        payload_len = payload_len.checked_shl(8)?.checked_add(byte as usize)?;
-    }
-    (2 + len_bytes).checked_add(payload_len)
-}
-
-fn is_complete_der_sequence(bytes: &[u8]) -> bool {
-    matches!(complete_der_sequence_len(bytes), Some(len) if len == bytes.len())
+    perry_runtime::value::js_nanbox_pointer(handle)
 }
 
 /// `new crypto.X509Certificate(pem | der)` — parse and register a handle.
-/// Accepts a PEM string or a DER Buffer/Uint8Array. Invalid input throws
-/// a catchable Error instead of returning an undefined sentinel.
+/// Accepts PEM or DER, as a string or bytes. Invalid input throws.
 ///
 /// # Safety
 /// `input` must be a live NaN-boxed value.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_x509_new(input: f64) -> f64 {
-    use x509_cert::der::{Decode, Encode};
+pub(crate) unsafe extern "C" fn js_crypto_x509_new(input: f64) -> f64 {
+    use x509_cert::der::Encode;
     perry_runtime::validators::validate_string_or_buffer_view(
         input,
         "buffer",
         "of type string or an instance of Buffer, TypedArray, or DataView",
     );
     let bytes = argument_bytes(input);
-    let der = if bytes.starts_with(b"-----BEGIN") {
-        match decode_x509_pem(&bytes) {
-            Some(der) if is_complete_der_sequence(&der) => der,
-            _ => throw_x509_parse_error("error:0480006C:PEM routines::no start line"),
-        }
-    } else {
-        if !is_complete_der_sequence(&bytes) {
-            throw_x509_parse_error("error:0680007B:asn1 encoding routines::header too long");
-        }
-        bytes
-    };
-    let cert = match x509_cert::Certificate::from_der(&der) {
-        Ok(c) => c,
-        Err(_) => throw_x509_parse_error("error:0680007B:asn1 encoding routines::header too long"),
-    };
-    let der = match cert.to_der() {
-        Ok(d) => d,
-        Err(_) => throw_x509_parse_error("error:0680007B:asn1 encoding routines::header too long"),
-    };
+    let read = super::x509_pem::read_certificate(&bytes);
+    // A throw skips destructors.
+    drop(bytes);
+    let cert = read.unwrap_or_else(|error| error.throw());
+    let der = cert.to_der().unwrap_or_default();
     crate::crypto::install_at_birth();
     let handle: Handle = crate::common::register_reclaimable_handle(X509Handle {
         der,
@@ -742,98 +672,102 @@ pub unsafe extern "C" fn js_crypto_x509_new(input: f64) -> f64 {
 }
 
 /// Read-only property dispatch for an X509Certificate handle.
-pub unsafe fn dispatch_x509_property(handle: i64, property: &str) -> f64 {
-    use sha1::Sha1;
-    use sha2::{Digest, Sha256, Sha512};
-    if matches!(
-        property,
-        "toString"
-            | "toJSON"
-            | "toLegacyObject"
-            | "checkHost"
-            | "checkEmail"
-            | "checkIP"
-            | "verify"
-            | "checkPrivateKey"
-            | "checkIssued"
-    ) {
-        return dispatch_x509_method_property(handle, property);
-    }
-    // `raw` allocates from the borrowed payload, and a temporary certificate has
-    // no other root.
-    let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    scope.root_nanbox_f64(x509_handle_value(handle));
-    let h = match get_handle_mut::<X509Handle>(handle) {
-        Some(h) => h,
-        None => return nanbox_undefined(),
-    };
-    let tbs = h.cert.tbs_certificate();
-    match property {
-        "subject" => x509_string_f64(&x509_format_name(tbs.subject())),
-        "issuer" => x509_string_f64(&x509_format_name(tbs.issuer())),
-        "validFrom" => x509_string_f64(&format_time(&tbs.validity().not_before)),
-        "validTo" => x509_string_f64(&format_time(&tbs.validity().not_after)),
-        "validFromDate" => perry_runtime::date_hook_slots::js_date_new_from_timestamp(
-            x509_time_millis(&tbs.validity().not_before),
-        ),
-        "validToDate" => perry_runtime::date_hook_slots::js_date_new_from_timestamp(
-            x509_time_millis(&tbs.validity().not_after),
-        ),
-        "serialNumber" => x509_string_f64(&serial_number(
-            h.cert.tbs_certificate().serial_number().as_bytes(),
-        )),
-        "signatureAlgorithm" => match x509_signature_algorithm_name(&h.cert) {
-            Some(value) => x509_string_f64(value),
-            None => nanbox_undefined(),
-        },
-        "signatureAlgorithmOid" => x509_string_f64(&x509_signature_algorithm_oid(&h.cert)),
-        "fingerprint" => {
-            let digest = Sha1::digest(&h.der);
-            x509_string_f64(&colon_hex(&digest))
+pub fn dispatch_x509_property(handle: i64, property: &str) -> f64 {
+    unsafe {
+        use sha1::Sha1;
+        use sha2::{Digest, Sha256, Sha512};
+        if matches!(
+            property,
+            "toString"
+                | "toJSON"
+                | "toLegacyObject"
+                | "checkHost"
+                | "checkEmail"
+                | "checkIP"
+                | "verify"
+                | "checkPrivateKey"
+                | "checkIssued"
+        ) {
+            return dispatch_x509_method_property(handle, property);
         }
-        "fingerprint256" => {
-            let digest = Sha256::digest(&h.der);
-            x509_string_f64(&colon_hex(&digest))
-        }
-        "fingerprint512" => {
-            let digest = Sha512::digest(&h.der);
-            x509_string_f64(&colon_hex(&digest))
-        }
-        "subjectAltName" => match subject_alt_name(&h.cert) {
-            Some(value) => x509_string_f64(&value),
-            None => nanbox_undefined(),
-        },
-        "keyUsage" => match x509_extended_key_usage(&h.cert) {
-            Some(values) => x509_string_array_f64(&values),
-            None => nanbox_undefined(),
-        },
-        "infoAccess" => match info_access(&h.cert, true) {
-            Some(entries) => {
-                let lines: Vec<_> = entries
-                    .iter()
-                    .map(|(access, location)| format!("{access}:{location}"))
-                    .collect();
-                x509_string_f64(&lines.join("\n"))
+        // `raw` allocates from the borrowed payload, and a temporary certificate has
+        // no other root.
+        let scope = perry_runtime::gc::RuntimeHandleScope::new();
+        scope.root_nanbox_f64(x509_handle_value(handle));
+        let h = match get_handle_mut::<X509Handle>(handle) {
+            Some(h) => h,
+            None => return nanbox_undefined(),
+        };
+        let tbs = h.cert.tbs_certificate();
+        match property {
+            "subject" => x509_string_f64(&x509_format_name(tbs.subject())),
+            "issuer" => x509_string_f64(&x509_format_name(tbs.issuer())),
+            "validFrom" => x509_string_f64(&format_time(&tbs.validity().not_before)),
+            "validTo" => x509_string_f64(&format_time(&tbs.validity().not_after)),
+            "validFromDate" => perry_runtime::date_hook_slots::js_date_new_from_timestamp(
+                x509_time_millis(&tbs.validity().not_before),
+            ),
+            "validToDate" => perry_runtime::date_hook_slots::js_date_new_from_timestamp(
+                x509_time_millis(&tbs.validity().not_after),
+            ),
+            "serialNumber" => x509_string_f64(&serial_number(
+                h.cert.tbs_certificate().serial_number().as_bytes(),
+            )),
+            "signatureAlgorithm" => match x509_signature_algorithm_name(&h.cert) {
+                Some(value) => x509_string_f64(value),
+                None => nanbox_undefined(),
+            },
+            "signatureAlgorithmOid" => x509_string_f64(&x509_signature_algorithm_oid(&h.cert)),
+            "fingerprint" => {
+                let digest = Sha1::digest(&h.der);
+                x509_string_f64(&colon_hex(&digest))
             }
-            None => nanbox_undefined(),
-        },
-        "ca" => {
-            // BasicConstraints (id-ce 2.5.29.19) cA flag.
-            x509_bool_f64(x509_basic_constraints_ca(&h.cert))
+            "fingerprint256" => {
+                let digest = Sha256::digest(&h.der);
+                x509_string_f64(&colon_hex(&digest))
+            }
+            "fingerprint512" => {
+                let digest = Sha512::digest(&h.der);
+                x509_string_f64(&colon_hex(&digest))
+            }
+            "subjectAltName" => match subject_alt_name(&h.cert) {
+                Some(value) => x509_string_f64(&value),
+                None => nanbox_undefined(),
+            },
+            "keyUsage" => match x509_extended_key_usage(&h.cert) {
+                Some(values) => x509_string_array_f64(&values),
+                None => nanbox_undefined(),
+            },
+            "infoAccess" => match info_access(&h.cert, true) {
+                Some(entries) => {
+                    let lines: Vec<_> = entries
+                        .iter()
+                        .map(|(access, location)| format!("{access}:{location}"))
+                        .collect();
+                    x509_string_f64(&lines.join("\n"))
+                }
+                None => nanbox_undefined(),
+            },
+            "ca" => {
+                // BasicConstraints (id-ce 2.5.29.19) cA flag.
+                x509_bool_f64(x509_basic_constraints_ca(&h.cert))
+            }
+            "raw" => {
+                let buf = alloc_buffer_from_slice(&h.der);
+                perry_runtime::value::js_nanbox_pointer(buf as i64)
+            }
+            "publicKey" => x509_public_key_value(h),
+            "issuerCertificate" => h
+                .issuer_certificate
+                .map(x509_handle_value)
+                .unwrap_or_else(nanbox_undefined),
+            _ => nanbox_undefined(),
         }
-        "raw" => {
-            let buf = alloc_buffer_from_slice(&h.der);
-            perry_runtime::value::js_nanbox_pointer(buf as i64)
-        }
-        "publicKey" => x509_public_key_value(h),
-        "issuerCertificate" => h
-            .issuer_certificate
-            .map(x509_handle_value)
-            .unwrap_or_else(nanbox_undefined),
-        _ => nanbox_undefined(),
     }
 }
 
+/// # Safety
+/// `args` holds live values of the calling agent.
 pub unsafe fn dispatch_x509_method(handle: i64, method: &str, args: &[f64]) -> f64 {
     let h = match get_handle_mut::<X509Handle>(handle) {
         Some(h) => h,
@@ -899,28 +833,30 @@ unsafe fn x509_required_string_arg(args: &[f64], arg_name: &str) -> String {
     string_from_jsvalue(value.to_bits()).unwrap_or_default()
 }
 
-pub unsafe fn dispatch_x509_method_property(handle: i64, property: &str) -> f64 {
-    let name_bytes: &'static [u8] = match property {
-        "toString" => b"toString",
-        "toJSON" => b"toJSON",
-        "toLegacyObject" => b"toLegacyObject",
-        "checkHost" => b"checkHost",
-        "checkEmail" => b"checkEmail",
-        "checkIP" => b"checkIP",
-        "verify" => b"verify",
-        "checkPrivateKey" => b"checkPrivateKey",
-        "checkIssued" => b"checkIssued",
-        _ => return nanbox_undefined(),
-    };
-    let this_f64 = perry_runtime::value::js_nanbox_pointer(handle as i64);
-    unsafe extern "C" {
-        fn js_class_method_bind(
-            instance: f64,
-            method_name_ptr: *const u8,
-            method_name_len: usize,
-        ) -> f64;
+pub fn dispatch_x509_method_property(handle: i64, property: &str) -> f64 {
+    unsafe {
+        let name_bytes: &'static [u8] = match property {
+            "toString" => b"toString",
+            "toJSON" => b"toJSON",
+            "toLegacyObject" => b"toLegacyObject",
+            "checkHost" => b"checkHost",
+            "checkEmail" => b"checkEmail",
+            "checkIP" => b"checkIP",
+            "verify" => b"verify",
+            "checkPrivateKey" => b"checkPrivateKey",
+            "checkIssued" => b"checkIssued",
+            _ => return nanbox_undefined(),
+        };
+        let this_f64 = perry_runtime::value::js_nanbox_pointer(handle);
+        unsafe extern "C" {
+            fn js_class_method_bind(
+                instance: f64,
+                method_name_ptr: *const u8,
+                method_name_len: usize,
+            ) -> f64;
+        }
+        js_class_method_bind(this_f64, name_bytes.as_ptr(), name_bytes.len())
     }
-    js_class_method_bind(this_f64, name_bytes.as_ptr(), name_bytes.len())
 }
 
 /// Extract the BasicConstraints `cA` flag (default false when absent).
@@ -930,12 +866,11 @@ pub(super) fn x509_basic_constraints_ca(cert: &x509_cert::Certificate) -> bool {
         return false;
     };
     for ext in exts.iter() {
-        if ext.extn_id.to_string() == "2.5.29.19" {
-            if let Ok(bc) =
+        if ext.extn_id.to_string() == "2.5.29.19"
+            && let Ok(bc) =
                 x509_cert::ext::pkix::BasicConstraints::from_der(ext.extn_value.as_bytes())
-            {
-                return bc.ca;
-            }
+        {
+            return bc.ca;
         }
     }
     false

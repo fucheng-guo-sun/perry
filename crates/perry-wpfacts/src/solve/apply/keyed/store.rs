@@ -52,7 +52,7 @@ impl Model {
             Cons::MapKeyed { t, node, get } => self.map_keyed(n, t, node, get),
             Cons::DeleteEnum { reason } => {
                 for &t in toks {
-                    if t != TOP && builtins::global_object(self, t) && !self.unit_mode {
+                    if t != TOP && builtins::global_object(self, t) {
                         self.delete_global_enum(t, reason);
                     } else {
                         self.mark_hard(t, Hard::E7Delete, reason);
@@ -137,11 +137,11 @@ impl Model {
                             self.cons(subj, store(copy));
                             // The path can change after enumeration. Use the
                             // same ordinary read as the RHS when F-A opens.
-                            if let Some(mut key) = copy {
-                                if let Some(gate) = key.path_gate {
-                                    key.enumerable = false;
-                                    self.cons(gate, store(Some(key)));
-                                }
+                            if let Some(mut key) = copy
+                                && let Some(gate) = key.path_gate
+                            {
+                                key.enumerable = false;
+                                self.cons(gate, store(Some(key)));
                             }
                         }
                         None => self.enum_key_any(o, src, site),
