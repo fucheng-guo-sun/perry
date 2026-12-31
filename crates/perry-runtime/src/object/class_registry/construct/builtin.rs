@@ -130,10 +130,10 @@ pub(super) unsafe fn construct(
             return Some(crate::builtins::js_boxed_boolean_new(value));
         }
         BuiltinConstructorIdentity::Number => {
+            // Converted here: `js_boxed_number_new` reads `undefined` as no argument.
             let value = args
                 .first()
-                .copied()
-                .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
+                .map_or(0.0, |&value| crate::builtins::js_number_from_value(value));
             return Some(crate::builtins::js_boxed_number_new(value));
         }
         BuiltinConstructorIdentity::String => {
@@ -741,10 +741,13 @@ pub(in crate::object) unsafe fn web_url_construct(
 ) -> Option<f64> {
     match name {
         BuiltinConstructorIdentity::URL => {
-            let input = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
+            // `new URL(undefined)` parses the text "undefined".
+            let Some(&input) = args.first() else {
+                crate::fs::validate::throw_type_error_with_code(
+                    "The \"url\" argument must be specified",
+                    "ERR_MISSING_ARGS",
+                )
+            };
             let input_ptr = crate::url_hooks::url_coerce_string(input);
             // An `undefined` base is an omitted one (Web-IDL `optional`).
             let base = args

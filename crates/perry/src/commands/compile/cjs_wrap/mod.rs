@@ -39,6 +39,7 @@
 
 pub(super) mod capability_values;
 mod computed_requires;
+mod cycle_warnings;
 pub(in crate::commands::compile) mod dead_branches;
 mod deferred_requires;
 pub(crate) mod detect;
@@ -49,6 +50,7 @@ pub(super) mod family_syntax;
 mod flat;
 mod hoist_classes;
 mod package_patches;
+mod require_edges;
 pub(super) mod required_esm;
 pub(super) mod run_once_syntax;
 mod strictness;
@@ -62,8 +64,6 @@ mod global_export_binding_tests;
 mod issue_10435_tests;
 #[cfg(test)]
 mod issue_10662_tests;
-#[cfg(test)]
-mod issue_10760_tests;
 #[cfg(test)]
 mod issue_6585_tests;
 #[cfg(test)]

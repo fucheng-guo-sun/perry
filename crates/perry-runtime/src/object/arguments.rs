@@ -853,6 +853,32 @@ pub extern "C" fn js_arguments_bundle_get_slow(
     )
 }
 
+/// R-ARGV: write the element count of an argument bundle and its first `width`
+/// elements, `undefined` past the end, to the words at `out`.
+///
+/// # Safety
+/// `out` has room for `1 + width` words. The words are not roots: the emitted
+/// adapter passes them to the body, which copies them on entry.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_arguments_bundle_values(raw_args: f64, width: u32, out: *mut f64) {
+    let raw = crate::value::js_nanbox_get_pointer(raw_args) as *const ArrayHeader;
+    // The length read is the last step that can collect; the elements are
+    // read from the array it leaves behind.
+    let length = crate::array::js_array_length(raw);
+    let arr = crate::array::clean_arr_ptr(raw);
+    // GC_STORE_AUDIT(STACK): `out` is the adapter's own frame.
+    out.write(f64::from(length));
+    for i in 0..width {
+        let value = if i < length {
+            f64::from_bits(crate::array::js_array_get(arr, i).bits())
+        } else {
+            f64::from_bits(crate::value::TAG_UNDEFINED)
+        };
+        // GC_STORE_AUDIT(STACK): `out` is the adapter's own frame.
+        out.add(i as usize + 1).write(value);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_arguments_object_map_index(
     obj: *mut ObjectHeader,
@@ -1348,7 +1374,7 @@ pub extern "C-unwind" fn js_arguments_forward_apply(
 /// exact unchanged Arguments layout and intrinsic iterator step admit the
 /// borrowed-list arm. The existing iterator owner shape proves the step.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_arguments_call_spread(
+pub(crate) unsafe extern "C-unwind" fn js_arguments_call_spread(
     method: f64,
     target: f64,
     method_id: i64,
@@ -1435,7 +1461,7 @@ pub unsafe extern "C-unwind" fn js_arguments_call_spread(
 /// a patched `next` gets the object the binding stands for, rebuilt here, on
 /// [`js_arguments_call_spread`]'s complete path.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_arguments_bundle_call_spread(
+pub(crate) unsafe extern "C-unwind" fn js_arguments_bundle_call_spread(
     method: f64,
     target: f64,
     method_id: i64,
@@ -1548,13 +1574,15 @@ pub(crate) unsafe fn arguments_object_to_array(
 /// the elements).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_like_to_array(value: f64) -> *mut ArrayHeader {
-    let jsv = JSValue::from_bits(value.to_bits());
-    if jsv.is_pointer()
+    if crate::value::addr_class::pointer_value_header(value.to_bits())
+        .is_some_and(|header| crate::gc_type_is_array!(header.obj_type))
+        && let Some(arr) = crate::array::plain_call_spread_source(value)
+    {
+        return arr as *mut ArrayHeader;
+    }
+    if JSValue::from_bits(value.to_bits()).is_pointer()
         && crate::array::js_array_is_array(value).to_bits() == crate::value::TAG_TRUE
     {
-        if let Some(arr) = crate::array::plain_call_spread_source(value) {
-            return arr as *mut ArrayHeader;
-        }
         if let Some(arr) = crate::array::dense_spread_source(value) {
             return arr as *mut ArrayHeader;
         }

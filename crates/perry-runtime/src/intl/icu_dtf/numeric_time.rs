@@ -124,8 +124,9 @@ pub(crate) fn format_numeric_time_parts(
     let mut prefs: DateTimeFormatterPreferences = (&loc).into();
     let mut builder = FieldSetBuilder::default();
     let mut hour_width = None;
+    let clock = h.map(|_| icu_hour_cycle(req.hour_cycle));
     if h.is_some() {
-        prefs.hour_cycle = Some(icu_hour_cycle(req.hour_cycle));
+        prefs.hour_cycle = clock;
         builder.time_precision = Some(if s.is_some() {
             TimePrecision::Second
         } else if mi.is_some() {
@@ -144,8 +145,7 @@ pub(crate) fn format_numeric_time_parts(
     }
 
     let date = Date::try_new_iso(req.year, req.month, req.day).ok()?;
-    let formatter =
-        DateTimeFormatter::try_new(prefs, builder.build_composite_datetime().ok()?).ok()?;
+    let formatter = kept::formatter(req.locale, clock, builder)?;
     let formatted = formatter.format(&DateTime { date, time });
     let mut sink = DatePartsSink::default();
     // ICU4X's semantic era is the abbreviated name (`GGG`); the long and
@@ -362,23 +362,19 @@ fn cldr_time_pattern(
             Some((distance(own, GENERIC), depth + 1, *own, true, pattern))
         })
         .collect();
-    let rows: [(&[&str], usize); 2] = match zone {
+    let rows: [(&[(&str, &str)], usize); 2] = match zone {
         Some(_) => [
-            (
-                &[
-                    "timeFormat/zonedFull",
-                    "timeFormat/zoned",
-                    "timeFormat/medium",
-                ],
-                LONG,
-            ),
-            (&["timeFormat/zoned", "timeFormat/medium"], SHORT),
+            (&[("full", "zzzz"), ("long", "z"), ("medium", "")], LONG),
+            (&[("long", "z"), ("medium", "")], SHORT),
         ],
-        None => [(&["timeFormat/short"], 0), (&["timeFormat/medium"], 0)],
+        None => [(&[("short", "")], 0), (&[("medium", "")], 0)],
     };
-    let styles = rows.iter().filter_map(|(keys, own_zone)| {
+    let styles = rows.iter().filter_map(|(styles, own_zone)| {
         // The full style ends in `zzzz`, the long one in `z`: both have seconds.
-        let (_, pattern) = keys.iter().find_map(|key| nearest(chain, key))?;
+        let pattern = styles.iter().find_map(|(style, name)| {
+            let (_, pattern) = nearest(chain, &format!("timeFormat/{style}"))?;
+            Some(pattern.strip_suffix(name)?.trim_end())
+        })?;
         let (own, own_clock) = time_widths(pattern)?;
         let same_fields = own.iter().zip(widths).all(|(a, b)| (*a == 0) == (b == 0));
         // A listed skeleton replaces a style's equal one (yo `HH:mm`, not `H:m`).
@@ -451,13 +447,14 @@ pub(crate) fn format_partial_date_time_parts(
 
 /// The locale's short CLDR dateTimeFormat of the `atTime` type (da `{1}, {0}`).
 pub(crate) fn date_time_joint(locale: &str) -> Option<Rc<str>> {
-    kept::joint(locale, |locale| {
+    let find = || {
         let id: Locale = locale.parse().ok()?;
         let chain = crate::intl::cldr::chain(&id.id.to_string());
-        let pattern = crate::intl::cldr::INTERVALS.get(&chain, "glue/atTime")?;
+        let pattern = crate::intl::cldr::INTERVALS.get(&chain, "glue/atTime/short")?;
         // Only words are quoted (fi `{1} 'klo' {0}`).
         Some(pattern.replace('\'', "").into())
-    })
+    };
+    kept::JOINTS.with(|joints| kept::of_locale(joints, locale, find))
 }
 
 /// `date` and `time` joined by the locale's short CLDR dateTimeFormat of the

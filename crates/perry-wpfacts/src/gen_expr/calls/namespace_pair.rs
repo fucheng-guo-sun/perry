@@ -79,6 +79,21 @@ impl<'a> Gen<'a> {
         for c in made {
             self.m.ns_pair_calls.insert(c, (ns_b, key));
         }
+        // One source call, one claim (`value_kinds`): the value of the generic
+        // arm too, not the intrinsic arm's alone (which is empty when the
+        // namespace has no such member and the call reaches one on a
+        // replaced prototype). An intrinsic arm that makes no claim at this
+        // site (`JSON.parse(x)` lowers to an expression without one) leaves
+        // the call without a claim: the generic arm's value alone is not the
+        // call's.
+        if self.verify_values
+            && let Some((offset, key)) = generic.value_site()
+            && intrinsic
+                .value_site()
+                .is_some_and(|s| s == (offset, key.clone()))
+        {
+            self.value_sites.push((fx.module, offset, key, Some(rg)));
+        }
         let out = self.tmp("nspair");
         self.m.edge(ri, out);
         self.m.edge(rg, out);

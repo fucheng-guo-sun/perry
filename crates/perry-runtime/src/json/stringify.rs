@@ -36,7 +36,7 @@ pub(crate) fn check_stringify_nesting_depth(depth: usize) {
 /// Canonical ownership gate, shared with native string validators. Immutable
 /// image strings are valid GC-header addresses even though GC never owns them.
 #[inline]
-pub unsafe fn ptr_is_tracked_heap_object(ptr: *const u8) -> bool {
+pub(crate) unsafe fn ptr_is_tracked_heap_object(ptr: *const u8) -> bool {
     crate::value::addr_class::try_read_tracked_gc_header(ptr as usize).is_some()
 }
 
@@ -330,9 +330,15 @@ pub(super) unsafe fn call_to_json(recv: f64) -> ToJson<*const u8> {
     let key = crate::string::canonical_key(b"toJSON");
     let key_handle = scope.root_string_ptr(key);
 
-    let method = key_handle.with_const_ptr(|key: *const crate::string::StringHeader| {
-        crate::object::native_get::get_by_canonical_key(recv_handle.get_nanbox_f64(), key)
-    });
+    let method = key_handle
+        .with_const_ptr(|key: *const crate::string::StringHeader| {
+            super::stringify_proxy::subclass_to_json(recv, key)
+        })
+        .unwrap_or_else(|| {
+            key_handle.with_const_ptr(|key: *const crate::string::StringHeader| {
+                crate::object::native_get::get_by_canonical_key(recv_handle.get_nanbox_f64(), key)
+            })
+        });
 
     // Only treat it as toJSON if it actually resolved to a callable closure
     // (POINTER_TAG + closure). A plain object with no `toJSON`, or a `toJSON`
@@ -473,7 +479,9 @@ fn live_receiver(handle: &crate::gc::RuntimeHandle<'_>) -> *const u8 {
 /// can't leak the flag onto an unrelated later object/array.
 #[inline]
 pub(crate) unsafe fn arm_to_json_result_guard(result: f64) {
-    if crate::proxy_hooks::proxy_is_proxy(result) != 0 {
+    if crate::proxy_hooks::proxy_is_proxy(result) != 0
+        || super::stringify_proxy::is_native_id(result)
+    {
         SUPPRESS_NEXT_TO_JSON.with(|c| c.set(true));
         return;
     }

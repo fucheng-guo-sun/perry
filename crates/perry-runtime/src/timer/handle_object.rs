@@ -183,10 +183,67 @@ extern "C" fn timer_proto_refresh_thunk(
     _this: crate::closure::JsThis,
 ) -> f64 {
     let (this, id) = timer_receiver(_this);
-    if let Some(id) = id {
-        js_timer_refresh(id);
+    match id {
+        Some(id) => kept_start::refresh(this, id),
+        None => this,
     }
-    this
+}
+
+/// `t._idleStart`: in Node an own field that `insert` writes. Next.js reads it
+/// after `setTimeout` and gives a group of timers one start, so that nothing
+/// runs between them; without a number there it warns and leaves them apart.
+/// A timer that was cleared, or whose callback is over, has none here.
+/// An earlier start also runs the timer earlier; Node looks at it only when the
+/// first timer of the same delay is due.
+extern "C" fn timer_proto_idle_start_getter_thunk(
+    _c: *const crate::closure::ClosureHeader,
+    this: crate::closure::JsThis,
+) -> f64 {
+    let (_, id) = timer_receiver(this);
+    id.and_then(|id| {
+        let origin = ensure_initialized();
+        store::with_current(|timers| timers.idle_start(id, origin))
+    })
+    .unwrap_or(f64::from_bits(crate::value::TAG_UNDEFINED))
+}
+
+extern "C" fn timer_proto_idle_start_setter_thunk(
+    _c: *const crate::closure::ClosureHeader,
+    this: crate::closure::JsThis,
+    value: f64,
+) -> f64 {
+    let (_, id) = timer_receiver(this);
+    let start = crate::value::JSValue::from_bits(value.to_bits());
+    if let Some(id) = id
+        && start.is_number()
+        && value.is_finite()
+    {
+        let origin = ensure_initialized();
+        if store::with_current(|timers| timers.set_idle_start(id, origin, value)) {
+            sync_loop_timer();
+        }
+    }
+    f64::from_bits(crate::value::TAG_UNDEFINED)
+}
+
+/// One accessor on the prototype costs a timer nothing; an own field would.
+fn install_idle_start(proto: *mut crate::object::ObjectHeader) {
+    let get = crate::closure::js_closure_alloc(
+        crate::fn_info!(timer_proto_idle_start_getter_thunk, 0; with_name("get _idleStart"), with_declared(0)),
+        0,
+    );
+    let set = crate::closure::js_closure_alloc(
+        crate::fn_info!(timer_proto_idle_start_setter_thunk, 1; with_name("set _idleStart"), with_declared(1)),
+        0,
+    );
+    if get.is_null() || set.is_null() {
+        return;
+    }
+    for (closure, name, length) in [(get, "get _idleStart", 0), (set, "set _idleStart", 1)] {
+        crate::object::native_module::set_bound_native_closure_metadata(closure, name, length);
+    }
+    let bits = |closure| crate::value::js_nanbox_pointer(closure as i64).to_bits();
+    unsafe { crate::object::install_builtin_accessor(proto, "_idleStart", bits(get), bits(set)) };
 }
 
 /// #10522: `t.ref()` / `t.unref()` / `t.hasRef()` / `t.refresh()` answered
@@ -286,14 +343,12 @@ pub(crate) unsafe fn try_timer_method_fast_dispatch(object: f64, name: &[u8]) ->
             object
         }
         b"hasRef" => f64::from_bits(crate::value::JSValue::bool(js_timer_has_ref(id) != 0).bits()),
-        _ => {
-            js_timer_refresh(id);
-            object
-        }
+        _ => kept_start::refresh(object, id),
     })
 }
 
-fn clear_every_kind(id: i64) {
+fn clear_every_kind(timer: f64, id: i64) {
+    kept_start::take(timer);
     clearTimeout(id);
     clearInterval(id);
     clearImmediate(id);
@@ -305,7 +360,7 @@ extern "C" fn timer_proto_close_thunk(
 ) -> f64 {
     let (this, id) = timer_receiver(_this);
     if let Some(id) = id {
-        clear_every_kind(id);
+        clear_every_kind(this, id);
     }
     this
 }
@@ -315,9 +370,9 @@ extern "C" fn timer_proto_dispose_thunk(
     _c: *const crate::closure::ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    let (_, id) = timer_receiver(this);
+    let (this, id) = timer_receiver(this);
     if let Some(id) = id {
-        clear_every_kind(id);
+        clear_every_kind(this, id);
     }
     f64::from_bits(crate::value::TAG_UNDEFINED)
 }
@@ -459,6 +514,9 @@ fn build_timer_prototypes() {
             );
         }
         install_timer_constructor(proto, name);
+        if !is_immediate {
+            install_idle_start(proto);
+        }
         install_timer_symbol_method(
             proto,
             "dispose",

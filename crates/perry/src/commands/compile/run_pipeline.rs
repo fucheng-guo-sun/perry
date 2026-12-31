@@ -32,7 +32,8 @@ mod c_archive;
 mod c_library;
 mod codegen_helpers;
 mod cross_module_types;
-use codegen_helpers::{configured_module_codegen_threads, namespace_local_function_wrapper_symbol};
+pub(super) use codegen_helpers::configured_module_codegen_threads;
+use codegen_helpers::namespace_local_function_wrapper_symbol;
 
 mod dylib_target;
 mod dynamic_imports;
@@ -606,6 +607,7 @@ fn compile_target(
 
     let dynamic_imports::DynamicImportTables {
         namespaces,
+        import_call_paths,
         per_module_dyn_import_targets,
         program_may_register_loader_hooks,
     } = dynamic_imports::build(
@@ -669,8 +671,10 @@ fn compile_target(
     // are on the link line. A provider-only program (`new SQL()` from "bun",
     // an Effect `Stream`) links stdlib here, so it initializes it too;
     // otherwise its handle dispatchers stay unregistered.
-    let program_providers = perry_codegen::providers::program_providers(
-        ctx.native_modules.values(),
+    let program_providers = perry_codegen::providers::join_providers(
+        ctx.module_pool.read(&ctx.native_modules, |_, module| {
+            perry_codegen::providers::module_providers(module)
+        }),
         &perry_codegen::providers::ProviderInputs {
             routing: &ctx.native_routing,
             entry_install_hooks: &native_provider_installs,
@@ -783,15 +787,9 @@ fn compile_target(
         &target,
         verbose,
     )?;
-    let module_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(module_jobs)
-        .thread_name(|index| format!("perry-module-{index}"))
-        // Large bundled modules can contain deeply nested generated bodies.
-        // Rayon defaults to a small worker stack, which overflowed while
-        // lowering T3 Code's package.js; use the same bounded stack reserved
-        // for LLVM codegen workers below.
-        .stack_size(64 * 1024 * 1024)
-        .build()
+    let module_pool = ctx
+        .module_pool
+        .of_width(module_jobs)
         .map_err(|error| anyhow!("failed to create module codegen pool: {error}"))?;
     // One set for the program; every module's options share it.
     let program_deferred_module_prefixes: std::sync::Arc<std::collections::HashSet<String>> =
@@ -824,6 +822,7 @@ fn compile_target(
         deferred_readiness: &deferred_readiness,
         disable_buffer_fast_path,
         dyn_target_paths: &namespaces.dyn_target_paths,
+        import_call_paths: &import_call_paths,
         entry_path: &entry_path,
         exported_classes: &exported_classes,
         exported_enums: &exported_enums,
@@ -1062,8 +1061,13 @@ fn compile_target(
     if web_runtime && ctx.needs_ui && ctx.native_modules.contains_key(&entry_path) {
         ctx.web_dom_is_closed = optimized_libs::web_dom_is_closed(&ctx);
     }
-    #[cfg(feature = "target-wasi")]
     let mut prepared_options = prepared_options;
+    let direct_calls = super::native_files::direct_calls(&ctx);
+    if !direct_calls.is_empty() {
+        for options in prepared_options.iter_mut().flatten() {
+            (options.import_function_ffi_aliases).extend(direct_calls.iter().cloned());
+        }
+    }
     #[cfg(feature = "target-wasi")]
     if web_runtime {
         ctx.web_ffi =

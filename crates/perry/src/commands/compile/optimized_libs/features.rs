@@ -410,6 +410,10 @@ pub(crate) fn auto_optimized_cross_features(
     if ctx.uses_string_normalize {
         cross_features.push("perry-runtime/string-normalize".to_string());
     }
+    // As for `Intl.DisplayNames` below, dynamic code does not select the tables.
+    if ctx.uses_collation {
+        cross_features.push("perry-runtime/intl-collation".to_string());
+    }
     if ctx.uses_intl_segmenter {
         cross_features.push("perry-runtime/intl-segmenter".to_string());
     }
@@ -669,7 +673,12 @@ pub(crate) fn auto_optimized_cross_features(
     {
         cross_features.push("perry-runtime/async-hooks".to_string());
     }
-    if ctx.uses_proxy || super::resolves_builtins_at_run_time(ctx) || addon_world {
+    // `mock.property` of `node:test` returns a Proxy that the runtime makes.
+    if ctx.uses_proxy
+        || needs_node_test(ctx)
+        || super::resolves_builtins_at_run_time(ctx)
+        || addon_world
+    {
         cross_features.push("perry-runtime/proxy".to_string());
     }
     if ctx.uses_turnloop

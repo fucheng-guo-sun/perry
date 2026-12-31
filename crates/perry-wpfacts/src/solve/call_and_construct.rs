@@ -695,7 +695,7 @@ impl Model {
             return;
         };
         if self.bound_synth.contains(&call) {
-            self.join_merged(call, b, 0);
+            self.join_merged(call, b, 0, None);
             return;
         }
         let c = self.calls[call as usize].clone();
@@ -742,12 +742,13 @@ impl Model {
     }
 
     /// Bound value `b`'s merged call, per use `k` (0: a call, 1: `new`
-    /// (`Cons::New`), 2: `new` of a program constructor (`Cons::NewProgram`)):
+    /// (`Cons::New`), 2: the construct of a built-in that makes its result
+    /// with a constructor (`Cons::NewProgram`, `own` its own intrinsic)):
     /// bound args first, then every argument of every call routed here as a
     /// spread (the target may itself hold bound values, so these calls must
     /// not nest).
-    fn bound_merged(&mut self, b: u32, k: u8) -> CallId {
-        if let Some(&c) = self.bound_merged.get(&(b, k)) {
+    fn bound_merged(&mut self, b: u32, k: u8, own: Option<BuiltinNs>) -> CallId {
+        if let Some(&c) = self.bound_merged.get(&(b, k, own)) {
             return c;
         }
         let (target, bthis, bargs, _) = self.bound[b as usize].clone();
@@ -778,15 +779,18 @@ impl Model {
             fwd_of: None,
             own_to: None,
         });
-        self.bound_merged.insert((b, k), call);
+        self.bound_merged.insert((b, k, own), call);
         self.bound_synth.insert(call);
-        self.rel(|| format!("boundmerged {call} {b} {k}"));
+        self.rel(|| match own {
+            None => format!("boundmerged {call} {b} {k}"),
+            Some(own) => format!("boundmerged {call} {b} {k} {own:?}"),
+        });
         self.cons(
             target,
             match k {
                 0 => Cons::Call { call },
                 1 => Cons::New { call },
-                _ => Cons::NewProgram { call },
+                _ => Cons::NewProgram { call, own },
             },
         );
         call
@@ -794,8 +798,8 @@ impl Model {
 
     /// A solver-made call `call` through bound value `b`: its arguments
     /// join the merged call's, its result is the merged call's.
-    fn join_merged(&mut self, call: CallId, b: u32, k: u8) {
-        let m = self.bound_merged(b, k);
+    fn join_merged(&mut self, call: CallId, b: u32, k: u8, own: Option<BuiltinNs>) {
+        let m = self.bound_merged(b, k, own);
         if m == call {
             return;
         }
@@ -813,8 +817,15 @@ impl Model {
     }
 
     pub(super) fn bound_arg_list(&self, b: u32, c: &CallSite) -> crate::model::ArgList {
-        if self.bound_list_spread.contains_key(&b) || !c.spread.is_empty() {
-            crate::model::ArgList::Projected
+        use crate::model::ArgList;
+        let bound = self.bound[b as usize].3;
+        if self.bound_list_spread.contains_key(&b) {
+            ArgList::Projected
+        } else if c.arg_list == ArgList::Listed && bound == ArgList::Complete {
+            // The bound arguments, then the list by index.
+            ArgList::Listed
+        } else if !c.spread.is_empty() {
+            ArgList::Projected
         } else {
             c.arg_list.prepend(self.bound[b as usize].3)
         }
@@ -911,6 +922,77 @@ impl Model {
     /// reader outside it must not wait with it.
     pub(crate) fn spread_elems_of(&mut self, s: NodeId) -> NodeId {
         self.spread_read(SpreadProjection::Builtin(s))
+    }
+
+    /// Argument position `i` of `call` as a builtin that names its parameters
+    /// reads it (ECMA-262 7.3.13 Call(F, V, argumentsList): the same list
+    /// whatever way made the call). `None`: the call has no such argument.
+    ///
+    /// Without a spread: `args[i]`. With one, the position's own node: a list
+    /// in index order (`ArgList::Listed`) and the one last spread of a source
+    /// call (rule SPREAD-POS) are read under the position's index; any other
+    /// spread gives every element and every argument it may shift there
+    /// (`builtin_args_view`). Such a list may end before `i`: the node also
+    /// holds undefined.
+    pub(crate) fn builtin_arg_at(&mut self, call: CallId, i: usize) -> Option<NodeId> {
+        if self.calls[call as usize].spread.is_empty() {
+            return self.calls[call as usize].arg(i).copied();
+        }
+        let raw = self.spread_view_source.get(&call).copied().unwrap_or(call);
+        let c = self.calls[raw as usize].clone();
+        let listed = c.arg_list == crate::model::ArgList::Listed && c.spread.len() == 1;
+        let fixed = match c.spread_pos {
+            _ if listed => c.args.len(),
+            Some(sp) if c.spread.len() == 1 => sp.fixed as usize,
+            _ => 0,
+        };
+        if i < fixed {
+            return c.args.get(i).copied();
+        }
+        if let Some(&n) = self.spread_arg_nodes.get(&(raw, i as u32)) {
+            return Some(n);
+        }
+        let n = self.node_l("spread-arg-at");
+        self.spread_arg_nodes.insert((raw, i as u32), n);
+        self.add_prim(n, prim::UNDEF);
+        match c.spread_pos {
+            _ if listed => {
+                let idx = self.index_literal((i - fixed) as u32);
+                let region = self.thrown;
+                self.cons(
+                    c.spread[0],
+                    Cons::IdxLoad {
+                        idx,
+                        dst: n,
+                        shape: 0,
+                        enumerable: false,
+                        kept: false,
+                        conv: false,
+                        region,
+                    },
+                );
+            }
+            Some(sp) if c.spread.len() == 1 => {
+                self.spread_pos_bind(c.spread[0], sp, &[(i, n)]);
+            }
+            _ => {
+                let view = self.builtin_args_view(raw);
+                if let Some(a) = self.calls[view as usize].arg(i).copied() {
+                    self.edge(a, n);
+                }
+                // `PERRY_FACTS_REACH_SPREAD_ARGS=0`: the call as it is.
+                if view == raw {
+                    for &s in &c.spread {
+                        let e = self.spread_elems_of(s);
+                        self.edge(e, n);
+                    }
+                    for &a in &c.args {
+                        self.edge(a, n);
+                    }
+                }
+            }
+        }
+        Some(n)
     }
 
     pub(crate) fn binding_spread(&mut self, s: NodeId, region: NodeId) -> NodeId {
@@ -1464,7 +1546,7 @@ impl Model {
             TokKind::Bound(b) => {
                 self.zs_call_args(call);
                 if self.bound_synth.contains(&call) {
-                    self.join_merged(call, b, 1);
+                    self.join_merged(call, b, 1, None);
                     return;
                 }
                 let (target, _bthis, bargs, _) = self.bound[b as usize].clone();
@@ -1562,9 +1644,16 @@ impl Model {
 
     /// `Cons::NewProgram`: `call` constructs `t` when `t` is a program
     /// constructor, a class or function of the program's code (a bound one
-    /// through its target). A realm constructor (`%Array%`, a builtin
-    /// function value, ⊤'s) is the built-in's own result, already made.
-    pub fn construct_program(&mut self, call: CallId, t: Tok) {
+    /// through its target). Rule R-SPECIES-REALM: with `own` (the intrinsic
+    /// the built-in's own result stands for, `%Array%` for
+    /// ArraySpeciesCreate, `Array.from` and `Array.of`) that one token is
+    /// the own result, already made, and every other value (another realm
+    /// constructor, a builtin function value, ⊤) is constructed as `new`
+    /// constructs it (ECMA-262 10.4.2.3 step 8, 23.1.2.1 steps 5.a and
+    /// 11.a, 23.1.2.3 step 4.a); its result is the call's, which the
+    /// built-in returns. Without `own` every realm constructor is the
+    /// built-in's own result.
+    pub fn construct_program(&mut self, call: CallId, t: Tok, own: Option<BuiltinNs>) {
         match self.toks[t as usize] {
             TokKind::ClassObj(tm)
                 if self.promise_cap_calls.contains(&call)
@@ -1601,7 +1690,7 @@ impl Model {
                 // target may hold bound values again, so it joins `b`'s one
                 // merged construct instead of nesting (as `Cons::New` does).
                 if self.bound_synth.contains(&call) {
-                    self.join_merged(call, b, 2);
+                    self.join_merged(call, b, 2, own);
                     return;
                 }
                 let (target, _bthis, bargs, _) = self.bound[b as usize].clone();
@@ -1636,8 +1725,10 @@ impl Model {
                     return;
                 };
                 self.bound_synth.insert(call2);
-                self.cons(target, Cons::NewProgram { call: call2 });
+                self.cons(target, Cons::NewProgram { call: call2, own });
             }
+            TokKind::Builtin(ns) if own == Some(ns) => {}
+            _ if own.is_some() && !self.species_realm_sabotage => self.construct(call, t),
             _ => {}
         }
     }

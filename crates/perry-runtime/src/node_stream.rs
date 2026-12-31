@@ -64,8 +64,9 @@ pub use event_emitter::validate_max_listeners;
 // node EventEmitter instance state (EventEmitter.init) and the prototype defaults.
 pub(crate) use event_emitter::{
     StreamEvents, init_event_emitter_capture, init_event_emitter_state,
-    init_event_emitter_state_with_presence, install_event_emitter_prototype_state,
-    new_events_object, new_stream_events_object, set_shape_mode,
+    init_event_emitter_state_with_presence, init_fresh_emitter,
+    install_event_emitter_prototype_state, new_events_object, new_stream_events_object,
+    set_shape_mode,
 };
 pub use event_emitter::{
     js_node_stream_method_event_names, js_node_stream_method_get_max_listeners,
@@ -860,36 +861,6 @@ fn push_value(stream: f64, chunk: f64, encoding: i32) -> Option<f64> {
     Some(append_readable_output_chunk(stream, chunk))
 }
 
-fn append_readable_output_chunk(stream: f64, chunk: f64) -> f64 {
-    let added = if readable_object_mode(stream) {
-        1.0
-    } else {
-        readable_chunk_len(stream, chunk) as f64
-    };
-    let prev = get_hidden_value(stream, hidden_buffered_key()).unwrap_or(0.0);
-    let total = prev + added;
-    set_hidden_value(stream, StateData::ReadableBuffered, total);
-    if added > 0.0 {
-        push_readable_buffered_chunk(stream, chunk);
-        mark_readable_live_push(stream);
-        schedule_readable_event(stream);
-        if readable_is_flowing(stream)
-            && !should_defer_initial_data_emit(stream)
-            && !read_is_sync(stream)
-            && pending_readable_chunk_count(stream) == 0
-        {
-            consume_readable_buffered_front_on_live_emit(stream, chunk);
-            emit_readable_data(stream, chunk);
-        } else {
-            buffer_pending_readable_chunk(stream, chunk);
-            if readable_is_flowing(stream) && !should_defer_initial_data_emit(stream) {
-                read_more::schedule_flow(stream);
-            }
-        }
-    }
-    total
-}
-
 fn decode_readable_chunk_for_encoding(stream: f64, chunk: f64) -> Option<f64> {
     let Some(encoding) = readable_encoding_tag(stream) else {
         return Some(chunk);
@@ -1187,10 +1158,8 @@ fn unshift_chunk(stream: f64, chunk: f64, encoding: i32) -> f64 {
         destroy_stream(stream, readable_unshift_after_end_error());
         return f64::from_bits(TAG_FALSE);
     }
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let stream = scope.root_nanbox_f64(stream);
-    let chunk = unshifted_chunk(&stream, chunk, encoding);
-    let stream = stream.get_nanbox_f64();
+    let chunk = unshifted_chunk(&rooted, chunk, encoding);
+    let stream = rooted.get_nanbox_f64();
     let added = read_more::chunk_units(stream, chunk);
     let prev = get_hidden_value(stream, hidden_buffered_key()).unwrap_or(0.0);
     let total = prev + added;
@@ -1206,7 +1175,8 @@ fn unshift_chunk(stream: f64, chunk: f64, encoding: i32) -> f64 {
             unshift_pending_readable_chunk(stream, chunk);
         }
     }
-    let hwm = get_hidden_value(stream, hidden_hwm_key()).unwrap_or_else(|| default_hwm(false));
+    // The 'data' listeners can collect.
+    let hwm = read_more::high_water_mark(rooted.get_nanbox_f64());
     if total < hwm {
         f64::from_bits(TAG_TRUE)
     } else {
@@ -1268,19 +1238,15 @@ extern "C" fn ns_unpipe1(
     dest: f64,
 ) -> f64 {
     let stream = this_value(closure, this);
-    if dest.to_bits() == TAG_UNDEFINED {
-        unpipe_all_destinations(stream);
-    } else {
-        unpipe_destination(stream, dest);
-    }
-    stream
+    unpipe(stream, dest)
 }
 
 mod pipe_listeners;
 use pipe_listeners::{
-    destination_listener, finish_pipe_destination, pipe_close_callback, pipe_drain_callback,
-    pipe_error_callback, pipe_finish_callback, pipe_finish_destination_callback,
-    pipe_listener_value, pipe_unpipe_callback, set_pipe_listener_captures,
+    destination_listener, finish_pipe_destination, forget_drain_of, pause_until_drained,
+    pipe_close_callback, pipe_error_callback, pipe_finish_callback,
+    pipe_finish_destination_callback, pipe_listener_value, pipe_unpipe_callback,
+    set_pipe_listener_captures,
 };
 
 fn install_pipe_destination_listeners(src: f64, dest: f64) {
@@ -1328,28 +1294,6 @@ fn install_pipe_destination_listeners(src: f64, dest: f64) {
     ] {
         destination_listener(dest.get_nanbox_f64(), event, value(listener), false);
     }
-}
-
-/// A destroyed source never resumes, and its `pause()` does nothing: each chunk
-/// it still hands out to a full destination would add one more listener.
-fn add_pipe_drain_listener(src: f64, dest: f64) {
-    if stream_destroyed(src) {
-        return;
-    }
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let src = scope.root_nanbox_f64(src);
-    let dest = scope.root_nanbox_f64(dest);
-    let listener = scope.root_raw_mut_ptr(js_closure_alloc(
-        crate::fn_info!(pipe_drain_callback, 0; with_declared(0)),
-        3,
-    ));
-    let value = listener.with_const_ptr(pipe_listener_value);
-    listener.with_mut_ptr(|listener| {
-        js_closure_set_capture_f64(listener, 0, src.get_nanbox_f64());
-        js_closure_set_capture_f64(listener, 1, dest.get_nanbox_f64());
-        js_closure_set_capture_f64(listener, 2, value);
-    });
-    destination_listener(dest.get_nanbox_f64(), b"drain", value, false);
 }
 
 fn schedule_pipe_destination_finish(dest: f64) {
@@ -2171,12 +2115,7 @@ pub extern "C" fn js_node_stream_method_pipe(stream_handle: i64, dest: f64, opti
 #[unsafe(no_mangle)]
 pub extern "C" fn js_node_stream_method_unpipe(stream_handle: i64, dest: f64) -> f64 {
     let stream = stream_value_from_handle(stream_handle);
-    if dest.to_bits() == TAG_UNDEFINED {
-        unpipe_all_destinations(stream);
-    } else {
-        unpipe_destination(stream, dest);
-    }
-    stream
+    unpipe(stream, dest)
 }
 
 #[unsafe(no_mangle)]
@@ -2280,6 +2219,8 @@ use pipeline::*;
 mod readwrite;
 pub use readwrite::*;
 
+mod chunk_lists;
+use chunk_lists::*;
 mod compose;
 pub(crate) mod eos;
 mod live_pipeline;

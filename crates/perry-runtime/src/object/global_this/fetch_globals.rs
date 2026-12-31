@@ -700,7 +700,7 @@ fn realm_setup(phases: RealmPhases, poison: bool) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_global_or_console_property_by_name(
+pub(crate) unsafe extern "C" fn js_global_or_console_property_by_name(
     key: *const crate::StringHeader,
 ) -> f64 {
     if !key.is_null() {
@@ -1232,7 +1232,7 @@ fn is_uncallable_builtin_super_parent_class_id(class_id: u32) -> bool {
 /// preserving the prior behavior for every other
 /// runtime-value parent (Effect's `Data.Class`, etc.).
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_fetch_or_value_super(
+pub(crate) unsafe extern "C-unwind" fn js_fetch_or_value_super(
     parent_val: f64,
     this_box: f64,
     args_ptr: *const f64,
@@ -1607,6 +1607,24 @@ pub unsafe extern "C-unwind" fn js_fetch_or_value_super(
         .is_some()
         {
             return undef;
+        }
+    }
+    // These two classes throw when they are called. What they construct becomes
+    // `this`, as the handle that a call of the other crypto classes returns does.
+    if let Some((module, method)) = bound_native_parent.as_ref()
+        && super::super::native_module::normalize_native_module_alias(module.as_str()) == "crypto"
+        && matches!(method.as_str(), "KeyObject" | "X509Certificate")
+    {
+        // An export read by its name constructs by itself: the program need
+        // not have installed the module's constructors.
+        let instance =
+            super::super::native_module::static_export_construct(parent_val, args_ptr, args_len)
+                .or_else(|| {
+                    crate::object::nm_ctor_lookup("crypto")
+                        .and_then(|construct| construct("crypto", method, args_ptr, args_len))
+                });
+        if let Some(instance) = instance {
+            return instance;
         }
     }
     // `class X extends Temporal.<Type>` (non-spread `super(a, b)`): a Temporal

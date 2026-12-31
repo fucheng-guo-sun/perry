@@ -6,16 +6,18 @@
 
 /// The `dayPeriod` option a component format still writes: none beside an
 /// hour on a 24-hour clock (de `{hour, dayPeriod}` is `00 Uhr`).
-pub(super) fn effective(
-    day_period: Option<String>,
+pub(super) fn effective<'a>(
+    day_period: Option<&'a str>,
     has_hour: bool,
     hour_cycle: &str,
-) -> Option<String> {
+) -> Option<&'a str> {
     day_period.filter(|_| !(has_hour && matches!(hour_cycle, "h23" | "h24")))
 }
 
 #[cfg(feature = "intl-datetime")]
 pub(super) use data::flexible_parts;
+#[cfg(feature = "intl-datetime")]
+pub(crate) use data::name;
 
 #[cfg(not(feature = "intl-datetime"))]
 pub(super) fn flexible_parts(
@@ -63,7 +65,11 @@ mod data {
 
     /// Noon at 12:00:00 where the rule set has it, else the hour's period;
     /// midnight is never written. Without a rule set or a name, am/pm.
-    fn name(locale: &str, option: &str, (hour, minute, second): (u32, u32, u32)) -> Option<String> {
+    pub(crate) fn name(
+        locale: &str,
+        option: &str,
+        (hour, minute, second): (u32, u32, u32),
+    ) -> Option<String> {
         let width = match option {
             "long" => "wide",
             "narrow" => "narrow",

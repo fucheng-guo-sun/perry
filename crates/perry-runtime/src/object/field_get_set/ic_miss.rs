@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::class_registry::dispatch::MethodParams;
 use crate::object::descriptor_state::KeyTarget;
 
 /// Get a field by its string key name, returned as f64 (raw JSValue bits)
@@ -1480,6 +1481,15 @@ fn class_field_add_slow(receiver: f64, key: f64, value: f64) -> f64 {
     let receiver = scope.root_nanbox_f64(receiver);
     let key = scope.root_nanbox_f64(key);
     let value = scope.root_nanbox_f64(value);
+    // A class object owns `prototype` without storing it: a static field with
+    // that computed key cannot redefine it.
+    if crate::object::property_ops::set::key_equals(key.get_nanbox_f64(), b"prototype")
+        && crate::object::class_registry::is_class_object_value(receiver.get_nanbox_f64())
+    {
+        crate::object::object_ops::throw_object_type_error(
+            b"Classes may not have a static property named 'prototype'",
+        );
+    }
     let predecessor = unsafe { class_field_chain::predecessor(receiver.get_nanbox_f64()) };
     let stored = unsafe {
         crate::object::define_own_data::define_own_data_from_shape(
@@ -1566,11 +1576,16 @@ pub extern "C" fn js_private_guard(
         brand_owner,
         declaring_class_id,
         field_name,
-        kind,
-        op,
+        PrivateOp { kind, op },
         true,
         crate::exception::frame_mark(),
     )
+}
+
+/// The kind of member and what the access does.
+struct PrivateOp {
+    kind: u32,
+    op: u32,
 }
 
 /// The body of [`js_private_guard`]. `record_hints == false` performs the same
@@ -1581,8 +1596,7 @@ fn private_guard_checked(
     brand_owner: f64,
     declaring_class_id: u32,
     field_name_bytes: &[u8],
-    kind: u32,
-    op: u32,
+    PrivateOp { kind, op }: PrivateOp,
     record_hints: bool,
     mark: usize,
 ) -> f64 {
@@ -1601,9 +1615,12 @@ fn private_guard_checked(
         private_guard_record_access(
             declaring_class_id,
             proof.name,
-            kind,
-            false,
-            is_write,
+            PrivateAccess {
+                kind,
+                is_static: false,
+                is_write,
+                on_constructor: false,
+            },
             None,
             record_hints,
             mark,
@@ -1685,9 +1702,12 @@ fn private_guard_checked(
     private_guard_record_access(
         declaring_class_id,
         interned.unwrap_or(""),
-        kind,
-        is_static,
-        is_write,
+        PrivateAccess {
+            kind,
+            is_static,
+            is_write,
+            on_constructor: private_static_receiver_is_constructor(obj_root.get_nanbox_f64()),
+        },
         access_owner,
         record_hints,
         mark,

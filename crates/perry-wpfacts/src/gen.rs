@@ -13,6 +13,7 @@ mod define_keys;
 mod export;
 mod exports_key;
 mod for_in;
+mod forin_self;
 pub(crate) mod glue;
 mod heritage;
 pub(crate) mod in_bounds;
@@ -279,6 +280,9 @@ pub struct Gen<'a> {
     /// Negative control of rule AND-JOIN (`gen/narrow.rs`,
     /// `PERRY_FACTS_SABOTAGE=andjoin`): the right operand's side alone.
     pub and_join_sabotage: bool,
+    /// `PERRY_FACTS_SABOTAGE=liteq`: rule R-LIT-EQ narrows where `x === s`
+    /// is false too.
+    pub lit_eq_sabotage: bool,
     /// Negative control (`PERRY_FACTS_SABOTAGE=g1true`): a failed
     /// `x.f === true` is taken for a falsy `x.f`.
     pub g1_sabotage: bool,
@@ -419,6 +423,9 @@ pub struct Gen<'a> {
     /// A presence narrowing's nodes (`gen/narrow.rs`) -> the node narrowed.
     pub(crate) presence_src: crate::pts::FxHashMap<NodeId, NodeId>,
     pub(crate) tail_rest: Option<NodeId>,
+    /// Rule R-FORIN-SELF (`gen/forin_self.rs`): the right side of the store
+    /// `X[k] = f(.., X[k], ..)` being walked.
+    pub(crate) forin_self: Option<forin_self::Pending>,
     /// Negative control `nativeexport`: an import of a body-less extern
     /// binds nothing (the pre-NATRET1 empty callee), `link_exports`.
     pub native_export_sabotage: bool,
@@ -654,8 +661,9 @@ pub struct Gen<'a> {
     /// `params_inner`).
     pub(crate) default_args: FxHashMap<(u32, u32), NodeId>,
     /// Rule PARAM-ENTRY: a parameter the body writes, by (module, local):
-    /// its argument node, what the calls pass (`register_fn`); the body's
-    /// reads before its first write see it (`narrow_enter`).
+    /// its argument node, what the calls pass (`register_fn`; for a rest
+    /// parameter the node of the array a call makes); the body's reads
+    /// before its first write see it (`narrow_enter`).
     pub(crate) entry_args: FxHashMap<(u32, u32), NodeId>,
     /// The constant first argument of the call `call_expr` is lowering,
     /// taken by `call_with` (`Model::call_lit`).
@@ -1026,6 +1034,7 @@ impl<'a> Gen<'a> {
             module_lets: Default::default(),
             cell_guard_sabotage: false,
             and_join_sabotage: false,
+            lit_eq_sabotage: false,
             g1_sabotage: false,
             elem_guard_sabotage: false,
             elem_clean: Default::default(),
@@ -1080,6 +1089,7 @@ impl<'a> Gen<'a> {
             tail_terms: Default::default(),
             presence_src: Default::default(),
             tail_rest: None,
+            forin_self: None,
             native_export_sabotage: false,
             ns_var_early_sabotage: false,
             ext_result_sabotage: false,
@@ -1611,6 +1621,11 @@ impl<'a> Gen<'a> {
                     false => n,
                 };
                 self.m.add_tok(made, at);
+                // Rule PARAM-ENTRY for a rest parameter: until the body's
+                // first write it is the object the call made (10.2.11).
+                if made != n && entry.contains(&p.id) {
+                    self.entry_args.insert((mi, p.id), made);
+                }
                 let fa = self.m.field_any(at);
                 if let Some(ao) = &p.arguments_object {
                     arguments = Some((made, ao.strict));

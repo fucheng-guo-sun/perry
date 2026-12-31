@@ -42,7 +42,7 @@ use super::super::{
 };
 use super::ModuleWalk;
 use super::import_helpers::collect_js_module_imports;
-use super::import_meta_require::import_meta_require_may_apply;
+use super::import_meta_require::{import_meta_require_may_apply, name_created_requires};
 use super::json_module::synthesize_json_module;
 use super::node_specifier_literals;
 use super::static_require_transform::transform_static_literal_requires_with_bunfs;
@@ -131,9 +131,11 @@ pub(super) fn route(canonical: &Path, inputs: &RouteInputs) -> Route {
 
 /// The settings source preparation reads. All are fixed before the walk.
 pub(super) struct PrepInputs<'a> {
+    pub(super) project_root: &'a Path,
     pub(super) target: Option<&'a str>,
     pub(super) compile_packages: &'a HashSet<String>,
     pub(super) package_wildcard: Option<&'a PackageWildcard>,
+    pub(super) watcher_original: bool,
     pub(super) native_addon_paths: &'a BTreeMap<PathBuf, String>,
     pub(super) bunfs_root: Option<&'a Path>,
     pub(super) debug_symbols: bool,
@@ -147,9 +149,11 @@ pub(super) struct PrepInputs<'a> {
 impl<'a> PrepInputs<'a> {
     pub(super) fn of(config: &WalkConfig<'a>, target: Option<&'a str>) -> Self {
         Self {
+            project_root: config.project_root,
             target,
             compile_packages: config.compile_packages,
             package_wildcard: config.package_wildcard,
+            watcher_original: config.npm_package_answers("@parcel/watcher"),
             native_addon_paths: config.native_addon_paths,
             bunfs_root: config.bunfs_root,
             debug_symbols: config.debug_symbols || config.strict_eval || config.checks_stdlib_uses,
@@ -167,9 +171,11 @@ impl<'a> PrepInputs<'a> {
 /// (never with `--bunfs-root`), taken when the walk starts.
 #[derive(PartialEq)]
 struct PrepConfig {
+    project_root: PathBuf,
     target: Option<String>,
     compile_packages: HashSet<String>,
     package_wildcard: Option<PackageWildcard>,
+    watcher_original: bool,
     native_addon_paths: BTreeMap<PathBuf, String>,
     debug_symbols: bool,
     cjs_demanded_exports: BTreeMap<PathBuf, BTreeSet<String>>,
@@ -184,9 +190,11 @@ impl PrepConfig {
             return None;
         }
         Some(Self {
+            project_root: ctx.project_root.clone(),
             target: target.map(str::to_string),
             compile_packages: ctx.compile_packages.clone(),
             package_wildcard: ctx.package_wildcard.clone(),
+            watcher_original: WalkConfig::of(ctx).npm_package_answers("@parcel/watcher"),
             native_addon_paths: ctx.native_addon_paths.clone(),
             debug_symbols: ctx.debug_symbols || ctx.strict_eval || ctx.checks_stdlib_uses(),
             cjs_demanded_exports: ctx.cjs_demanded_exports.clone(),
@@ -200,9 +208,11 @@ impl PrepConfig {
     /// change only the modules they name, and the closed-world bit, which
     /// changes only the CommonJS-wrapped modules.
     fn same_except_demand(&self, other: &Self) -> bool {
-        self.target == other.target
+        self.project_root == other.project_root
+            && self.target == other.target
             && self.compile_packages == other.compile_packages
             && self.package_wildcard == other.package_wildcard
+            && self.watcher_original == other.watcher_original
             && self.native_addon_paths == other.native_addon_paths
             && self.debug_symbols == other.debug_symbols
             && self.expression_defines == other.expression_defines
@@ -211,9 +221,11 @@ impl PrepConfig {
 
     fn inputs(&self) -> PrepInputs<'_> {
         PrepInputs {
+            project_root: &self.project_root,
             target: self.target.as_deref(),
             compile_packages: &self.compile_packages,
             package_wildcard: self.package_wildcard.as_ref(),
+            watcher_original: self.watcher_original,
             native_addon_paths: &self.native_addon_paths,
             bunfs_root: None,
             debug_symbols: self.debug_symbols,
@@ -369,6 +381,9 @@ pub(super) fn prepare_from_raw(
                 compile_packages: Some(RequirePackages {
                     listed: inputs.compile_packages,
                     wildcard: inputs.package_wildcard,
+                    watcher_original: inputs.watcher_original,
+                    project_root: Some(inputs.project_root),
+                    bunfs_root: inputs.bunfs_root,
                 }),
                 native_addon_paths: Some(inputs.native_addon_paths),
                 demanded_exports: inputs.cjs_demanded_exports.get(canonical),
@@ -404,8 +419,8 @@ pub(super) fn prepare_from_raw(
     // delta to the prefix so the wrapped-line → original-line subtraction is
     // computed against the FINAL parsed source.
     let lines_before_transform = source.bytes().filter(|&b| b == b'\n').count();
-    let source = if perry_hir::NATIVE_FRONTEND_HOST {
-        source
+    let (source, required) = if perry_hir::NATIVE_FRONTEND_HOST {
+        (source, HashSet::new())
     } else {
         transform_static_literal_requires_with_bunfs(
             &source,
@@ -415,6 +430,11 @@ pub(super) fn prepare_from_raw(
             inputs.bunfs_root,
             !was_cjs_wrapped,
         )
+    };
+    let source = if was_cjs_wrapped || required.is_empty() {
+        source
+    } else {
+        name_created_requires(source, canonical, inputs.bunfs_root, &required)
     };
     // #8547: a builtin reached through `require("http")` never appears in the
     // ESM import walk, so `needs_stdlib` stayed false, the link came out

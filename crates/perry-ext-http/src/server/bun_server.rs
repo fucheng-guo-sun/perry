@@ -937,7 +937,8 @@ pub(crate) fn process_pending_promises() -> i32 {
             route: None,
             h2_stream_handle: 0,
             h2_stream_headers: Vec::new(),
-            is_check_continue: false,
+            hostless: false,
+            expect: crate::server::http_server::Expect::Nothing,
         };
         settle_value(&mut context, &entry.fetch, entry.promise.get(), entry.stage);
     }

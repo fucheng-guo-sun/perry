@@ -489,6 +489,10 @@ pub struct ProgramFacts {
     /// (`Model::array_iteration_writes`); `None`: compiled code never
     /// changes it. Interpreted code writes none (owner rule 2026-11-29).
     pub array_iteration_written: Option<String>,
+    /// Interpreted code may run (`Model::interp_reachable`), and may give an
+    /// Array it holds an own `@@iterator` or another prototype: the claim
+    /// above is then one of the Arrays of [`BindingFacts::unheld_arrays`].
+    pub arrays_may_be_held: bool,
     /// GUARDS1: compiled code may write a typed view's metadata accessors
     /// (`length`, `byteLength`, `byteOffset`, `buffer`) on a typed-array or
     /// Buffer prototype or change such a prototype's [[Prototype]], and why
@@ -753,6 +757,8 @@ fn generate<'a>(
     };
     g.m.eq_presence_sabotage = cfg.sabotage.as_deref() == Some("eqpresence");
     g.m.absent_key_sabotage = cfg.sabotage.as_deref() == Some("absentkey");
+    g.m.escrows_sabotage = cfg.sabotage.as_deref() == Some("escrows");
+    g.m.escrow_top_sabotage = cfg.sabotage.as_deref() == Some("escrowtop");
     g.m.prim_eq_sabotage = cfg.sabotage.as_deref() == Some("primeq");
     g.m.prim_eq_sym_sabotage = cfg.sabotage.as_deref() == Some("primeqsym");
     g.m.switch_total_sabotage = cfg.sabotage.as_deref() == Some("switchtotal");
@@ -767,6 +773,7 @@ fn generate<'a>(
     g.m.thrown_call_sabotage = cfg.sabotage.as_deref() == Some("throwncall");
     g.m.protodef_sabotage = sabotage_names(cfg, "protodef");
     g.m.work_sabotage = cfg.sabotage.as_deref() == Some("work");
+    g.m.proxy_fwd_sabotage = cfg.sabotage.as_deref() == Some("proxyfwd");
     g.m.sets.stale_id_sabotage = matches!(
         cfg.sabotage.as_deref(),
         Some("submemo-stale" | "offered-stale")
@@ -797,10 +804,20 @@ fn generate<'a>(
     g.m.copy_len_sabotage = cfg.sabotage.as_deref() == Some("copylen");
     g.m.rest_len_sabotage = cfg.sabotage.as_deref() == Some("restlen");
     g.m.str_finite_sabotage = cfg.sabotage.as_deref() == Some("strfinite");
-    g.m.split_const_sabotage = cfg.sabotage.as_deref() == Some("splitconst");
-    g.m.text_sabotage = ["htmltag", "htmlrun", "textthis", "normkeep"]
+    g.m.replace_sabotage = ["replrecv", "replentry"]
         .into_iter()
         .find(|s| cfg.sabotage.as_deref() == Some(*s));
+    g.m.split_const_sabotage = cfg.sabotage.as_deref() == Some("splitconst");
+    g.m.text_sabotage = [
+        "htmltag",
+        "htmlrun",
+        "textthis",
+        "normkeep",
+        "keyprogtext",
+        "keyprogleaf",
+    ]
+    .into_iter()
+    .find(|s| cfg.sabotage.as_deref() == Some(*s));
     g.m.idx_self.sabotage = cfg.sabotage.as_deref() == Some("idxself");
     g.m.rest_spread_sabotage = match cfg.sabotage.as_deref() {
         Some("restspread") => 1,
@@ -877,6 +894,9 @@ fn generate<'a>(
     g.m.effectread_sabotage = cfg.sabotage.as_deref() == Some("effectread");
     g.m.concat_sabotage = cfg.sabotage.as_deref() == Some("concat");
     g.m.key_concat_sabotage = cfg.sabotage.as_deref() == Some("keyconcat");
+    g.m.sum_const_sabotage = ["sumconst", "sumconst-drop"]
+        .into_iter()
+        .find(|s| cfg.sabotage.as_deref() == Some(s));
     g.m.pfx_head_sabotage = cfg.sabotage.as_deref() == Some("pfxhead");
     g.m.one_mask_sabotage = cfg.sabotage.as_deref() == Some("onemask");
     g.m.mapkeys_wrong = cfg.sabotage.as_deref() == Some("mapkeys-wrong");
@@ -928,7 +948,23 @@ fn generate<'a>(
         Some("obsall" | "obsbirth" | "sharedalone")
     ) || std::env::var("PERRY_FACTS_OBS_ALL").is_ok_and(|v| v == "0");
     g.m.mixed_key_sabotage = cfg.sabotage.as_deref() == Some("mixedkey");
+    g.m.key_union_sabotage = match cfg.sabotage.as_deref() {
+        Some("keyunion-each") => 1,
+        Some("keyunion-drop") => 2,
+        _ => 0,
+    };
     g.m.key_object_sabotage = cfg.sabotage.as_deref() == Some("keyobject");
+    g.m.define_key_sabotage = match cfg.sabotage.as_deref() {
+        Some("defkey-throws") => 1,
+        Some("defkey-never") => 2,
+        Some("defkey-original") => 3,
+        Some("defkey-noname") => 4,
+        Some("defkey-nowiden") => 5,
+        Some("defkey-nosetter") => 6,
+        Some("defkey-onerule") => 7,
+        Some("defkey-realm") => 8,
+        _ => 0,
+    };
     g.m.key_replay_sabotage = match cfg.sabotage.as_deref() {
         Some("keyreplay") => 1,
         Some("keyreplay-nogeneral") => 2,
@@ -968,6 +1004,7 @@ fn generate<'a>(
     g.m.err_proto_sabotage = sabotage_names(cfg, "errproto");
     g.m.holder_written_sabotage = sabotage_names(cfg, "holderwritten");
     g.m.held_arrival_sabotage = sabotage_names(cfg, "heldarrival");
+    g.m.species_realm_sabotage = sabotage_names(cfg, "speciesrealm");
     g.m.ta_from_sabotage = cfg.sabotage.as_deref() == Some("tafrom");
     g.m.bytes_operand_off = !perry_hir::fact_flags::switch_on("PERRY_FACTS_BYTES_OPERAND");
     g.m.bytes_operand_sabotage = cfg.sabotage.as_deref() == Some("bytesoperand");
@@ -1023,6 +1060,11 @@ fn generate<'a>(
     g.m.named_delete_sabotage = cfg.verify_facts && cfg.sabotage.as_deref() == Some("nameddelete");
     g.m.path_copy_sabotage = cfg.sabotage.as_deref() == Some("pathcopy");
     g.m.forin_own_get_sabotage = cfg.sabotage.as_deref() == Some("forinownget");
+    g.m.forin_self_sabotage = match cfg.sabotage.as_deref() {
+        Some("forinself") => 1,
+        Some("forinself-drop") => 2,
+        _ => 0,
+    };
     g.m.assign_index_sabotage = cfg.sabotage.as_deref() == Some("assignindex");
     g.m.forin_meet_sabotage = cfg.sabotage.as_deref() == Some("forinmeet");
     g.m.json_wild_parent_sabotage = cfg.sabotage.as_deref() == Some("jsonwildparent");
@@ -1043,6 +1085,8 @@ fn generate<'a>(
     g.m.map_values = solve::map_vals::enabled();
     g.m.map_values_sabotage = cfg.sabotage.as_deref() == Some("mapvals");
     g.m.map_get_key_sabotage = cfg.sabotage.as_deref() == Some("mapgetkey");
+    g.m.map_obj_keys = g.m.map_values && solve::map_vals::object_keys();
+    g.m.key_sabotage = summary::KeySabotage::named(cfg.sabotage.as_deref());
     booleans::configure(&mut g.m, cfg.sabotage.as_deref());
     g.m.rest_lane_sabotage = cfg.sabotage.as_deref() == Some("restlane");
     g.m.exact_rules = !cfg.no_exact_rules;
@@ -1069,6 +1113,7 @@ fn generate<'a>(
     g.cell_guard_on = std::env::var("PERRY_FACTS_CELL_GUARD").as_deref() != Ok("0");
     g.cell_guard_sabotage = cfg.sabotage.as_deref() == Some("cellguard");
     g.and_join_sabotage = cfg.sabotage.as_deref() == Some("andjoin");
+    g.lit_eq_sabotage = cfg.sabotage.as_deref() == Some("liteq");
     g.g1_sabotage = cfg.sabotage.as_deref() == Some("g1true");
     g.elem_guard_sabotage = cfg.sabotage.as_deref() == Some("elemguard");
     g.sum_guard_on =
@@ -2329,6 +2374,7 @@ fn compute_act<'a>(
         fnproto_bind_written,
         native_extern_sites,
         array_iteration_written,
+        arrays_may_be_held: g.m.interp_reachable(),
         array_iterator_close_written,
         typed_metadata_written,
         array_methods_written,

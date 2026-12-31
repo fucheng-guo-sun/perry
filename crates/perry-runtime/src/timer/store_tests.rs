@@ -6,20 +6,26 @@
 //! empty store would satisfy most of the ordering assertions vacuously.
 
 use super::*;
+use crate::async_hook_slots::AsyncResourceIds;
+use crate::timer::store::Due;
 use std::time::Duration;
 
 fn entry_at(id: i64, class: Class, base: Instant, delay_ms: u64) -> Entry {
     Entry::callback(
-        id,
-        class,
-        base + Duration::from_millis(delay_ms),
-        delay_ms,
+        Due {
+            id,
+            class,
+            deadline: base + Duration::from_millis(delay_ms),
+            delay_ms,
+        },
         0,
         f64::from_bits(crate::value::TAG_UNDEFINED),
         Vec::new(),
         crate::async_context::AsyncContextSnapshot::default(),
-        0,
-        0,
+        AsyncResourceIds {
+            async_id: 0,
+            trigger_async_id: 0,
+        },
         None,
     )
 }
@@ -44,6 +50,98 @@ fn heap_drains_in_deadline_then_creation_order() {
         assert_eq!(order, vec![3, 4, 5, 6, 2, 1]);
         assert_eq!(timers.refed_timers(), 0);
     });
+}
+
+/// `Timeout._idleStart` moves the deadline, keeps creation order at the same
+/// deadline, and takes any finite number. An id that left the store has none.
+#[test]
+fn idle_start_moves_the_deadline() {
+    reset_for_test();
+    let base = Instant::now();
+    let ms = |ms: u64| base + Duration::from_millis(ms);
+    with_current(|timers| {
+        for (id, deadline) in [(1, 12), (2, 10), (3, 10)] {
+            let mut entry = entry_at(id, Class::Timeout, base, deadline);
+            entry.delay_ms = 10;
+            timers.insert_timer(entry);
+        }
+        assert_eq!(timers.idle_start(1, base), Some(2.0));
+        assert!(timers.set_idle_start(1, base, 0.0));
+        assert_eq!(timers.idle_start(1, base), Some(0.0));
+        let order: Vec<i64> =
+            std::iter::from_fn(|| timers.pop_due(ms(10), u64::MAX).map(|entry| entry.id)).collect();
+        assert_eq!(order, [1, 2, 3]);
+        assert_eq!(timers.idle_start(1, base), None);
+        assert!(!timers.set_idle_start(1, base, 0.0));
+
+        for (start, first_due) in [(-1e300, 0), (0.5, 11), (0.0, 10)] {
+            timers.insert_timer(entry_at(4, Class::Timeout, base, 10));
+            assert!(timers.set_idle_start(4, base, start));
+            if first_due > 0 {
+                assert!(timers.pop_due(ms(first_due - 1), u64::MAX).is_none());
+            }
+            assert!(timers.pop_due(ms(first_due), u64::MAX).is_some(), "{start}");
+        }
+        timers.insert_timer(entry_at(5, Class::Timeout, base, 10));
+        assert!(timers.set_idle_start(5, base, f64::MAX));
+        assert!(timers.pop_due(ms(1_000_000_000), u64::MAX).is_none());
+        assert_eq!(timers.refed_timers(), 1);
+    });
+    reset_for_test();
+}
+
+/// A start written in a phase makes nothing due in that phase that was armed
+/// in it, and does not reach the interval whose callback runs.
+#[test]
+fn idle_start_written_in_a_phase_waits_for_the_next() {
+    reset_for_test();
+    let base = Instant::now();
+    let now = base + Duration::from_millis(20);
+    with_current(|timers| {
+        timers.insert_timer(entry_at(1, Class::Interval, base, 5));
+        timers.insert_timer(entry_at(2, Class::Timeout, base, 6));
+        let horizon = timers.begin_phase(now);
+        assert_eq!(timers.next_of_phase(now, horizon).map(|e| e.id), Some(1));
+        assert!(!timers.set_idle_start(1, base, 0.0), "its own callback");
+        timers.insert_timer(entry_at(3, Class::Timeout, base, 60));
+        assert!(timers.set_idle_start(3, base, -1000.0));
+        assert_eq!(timers.next_of_phase(now, horizon).map(|e| e.id), Some(2));
+        assert!(timers.set_idle_start(1, base, 0.0), "another callback");
+        assert!(timers.next_of_phase(now, horizon).is_none());
+
+        let now = now + Duration::from_millis(1);
+        let horizon = timers.begin_phase(now);
+        let mut order = Vec::new();
+        while let Some(entry) = timers.next_of_phase(now, horizon) {
+            order.push(entry.id);
+        }
+        assert_eq!(order, [1, 3]);
+    });
+    reset_for_test();
+}
+
+/// A nested loop in an interval's callback runs phases of its own. The write
+/// that follows in the same callback is still the interval's own.
+#[test]
+fn a_nested_phase_leaves_the_firing_interval() {
+    reset_for_test();
+    let base = Instant::now();
+    let now = base + Duration::from_millis(20);
+    with_current(|timers| {
+        timers.insert_timer(entry_at(1, Class::Interval, base, 5));
+        let horizon = timers.begin_phase(now);
+        assert_eq!(timers.next_of_phase(now, horizon).map(|e| e.id), Some(1));
+
+        let outer = timers.phase_state();
+        let nested = timers.begin_phase(now);
+        while timers.next_of_phase(now, nested).is_some() {}
+        timers.restore_phase(outer);
+
+        assert!(!timers.set_idle_start(1, base, 0.0));
+        assert!(timers.next_of_phase(now, horizon).is_none());
+        assert!(timers.set_idle_start(1, base, 0.0), "after the callback");
+    });
+    reset_for_test();
 }
 
 /// An entry created during a phase carries a sequence number past the phase's
@@ -205,6 +303,70 @@ fn refresh_re_arms_at_the_original_delay() {
             "refresh must not re-ref an unref'd handle"
         );
     });
+}
+
+/// A one-shot that a program holds stays reachable while its callback and the
+/// microtasks of it run, in no heap: `refresh()` arms it for a later phase, a
+/// clear ends it, and nothing counts it as pending.
+#[test]
+fn a_fired_one_shot_can_be_refreshed_until_its_microtasks_ran() {
+    reset_for_test();
+    let base = Instant::now();
+    let now = base + Duration::from_millis(20);
+    let held = |id| {
+        let mut entry = entry_at(id, Class::Timeout, base, 5);
+        entry.js_handle = 1.0;
+        entry.async_id = 7;
+        entry
+    };
+    with_current(|timers| {
+        for id in 1..=4 {
+            timers.insert_timer(held(id));
+        }
+        let horizon = timers.begin_phase(now);
+
+        // 1: refreshed in its callback.
+        assert_eq!(timers.next_of_phase(now, horizon).map(|e| e.id), Some(1));
+        assert_eq!(timers.refed_timers(), 3);
+        assert_eq!(timers.timeout_resource_count(), 3);
+        assert!(!timers.set_idle_start(1, base, 0.0), "it is not armed");
+        assert!(timers.set_ref(1, false) && timers.set_ref(1, true));
+        assert_eq!(timers.refed_timers(), 3, "a ref does not arm it");
+        assert!(timers.take_over(1).is_none(), "its resource goes on");
+        assert!(timers.refresh(1, now));
+        assert!(!timers.end_callback(1, true));
+        assert!(timers.forget_fired(1).is_none(), "it is armed");
+
+        // 2: refreshed in a microtask.
+        assert_eq!(timers.next_of_phase(now, horizon).map(|e| e.id), Some(2));
+        assert!(timers.end_callback(2, true));
+        assert_eq!(timers.take_over(2), Some(1.0));
+        assert!(timers.refresh(2, now));
+        assert!(timers.forget_fired(2).is_none());
+
+        // 3: cleared in its callback, with one `destroy` for its resource.
+        assert_eq!(timers.next_of_phase(now, horizon).map(|e| e.id), Some(3));
+        assert_eq!(
+            timers.remove_by_id(3, |_| true).map(|e| e.async_id),
+            Some(7)
+        );
+        assert!(!timers.refresh(3, now));
+        assert!(!timers.end_callback(3, true));
+
+        // 4: left alone.
+        assert_eq!(timers.next_of_phase(now, horizon).map(|e| e.id), Some(4));
+        assert!(timers.end_callback(4, true));
+        assert!(timers.forget_fired(4).is_some());
+        assert!(!timers.refresh(4, now));
+
+        assert!(timers.next_of_phase(now, horizon).is_none());
+        let later = now + Duration::from_millis(5);
+        let horizon = timers.begin_phase(later);
+        let order: Vec<i64> =
+            std::iter::from_fn(|| timers.next_of_phase(later, horizon).map(|e| e.id)).collect();
+        assert_eq!(order, [1, 2]);
+    });
+    reset_for_test();
 }
 
 /// The check queue is FIFO, skips cancelled entries without disturbing the rest

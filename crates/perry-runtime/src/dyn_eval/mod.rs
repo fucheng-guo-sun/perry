@@ -80,6 +80,32 @@ pub(crate) struct InterpFn {
     /// Whether assignments in this function use strict PutValue semantics.
     pub strict: bool,
     pub node_functions: RefCell<HashMap<usize, Rc<InterpFn>>>,
+    /// What a call has to set up before the first statement runs.
+    pub prologue: Prologue,
+}
+
+/// The part of a call's set-up that the text decides (prepass).
+pub(crate) struct Prologue {
+    /// The text may read `arguments`: by name, or through a direct `eval`.
+    /// Nested functions count, so an arrow finds the object of its owner.
+    /// Not so when a plain parameter has that name and hides the object.
+    pub reads_arguments: bool,
+    /// The text may hold a direct `eval`.
+    pub may_eval: bool,
+    /// When every parameter is a plain name: the names a call binds, each
+    /// once, with the parameter that gives its value (`None`: `undefined`).
+    /// `None` when a parameter runs code (a pattern or a default).
+    pub names: Option<Vec<(String, Option<usize>)>>,
+}
+
+impl Default for Prologue {
+    fn default() -> Self {
+        Prologue {
+            reads_arguments: true,
+            may_eval: true,
+            names: None,
+        }
+    }
 }
 
 pub(crate) enum InterpBody {
@@ -542,6 +568,7 @@ fn eval_script_in_entered(
         strings_allowed,
         wasm_allowed,
         owner_fn: script_id,
+        may_eval: true,
     };
     let _ = interp::exec_script_stmts(&ctx, statements, env_idx);
     let result = root_get(ret_idx);
@@ -562,24 +589,37 @@ pub(crate) fn eval_direct_in(
         source,
         global_this,
         intrinsics,
-        caller_env,
-        caller_variable_env,
-        strings_allowed,
-        wasm_allowed,
-        false,
+        CallerScope {
+            caller_env,
+            caller_variable_env,
+            strings_allowed,
+            wasm_allowed,
+            inherited_strict: false,
+        },
         global_this,
     )
+}
+
+/// The scope of the caller of a direct eval.
+struct CallerScope {
+    caller_env: f64,
+    caller_variable_env: f64,
+    strings_allowed: bool,
+    wasm_allowed: bool,
+    inherited_strict: bool,
 }
 
 fn eval_direct_in_context(
     source: &str,
     global_this: f64,
     intrinsics: f64,
-    caller_env: f64,
-    caller_variable_env: f64,
-    strings_allowed: bool,
-    wasm_allowed: bool,
-    inherited_strict: bool,
+    CallerScope {
+        caller_env,
+        caller_variable_env,
+        strings_allowed,
+        wasm_allowed,
+        inherited_strict,
+    }: CallerScope,
     this_value: f64,
 ) -> f64 {
     // Interpreted code reaches `process`/`console` by name.
@@ -589,11 +629,13 @@ fn eval_direct_in_context(
             source,
             global_this,
             intrinsics,
-            caller_env,
-            caller_variable_env,
-            strings_allowed,
-            wasm_allowed,
-            inherited_strict,
+            CallerScope {
+                caller_env,
+                caller_variable_env,
+                strings_allowed,
+                wasm_allowed,
+                inherited_strict,
+            },
             this_value,
         )
     })
@@ -603,11 +645,13 @@ fn eval_direct_in_entered(
     source: &str,
     global_this: f64,
     intrinsics: f64,
-    caller_env: f64,
-    caller_variable_env: f64,
-    strings_allowed: bool,
-    wasm_allowed: bool,
-    inherited_strict: bool,
+    CallerScope {
+        caller_env,
+        caller_variable_env,
+        strings_allowed,
+        wasm_allowed,
+        inherited_strict,
+    }: CallerScope,
     this_value: f64,
 ) -> f64 {
     let base = roots_len();
@@ -645,6 +689,7 @@ fn eval_direct_in_entered(
         strings_allowed,
         wasm_allowed,
         owner_fn: script_id,
+        may_eval: true,
     };
     let _ = interp::exec_direct_eval_stmts(&ctx, statements, lexical_env_idx, variable_env_idx);
     let result = root_get(ret_idx);
@@ -667,6 +712,7 @@ fn register_script(statements: Vec<ast::Stmt>) -> (f64, function_owner::Function
         hoisted_vars: Vec::new(),
         strict,
         node_functions: RefCell::new(HashMap::new()),
+        prologue: Prologue::default(),
     });
     let pin = function_owner::pin_function(id).expect("just registered script");
     (id, pin)
@@ -878,11 +924,13 @@ pub extern "C" fn js_eval_in_scope(
         &text,
         global.get_nanbox_f64(),
         global.get_nanbox_f64(),
-        env.get_nanbox_f64(),
-        variable_env.get_nanbox_f64(),
-        true,
-        true,
-        crate::value::js_is_truthy(strict) != 0,
+        CallerScope {
+            caller_env: env.get_nanbox_f64(),
+            caller_variable_env: variable_env.get_nanbox_f64(),
+            strings_allowed: true,
+            wasm_allowed: true,
+            inherited_strict: crate::value::js_is_truthy(strict) != 0,
+        },
         this_value.get_nanbox_f64(),
     )
 }

@@ -186,8 +186,10 @@ pub(super) const COMPILE_ENV_VARS: &[&str] = &[
     "PERRY_FACTS_LITACCKEY",
     "PERRY_FACTS_LITERAL_STRINGS",
     "PERRY_FACTS_LITPOS",
+    "PERRY_FACTS_LIT_EQ",
     "PERRY_FACTS_LOADREGION",
     "PERRY_FACTS_LOCAL_RANGES",
+    "PERRY_FACTS_MAP_OBJECT_KEYS",
     "PERRY_FACTS_MAP_VALUES",
     "PERRY_FACTS_MAX_MEMORY",
     "PERRY_FACTS_MAX_PTS",
@@ -746,6 +748,10 @@ const COMPILE_ENV_EXCLUSIONS: &[(&str, &str)] = &[
     (
         "PERRY_BUILD_GIT_SHA",
         "Baked into diagnostic rodata by build.rs; verification bypasses caches, and OFF does not read it.",
+    ),
+    (
+        "PERRY_TEST_DEBUG_SOURCE_CHILD",
+        "Test-only marker that tells a perry-codegen unit test it is the re-executed child; the compiler never reads it.",
     ),
     (
         "PERRY_TEST_RUN_ONCE_PROOF_CHILD",

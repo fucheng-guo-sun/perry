@@ -534,9 +534,9 @@ unsafe fn has_own_of_non_ordinary_kind(
     {
         let present = super::super::has_own_helpers::str_from_string_header(key_str)
             .map(|key| {
-                if super::super::field_get_set::is_internal_runtime_key(key) {
-                    false
-                } else if super::super::class_registry::class_static_key_deleted(class_id, key) {
+                if super::super::field_get_set::is_internal_runtime_key(key)
+                    || super::super::class_registry::class_static_key_deleted(class_id, key)
+                {
                     false
                 } else if matches!(key, "length" | "prototype") {
                     true
@@ -818,6 +818,19 @@ pub extern "C" fn js_object_property_is_enumerable(obj_value: f64, key_value: f6
                 addr as *const crate::typedarray_hook_slots::TypedArrayHeader,
                 key_str,
             );
+            return f64::from_bits(if enumerable { TAG_TRUE } else { TAG_FALSE });
+        }
+
+        // A native handle: its payload is an id, its own properties are the
+        // entries of its bag.
+        if obj_jv.is_handle() {
+            use super::super::handle_expando::{handle_expando_attrs, handle_expando_has};
+            let handle = obj_jv.as_handle() as i64;
+            let enumerable = super::super::has_own_helpers::str_from_string_header(key_str)
+                .is_some_and(|name| {
+                    handle_expando_has(handle, name)
+                        && handle_expando_attrs(handle, name).enumerable()
+                });
             return f64::from_bits(if enumerable { TAG_TRUE } else { TAG_FALSE });
         }
 

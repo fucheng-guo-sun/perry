@@ -80,26 +80,15 @@ pub(crate) fn run_timers_phase() -> i32 {
     // into the same phase. Perry's interval re-arm depends on the same read.
     // On libuv's millisecond grid, like every timer's deadline (`loop_now`).
     let phase_now = super::loop_now(super::ensure_initialized());
-    let horizon = store::with_current(|timers| timers.seq_horizon());
+    let horizon = store::with_current(|timers| timers.begin_phase(phase_now));
 
     let mut fired = 0;
     let mut promise_fired = 0u64;
     let mut timeout_fired = 0u64;
     let mut interval_fired = 0u64;
     loop {
-        let Some(entry) = store::with_current(|timers| {
-            let mut entry = timers.pop_due(phase_now, horizon)?;
-            // libuv re-arms a repeating timer BEFORE calling its callback
-            // (`uv_timer_again` then `timer_cb`), which is what lets the
-            // callback's own `clearInterval` cancel it. Re-arming afterwards
-            // would resurrect an interval the callback had just cleared.
-            if entry.class == Class::Interval {
-                // `entry` is mutable so the #10447 pin can MOVE into the re-armed
-                // copy: that copy is the live timer from here on.
-                timers.rearm_interval(entry.duplicate_for_rearm(), phase_now);
-            }
-            Some(entry)
-        }) else {
+        let Some(entry) = store::with_current(|timers| timers.next_of_phase(phase_now, horizon))
+        else {
             break;
         };
         match entry.class {
@@ -232,6 +221,7 @@ fn resolve_promise_entry(entry: Entry) {
 /// `nextTick` + microtask checkpoint before the next entry is even popped
 /// (#3870).
 fn run_callback_entry(entry: Entry) {
+    let kept = entry.is_one_shot_of_program();
     let Entry {
         id,
         class,
@@ -255,6 +245,8 @@ fn run_callback_entry(entry: Entry) {
         scope.root_raw_mut_ptr(state);
     }
     let js_handle = scope.root_nanbox_f64(js_handle);
+    let callback = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(callback));
+    let args = scope.root_nanbox_f64_slice(&args);
     let context_roots = crate::async_context::root_snapshot(&scope, &context);
     crate::async_context::refresh_snapshot_from_roots(&mut context, &context_roots);
     let previous = crate::async_context::enter_context(&context);
@@ -267,17 +259,21 @@ fn run_callback_entry(entry: Entry) {
     );
 
     enter_timer_callback_dispatch();
-    call_timer_callback_entry(&scope, id, callback, &args, &js_handle, job_receiver);
+    call_timer_callback_entry(&scope, id, &callback, &args, &js_handle, job_receiver);
+    let kept_over = store::with_current(|timers| timers.end_callback(id, kept));
     // Node runs a microtask checkpoint after EACH macrotask callback, so a
     // `queueMicrotask`/`Promise.then` queued inside this callback runs before
     // the next timer fires.
     crate::promise::microtasks::js_promise_run_microtasks_checkpoint();
+    if kept && let Some(entry) = store::with_current(|timers| timers.forget_fired(id)) {
+        super::kept_start::keep(&js_handle, &callback, &args, entry.delay_ms, entry.refed);
+    }
     leave_timer_callback_dispatch();
 
     crate::async_hook_slots::after(async_id);
     // An interval keeps its resource alive across ticks; a one-shot timer's is
-    // destroyed once it has run.
-    if class != Class::Interval {
+    // destroyed once it has run, unless its callback refreshed it.
+    if kept_over || (!kept && class != Class::Interval) {
         crate::async_hook_slots::destroy_scheduled(async_id);
     }
     crate::async_context::refresh_snapshot_from_roots(&mut previous, &previous_roots);

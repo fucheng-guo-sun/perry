@@ -96,7 +96,9 @@ pub(crate) use header::{
 // crate-internal; only the side-effect-free `is_detached_buffer` probe is
 // part of the public surface.
 pub use detach::is_detached_buffer;
-pub(crate) use detach::{array_buffer_transfer, detach_array_buffer, is_untransferable_buffer};
+pub(crate) use detach::{
+    DETACHED, array_buffer_transfer, detach_array_buffer, is_untransferable_buffer,
+};
 pub use own_props::{
     buffer_define_own_data_prop, buffer_delete_own_prop, buffer_get_own_prop, buffer_has_own_prop,
     buffer_inherited_get, buffer_inherited_has, buffer_own_prop_names, buffer_read_own_prop,
@@ -210,7 +212,7 @@ pub use numeric::{
     js_buffer_write_uint16_le,
 };
 pub(crate) use numeric_read::dispatch_numeric_read;
-pub(crate) use numeric_write::dispatch_numeric_write;
+pub(crate) use numeric_write::{dispatch_numeric_write, to_primitive_number};
 
 // ---- Re-exports: hex / base64 codec helpers ----
 pub use coding::{
@@ -225,10 +227,8 @@ pub use transcode::js_buffer_transcode;
 pub use validate::{js_buffer_validate_concat_list, js_buffer_validate_size};
 
 // ---- Re-exports: iterator surface (FFI + dispatch hook) ----
-pub use iter::{
-    BUFFER_ITERATOR_CLASS_ID, dispatch_buffer_iterator_method, js_buffer_entries, js_buffer_keys,
-    js_buffer_values,
-};
+pub(crate) use iter::dispatch_buffer_iterator_method;
+pub use iter::{BUFFER_ITERATOR_CLASS_ID, js_buffer_entries, js_buffer_keys, js_buffer_values};
 pub(crate) use iter::{dispatch_buffer_iterator_method_builtin, dispatch_buffer_iterator_step};
 
 #[cfg(test)]
@@ -639,10 +639,10 @@ mod tests {
                  so this test proves nothing"
             );
 
-            for i in 0..elem_size {
+            for (i, byte) in backing.iter().enumerate() {
                 assert_eq!(
                     js_data_view_get(dv, i as f64, DataViewKind::Uint8, false),
-                    backing[i] as f64,
+                    *byte as f64,
                     "kind={kind}: DataView byte {i} lags the typed-array write"
                 );
             }

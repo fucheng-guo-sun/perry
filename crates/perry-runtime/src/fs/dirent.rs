@@ -297,9 +297,9 @@ pub(crate) fn collect_readdir_recursive_strings(
     // later would issue a second stat syscall per entry.
     let mut items: Vec<(std::path::PathBuf, bool)> = entries
         .flatten()
-        .filter_map(|e| {
+        .map(|e| {
             let is_dir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-            Some((e.path(), is_dir))
+            (e.path(), is_dir)
         })
         .collect();
     crate::cold_sort::sort_by(&mut items, |a, b| a.0.cmp(&b.0));
@@ -391,7 +391,9 @@ pub extern "C" fn js_fs_readdir_sync(path_value: f64, options_value: f64) -> f64
         let recursive = options_bool_field(options_value, b"recursive");
         let encoding_buffer = readdir_encoding_buffer(options_value);
 
-        if let Some(entries) = crate::embedded::read_dir(&path_str, recursive) {
+        let listed = crate::embedded::read_dir(&path_str, recursive)
+            .or_else(|| crate::node_api_host::hooks::read_absent_dir(&path_str, recursive));
+        if let Some(entries) = listed {
             let mut arr = js_array_alloc(entries.len() as u32);
             for entry in &entries {
                 let value = if with_file_types {

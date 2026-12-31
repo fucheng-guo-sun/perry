@@ -76,12 +76,16 @@ use import_helpers::{
     ensure_bunfs_import_resolves, env_defines_for_lowering,
 };
 use import_meta_require::rewrite_import_meta_require_addons;
-pub(super) use native_addon::{collect_declared_addons, package_has_unsupported_node_addon};
+pub(super) use native_addon::{
+    collect_declared_addons, package_has_unsupported_node_addon, wrapper_packages,
+};
 use native_addon::{
-    collect_or_refuse_node_addon, note_native_addon_wrapper, refuse_compile_package_native_addon,
+    collect_or_refuse_node_addon, note_native_addon_wrapper, platform_package_modules,
+    refuse_compile_package_native_addon,
 };
 use parse_error::annotate_parse_error;
 pub(super) use source_prep::{PreparedSources, WalkSources};
+pub(super) use static_require_transform::exported_requests;
 pub(crate) use walk::WalkMode;
 #[cfg(test)]
 pub(super) use walk::collect_modules;
@@ -240,6 +244,19 @@ fn collect_module_one(
             finish: None,
             children: pending,
         });
+    }
+
+    for file in platform_package_modules(ctx, &canonical) {
+        // JSON is data: it needs no permission to be compiled.
+        if file
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            pending.push(file);
+        } else if aot_promotion_is_authorized(&file, ctx) {
+            ctx.out.aot_discovered_modules.insert(file.clone());
+            pending.push(file);
+        }
     }
 
     // Check if this file should be handled by JS runtime instead of native compilation
@@ -586,6 +603,9 @@ fn collect_module_one(
         perry_parser::say!("{dump}");
     }
     for module in stdlib_modules {
+        if ctx.config.npm_package_answers_require(&module) {
+            continue;
+        }
         ctx.out.needs_stdlib = true;
         ctx.out.native_module_imports.insert(module);
     }
@@ -791,7 +811,14 @@ fn collect_module_one(
     // is rayon-safe (each worker thread has its own copy) and cleared
     // immediately after the lower call so it can't leak to subsequent
     // unrelated work on the same thread.
-    perry_hir::set_compile_packages_override(ctx.config.compile_packages.clone());
+    perry_hir::set_compile_packages_override(
+        ctx.config
+            .compile_packages
+            .iter()
+            .filter(|package| ctx.config.npm_package_answers(package))
+            .cloned()
+            .collect(),
+    );
     // #5009: install the `process.env.<NAME>` build-time defines so a static
     // `process.env.X` read folds to its `perry.define` literal at lowering —
     // esbuild-style, in every context and independent of tree-shaking. Keyed
@@ -865,16 +892,18 @@ fn collect_module_one(
         ctx.out.free_texts.extend(scanned.free_texts);
     }
     let reach = perry_hir::realm_reach::scan(dynamic_ast, perry_codegen::realm_manifest::REALM);
-    if reach.names.contains("node:events")
-        || reach
-            .top
-            .contains(&perry_hir::realm_reach::RealmTop::DynamicModule)
-    {
+    let computed_load = reach
+        .top
+        .contains(&perry_hir::realm_reach::RealmTop::DynamicModule);
+    if computed_load {
+        ctx.out.computed_loads.insert(canonical.clone());
+    }
+    if computed_load || reach.names.contains("node:events") {
         ctx.out.possible_events_loads.insert(canonical.clone());
     }
     for module in &reach.loaded {
         ctx.out.uses_dns |= is_dns(module);
-        if perry_hir::requires_stdlib(module) {
+        if perry_hir::requires_stdlib(module) && !ctx.config.npm_package_answers_require(module) {
             ctx.out.needs_stdlib = true;
             ctx.out.native_module_imports.insert(module.clone());
         }
@@ -939,6 +968,7 @@ fn collect_module_one(
     patched_builtins.namespace_pairs = super::program_facts::namespace_pairs_on();
     let patched_builtins = std::sync::Arc::new(patched_builtins);
     perry_hir::set_patched_builtins(std::sync::Arc::clone(&patched_builtins));
+    perry_hir::set_import_meta_bun_names(ctx.config.import_meta_bun_names);
     // Pass cross-module class field types so type inference can resolve
     // `someLocal.field` where the local's declared type is a class defined
     // in another module (and that module was already lowered earlier in
@@ -990,6 +1020,7 @@ fn collect_module_one(
         collected: Some(ctx.view.collected()),
         ..Default::default()
     });
+    ctx.out.import_meta_bun_names_missed |= perry_hir::take_import_meta_bun_names_missed();
     ctx.out.patched_builtins_lowered_modules += 1;
     perry_hir::clear_patched_builtins();
     ctx.out.patched_builtins = Some(patched_builtins);

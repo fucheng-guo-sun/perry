@@ -10,7 +10,8 @@ fn conn() -> Conn {
         server: ServerOwner::Legacy(0),
         peer_address: String::new(),
         peer_port: 0,
-        decoder: http1::Decoder::new(http1::Mode::Request, Default::default()),
+        decoder: request_decoder(limits::MAX_HEADER_SIZE),
+        max_header_size: limits::MAX_HEADER_SIZE,
         input: Vec::new(),
         input_stopped: false,
         building: None,
@@ -132,6 +133,48 @@ fn a_client_awaiting_100_continue_is_answered_then_dispatched_without_a_body() {
 }
 
 #[test]
+fn expect_means_something_only_in_http_1_1() {
+    let mut c = conn();
+    let step = receive(
+        &mut c,
+        b"POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n",
+    );
+    assert!(
+        matches!(step, Step::Dispatch(_, _, false)),
+        "HTTP/1.0 has no 100 Continue"
+    );
+
+    let of = |version, values: &[&str]| {
+        let line = |value: &&str| ("Expect".to_string(), value.to_string());
+        Expect::of(version, &values.iter().map(line).collect::<Vec<_>>())
+    };
+    assert_eq!(of(1, &[]), Expect::Nothing);
+    for values in [
+        &["100-Continue"][..],
+        &["a, 100-continue;q=1"],
+        &["x-100-continue"],
+        &["\u{e9}100-continue"],
+        &["100-continued 100-continue"],
+        &["100-continue", "other"],
+        &["other", "100-continue"],
+    ] {
+        assert_eq!(of(1, values), Expect::Continue, "{values:?}");
+        assert_eq!(of(0, values), Expect::Nothing, "{values:?}");
+    }
+    for values in [
+        &["other"][..],
+        &[""],
+        &["x100-continue"],
+        &["100-continued"],
+        &["100-continue_"],
+        &["100-", "continue"],
+    ] {
+        assert_eq!(of(1, values), Expect::Other, "{values:?}");
+        assert_eq!(of(0, values), Expect::Nothing, "{values:?}");
+    }
+}
+
+#[test]
 fn an_upgrade_or_connect_waits_for_its_end() {
     let building = |method: &str, upgrade: bool| Building {
         method: method.to_string(),
@@ -140,12 +183,13 @@ fn an_upgrade_or_connect_waits_for_its_end() {
         body: Vec::new(),
         trailers: Vec::new(),
         version: 1,
-        expects_continue: false,
+        expect: Expect::Nothing,
         continue_sent: false,
         connection: None,
         upgrade,
         websocket: false,
         body_limit: None,
+        hostless: false,
     };
     assert!(streams(&building("POST", false)));
     assert!(!streams(&building("GET", true)));
@@ -168,6 +212,15 @@ fn a_bun_server_dispatches_a_complete_body_within_its_limit() {
     assert!(matches!(receive(&mut c, head), Step::Idle));
     assert_eq!(
         dispatched(receive(&mut c, b"cde")),
+        (false, b"abcde".to_vec())
+    );
+    // Not even an upgrade that expects something is handed over at its head.
+    let mut c = bun();
+    let head = b"POST / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: other\r\n\
+        Expect: other\r\nContent-Length: 5\r\n\r\n";
+    assert!(matches!(receive(&mut c, head), Step::Idle));
+    assert_eq!(
+        dispatched(receive(&mut c, b"abcde")),
         (false, b"abcde".to_vec())
     );
 
@@ -227,6 +280,10 @@ fn a_head_without_host_is_refused_unless_it_tunnels() {
         "GET / HTTP/1.1\r\nX: Host: a\r\n\r\n",
         "GET / HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n",
         "GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost:\r\nhost: b\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost:\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost:  \r\nX-A: b\r\n\r\n",
+        "CONNECT a:1 HTTP/1.1\r\nHost: \r\n\r\n",
         "CONNECT a:1 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
     ] {
         let Step::Failed(error) = receive(&mut conn(), refused.as_bytes()) else {
@@ -312,4 +369,72 @@ fn small_pipelined_requests_are_decoded_in_order_from_a_full_input() {
         step = decode_step(&mut c);
     }
     assert!(matches!(step, Step::Idle) && c.input.is_empty() && !c.input_full());
+}
+
+/// The peer gets the end of a body with its last chunk, in one write.
+#[test]
+fn the_last_chunk_and_the_end_marker_are_one_buffer() {
+    let mut c = conn();
+    dispatched(receive(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+    let mut end = |framing, last: &[u8], trailers: &[(String, String)]| {
+        let active = c.active.as_mut().unwrap();
+        active.encoder = wire::encode_head(200, None, &[], framing).unwrap().encoder;
+        active.pending_head = b"HEAD".to_vec();
+        end_of_body(active, last, trailers)
+    };
+    let trailer = [("X-T".to_string(), "1".to_string())];
+    assert_eq!(
+        end(Framing::Chunked, b"last", &trailer),
+        b"HEAD4\r\nlast\r\n0\r\nX-T: 1\r\n\r\n"
+    );
+    assert_eq!(end(Framing::Chunked, b"", &[]), b"HEAD0\r\n\r\n");
+    assert_eq!(end(Framing::NoBody, b"", &[]), b"HEAD");
+}
+
+/// `res.shouldKeepAlive` can give up the connection, and not win back one the
+/// request gave up: the decoder takes no further request, so the head must not
+/// promise it.
+#[test]
+fn should_keep_alive_only_gives_the_connection_up() {
+    use crate::server::response::{FirstChunk, RemovedHeaders};
+    for (request, asked, kept) in [
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", Some(true), true),
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", Some(false), false),
+        (
+            "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            Some(true),
+            false,
+        ),
+        ("GET / HTTP/1.0\r\n\r\n", Some(true), false),
+        (
+            "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+            Some(true),
+            true,
+        ),
+        (
+            "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+            None,
+            true,
+        ),
+    ] {
+        let mut c = conn();
+        dispatched(receive(&mut c, request.as_bytes()));
+        let mut shape = ResponseShape {
+            status: 200,
+            status_message: None,
+            headers: vec![("Content-Length".into(), "1".into())],
+            trailers: Vec::new(),
+            body: Vec::new(),
+            auto_content_length: false,
+            removed: RemovedHeaders::default(),
+            should_keep_alive: asked,
+            first: FirstChunk::Other,
+        };
+        prepare_headers(&mut c, &mut shape);
+        let mut fields = shape.headers.iter();
+        let connection = fields.find(|(name, _)| name == "Connection").unwrap();
+        let expected = if kept { "keep-alive" } else { "close" };
+        assert_eq!(connection.1, expected, "{request:?} {asked:?}");
+        assert_eq!(c.active.unwrap().keep_alive, kept, "{request:?} {asked:?}");
+    }
 }

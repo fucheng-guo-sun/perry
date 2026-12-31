@@ -902,8 +902,13 @@ pub enum ArgumentPosition {
 pub enum ArgList {
     /// All actual positions in order. Only this form proves an end.
     Complete,
-    /// Spread operands or a positional projection, e.g. Function.apply.
+    /// Spread operands or a positional projection.
     Projected,
+    /// `args`, then the elements of the one `spread` node in index order:
+    /// CreateListFromArrayLike (ECMA-262 7.3.19) of `Function.prototype.apply`
+    /// (20.2.3.1) and of `Reflect.apply` / `Reflect.construct` (28.1.1,
+    /// 28.1.2), read by index (`Model::builtin_arg_at`).
+    Listed,
     /// A model describes some operands without specifying the whole list.
     Unstated,
 }
@@ -913,6 +918,8 @@ impl ArgList {
     /// leave the tail open, even when there is no explicit spread node.
     pub(crate) fn prepend(self, prefix: Self) -> Self {
         match (prefix, self) {
+            // The invocation arguments follow the list's elements.
+            (Self::Listed, Self::Complete) => Self::Projected,
             (Self::Complete, list) | (list, Self::Complete) => list,
             (Self::Unstated, _) | (_, Self::Unstated) => Self::Unstated,
             _ => Self::Projected,
@@ -929,6 +936,7 @@ pub struct CallSite {
     /// Spread argument arrays: their elements may land in any parameter.
     pub spread: Vec<NodeId>,
     /// Rule SPREAD-POS: the positional reads of the call's one last spread.
+    /// A builtin model reads them through `Model::builtin_arg_at`.
     pub spread_pos: Option<SpreadPosArgs>,
     /// No spread precedes `args[0]`: it is the call's first argument
     /// (`f(x, ...s)`). False where generation did not see the argument
@@ -1114,11 +1122,12 @@ pub use records::{
     Protocol, RunOwn, RunOwnSabotage, StoreName, StoreRelay, StoreSite, WK_HAS_INSTANCE,
     WK_TO_PRIMITIVE, WK_TO_STRING_TAG, WorkProfile,
 };
-pub(crate) use records::{OBJECT_TAG_KEYS, OBJKEY_PROBE};
+pub(crate) use records::{OBJECT_TAG_KEYS, OBJKEY_PROBE, OWN_TO_STRING_PROBE};
 mod cons;
 mod filed;
 mod id_set;
 mod labels;
+mod makes_text;
 mod node_constraints;
 mod node_vec;
 pub mod once;
@@ -1151,6 +1160,9 @@ pub type ChainCallKey = (
     bool,
     NodeId,
 );
+
+/// Key of [`Model::forin_copy_done`].
+pub type ForinCopyDone = (Tok, Tok, NodeId, SiteId, Option<NodeId>, Option<Atom>);
 
 #[derive(Default)]
 pub struct Model {
@@ -1793,6 +1805,11 @@ pub struct Model {
     pub(crate) objkey_watch: crate::pts::FxHashMap<Tok, Vec<(NodeId, Tok)>>,
     pub(crate) objkey_node: crate::pts::FxHashMap<NodeId, NodeId>,
     pub(crate) objkey_done: crate::pts::FxHashSet<(NodeId, Tok)>,
+    /// Rule R-DEFKEY-CONV (`Model::converted_define_key`): per key node of a
+    /// computed define, the node of its converted key; the (converted key,
+    /// resolve or reject function) pairs whose text it holds.
+    pub(crate) define_key_node: crate::pts::FxHashMap<NodeId, NodeId>,
+    pub(crate) define_key_texts: crate::pts::FxHashSet<(NodeId, Tok)>,
     pub(crate) regexp_pending: crate::pts::FxHashMap<Tok, Vec<(Tok, NodeId)>>,
     pub(crate) regexp_pending_recs: crate::pts::FxHashSet<Tok>,
     /// Rule M8: each regex literal template whose `source` is its pattern
@@ -1827,6 +1844,11 @@ pub struct Model {
     /// of a String is any one-unit String, a `replace` is exact for one
     /// constant per operand only (rule R-STR-FINITE off).
     pub str_finite_sabotage: bool,
+    /// Negative controls (`PERRY_FACTS_SABOTAGE`): `replrecv` reads the
+    /// `this` node of a converted receiver in `replace` (REPLACE-RECV),
+    /// `replentry` overlooks a match that touches the unknown text of an
+    /// entry (REPLACE-ENTRY).
+    pub(crate) replace_sabotage: Option<&'static str>,
     /// Negative control (`PERRY_FACTS_SABOTAGE=splitconst`): rule
     /// R-SPLIT-CONST leaves out the last piece.
     pub(crate) split_const_sabotage: bool,
@@ -1839,6 +1861,8 @@ pub struct Model {
     /// `htmltag` gives `sub` the tag of `sup`, `htmlrun` wraps constants the
     /// solver made too, `textthis` reads the `this` node of a converted
     /// receiver, `normkeep` keeps the whole known prefix in `normalize`.
+    /// Of rule R-KEY-PROGTEXT: `keyprogtext` opens a run for a made text
+    /// too, `keyprogleaf` also for a body that makes a text but holds no call.
     pub(crate) text_sabotage: Option<&'static str>,
     /// Negative control (`PERRY_FACTS_SABOTAGE=borniter`): an iterator a
     /// realm declaration makes is an opaque object of its prototype (rule
@@ -1944,6 +1968,10 @@ pub struct Model {
     /// Wrong-fact control of rule R-KEY-CONCAT (`PERRY_FACTS_SABOTAGE=keyconcat`,
     /// verify-facts must stop): a key sum names only the key `"wrong-key"`.
     pub key_concat_sabotage: bool,
+    /// Controls of rule R-SUM-CONST-PART: `PERRY_FACTS_SABOTAGE=sumconst`
+    /// is the solver without the rule, `sumconst-drop` a wrong fact
+    /// (verify-facts must stop): the pair of constants names nothing.
+    pub sum_const_sabotage: Option<&'static str>,
     /// Negative control of rule SYMFOR-CALL (`PERRY_FACTS_SABOTAGE=symfor`):
     /// a call of the native `Symbol.for` returns any String, `undefined` or a
     /// Symbol of unknown identity, as every Symbol static did before.
@@ -2094,9 +2122,16 @@ pub struct Model {
     /// that may be a Number beside String constants reads under the site's
     /// shape (rule MIXED-KEY off).
     pub mixed_key_sabotage: bool,
+    /// Negative controls of rule R-KEY-UNION: 1
+    /// (`PERRY_FACTS_SABOTAGE=keyunion-each`): one key per solver entry; 2
+    /// (`keyunion-drop`): the union lacks its last entry.
+    pub key_union_sabotage: u8,
     /// Negative control (`PERRY_FACTS_SABOTAGE=keyobject`): an object key
     /// is the general key (rule R-KEY-OBJECT off).
     pub key_object_sabotage: bool,
+    /// Negative controls of rules R-DEFKEY-CONV and R-ANNEXB-CALLABLE
+    /// (`FactsConfig::sabotage` = `defkey-..`; 0: none).
+    pub define_key_sabotage: u8,
     /// Negative control (`PERRY_FACTS_SABOTAGE=accbfn`): `__defineGetter__`
     /// on a builtin function under a computed key installs an any-key
     /// accessor (rule ACC-KEY-BFN off).
@@ -2163,6 +2198,18 @@ pub struct Model {
     /// node misses the common node, so `get` under a constant key reads
     /// only the values `set` stored under that constant.
     pub map_get_key_sabotage: bool,
+    /// Rule R-MAP-GET-KEY also keeps values apart per key object, and
+    /// R-KEY-RUN is on (`map_vals::object_keys`).
+    pub map_obj_keys: bool,
+    /// The value node of a closed Map per key object (`Model::map_obj_vals`).
+    pub map_obj_vals: FxHashMap<(Tok, Tok), NodeId>,
+    /// The value node of a closed Map under every primitive key but a String.
+    pub map_prim_vals: FxHashMap<Tok, NodeId>,
+    /// The edges `Cons::MapKeyed` made for objects: (Map, key object, value
+    /// or result node, `get`).
+    pub map_obj_done: crate::pts::FxHashSet<(Tok, Tok, NodeId, bool)>,
+    /// Negative controls of the key object rules (tests only).
+    pub key_sabotage: crate::summary::KeySabotage,
     /// Store sites of `a[i] = v` whose element stores `Cons::LenIndex`
     /// judges against the birth length (`Model::arr_len_store`).
     pub indexed_store_sites: crate::pts::FxHashSet<SiteId>,
@@ -2223,6 +2270,13 @@ pub struct Model {
     /// Negative control (`PERRY_FACTS_SABOTAGE=forinownget`): the copy of a
     /// subject's own for-in key reads through the whole chain again.
     pub forin_own_get_sabotage: bool,
+    /// Rule R-FORIN-SELF: the whole results of the calls whose own `ret`
+    /// lacks what the callee hands back (`gen/forin_self.rs`).
+    pub forin_self_full: crate::pts::FxHashSet<NodeId>,
+    /// Negative controls of rule R-FORIN-SELF (`PERRY_FACTS_SABOTAGE`):
+    /// 1 `forinself` (the copy reads the subject's next key), 2
+    /// `forinself-drop` (no copy store: a wrong fact).
+    pub forin_self_sabotage: u8,
     /// Negative control (`PERRY_FACTS_SABOTAGE=assignindex`): a copy stores
     /// the elements of an Array source under any key of the target.
     pub assign_index_sabotage: bool,
@@ -2525,6 +2579,12 @@ pub struct Model {
     /// The negative control `absentkey`: a key only stores after birth add
     /// is claimed absent (`FieldFacts::absent`).
     pub absent_key_sabotage: bool,
+    /// Negative control (`escrows`): an escaped layout lists every key that
+    /// has a field, one only a read made included.
+    pub escrows_sabotage: bool,
+    /// Negative control (`escrowtop`): it lists a key stored through a set
+    /// that holds ⊤ when the store met the object itself.
+    pub escrow_top_sabotage: bool,
     /// Negative control (`FactsConfig::sabotage` = `typeofstr`): rule
     /// R-TYPEOF-STR never gives "function" (`typeof_value`).
     pub typeof_str_sabotage: bool,
@@ -2780,7 +2840,13 @@ pub struct Model {
     /// FORIN-SAMEKEY: (origin, link, `o`, site) done; (subject, key) ->
     /// its [[Get]] node; (subject, link, key node) -> the read `S[k]` of
     /// that link alone.
-    pub forin_copy_done: crate::pts::FxHashSet<(Tok, Tok, NodeId, SiteId)>,
+    pub forin_copy_done: crate::pts::FxHashSet<ForinCopyDone>,
+    /// R-FORIN-SELF: the values of the first node that are in the second,
+    /// the narrowed values a callee hands back.
+    pub forin_self_met: crate::pts::FxHashMap<(NodeId, NodeId), NodeId>,
+    /// R-FORIN-SELF: key -> the key node that holds it alone, for the runs
+    /// over a list of keys.
+    pub forin_self_keys: crate::pts::FxHashMap<Atom, NodeId>,
     pub forin_copy_get: FxHashMap<(Tok, Atom), NodeId>,
     /// R-FORIN-OWN-GET: (subject, own enumerable key) -> the enumerable
     /// read of that key on the subject (`Model::forin_copy_named`).
@@ -2818,7 +2884,7 @@ pub struct Model {
     /// ENUM2: a chain link token -> what it holds under its enumerable
     /// String keys (`Model::enum_key_fields`), for an enumerable-key read.
     pub enum_key_fields: FxHashMap<Tok, NodeId>,
-    pub spread_done: crate::pts::ProbeSet<(Tok, Tok)>,
+    pub spread_done: crate::pts::ProbeSet<(Tok, Tok, SiteId)>,
     /// Object literals with spreads (`{ a, ...s }`): which keys they surely
     /// hold (`LitSpread`), by template, and their spread sites.
     pub lit_spread: FxHashMap<TmplId, LitSpread>,
@@ -3460,14 +3526,22 @@ pub struct Model {
     pub ns_pairs: bool,
     /// Calls `Model::solver_call` made (`Stats::solver_calls`).
     pub solver_made: u64,
-    /// (bound value, `new`) → its merged call.
-    pub bound_merged: FxHashMap<(u32, u8), CallId>,
+    /// (bound value, use, the own intrinsic of a `Cons::NewProgram` use) →
+    /// its merged call.
+    pub bound_merged: FxHashMap<(u32, u8, Option<BuiltinNs>), CallId>,
+    /// Negative control (`PERRY_FACTS_SABOTAGE=speciesrealm`): a built-in
+    /// that makes its array with a constructor constructs program
+    /// constructors only (rule R-SPECIES-REALM off).
+    pub species_realm_sabotage: bool,
     /// Negative control (`PERRY_FACTS_SABOTAGE=nstag`): a module namespace
     /// is born without its `@@toStringTag` key (rule R-NS-TAG off).
     pub ns_tag_sabotage: bool,
     /// A call with spread arguments -> the call a builtin model reads
     /// (`Model::builtin_args_view`); a view maps to itself.
     pub spread_view: FxHashMap<CallId, CallId>,
+    /// `Model::builtin_arg_at`: the node of one argument position of a call
+    /// with a spread, by the call as it was made (not its view).
+    pub spread_arg_nodes: crate::pts::FxHashMap<(CallId, u32), NodeId>,
     pub spread_view_source: FxHashMap<CallId, CallId>,
     pub argument_projections: FxHashMap<(CallId, ArgumentPosition), NodeId>,
     pub argument_guards: std::collections::BTreeMap<(CallId, ArgumentPosition), Option<Vec<usize>>>,
@@ -3725,24 +3799,23 @@ pub struct Model {
     pub descs_done: crate::pts::FxHashSet<(Tok, Atom)>,
     /// The value, getter and setter nodes of (object, key).
     pub descs_read: crate::pts::FxHashMap<(Tok, Atom), [NodeId; 3]>,
-    /// FORIN1: (key node, stored value, constant) of a for-in keyed store
-    /// made per String constant of its key (`Cons::StoreKeyed`).
-    pub keyed_named: crate::pts::FxHashSet<(NodeId, NodeId, Atom)>,
+    /// FORIN1: (key node, rule, constant) of a for-in keyed store made per
+    /// String constant of its key (`Cons::StoreKeyed`).
+    pub keyed_named: crate::pts::FxHashSet<(NodeId, KeyedRule, Atom)>,
     /// FORIN1: (call, body token) -> (the shared run's call, its key node).
     pub for_in_named_call: crate::pts::FxHashMap<(CallId, Tok), (CallId, NodeId)>,
     /// (object node, body token, call) whose `ForInKeys` is attached.
     pub for_in_on: crate::pts::FxHashSet<(NodeId, Tok, CallId)>,
-    /// (key node, operand, kind) a keyed rule (`DefineKeyed`, `StoreKeyed`,
-    /// `AccessorKeyed`) has applied once.
-    pub keyed_done: crate::pts::FxHashSet<(NodeId, NodeId, u8)>,
+    /// (key node, rule) a keyed rule (`DefineKeyed`, `StoreKeyed`,
+    /// `AccessorKeyed`, `DeleteKeyed`) has applied once.
+    pub keyed_done: crate::pts::FxHashSet<(NodeId, KeyedRule)>,
     /// DEL-KEY: (key node, receiver node, constant) of a computed-key delete
     /// made by name per String constant of its key (`Cons::DeleteKeyed`).
     pub delete_keyed: crate::pts::FxHashSet<(NodeId, NodeId, Atom)>,
-    /// DEF-KEY: (key node, receiver or accessor node, constant, kind: 0 the
-    /// define, 2 / 3 the getter / setter install) of a computed-key define
-    /// made by name per String constant of its key (`Cons::DefineKeyed`,
+    /// DEF-KEY: (key node, rule, constant) of a computed-key define made by
+    /// name per String constant of its key (`Cons::DefineKeyed`,
     /// `Cons::AccessorKeyed`).
-    pub define_keyed: crate::pts::FxHashSet<(NodeId, NodeId, Atom, u8)>,
+    pub define_keyed: crate::pts::FxHashSet<(NodeId, KeyedRule, Atom)>,
     /// (key node, receiver node, value node, store site, index) a
     /// `StoreIndexed` store has been added for: `true` the index store,
     /// `false` the computed-key one. A shared body's replay has its own key
@@ -3759,13 +3832,14 @@ pub struct Model {
     /// (key node, receiver node, value node, store site, atom) a
     /// `StoreIndexed` named store has been added for, by a string constant
     /// of the key (`Node::strs`).
-    pub str_store_done: crate::pts::FxHashSet<(NodeId, NodeId, NodeId, SiteId, Atom)>,
-    /// (key node, holder, destination, entry) a rule-M3 `IdxKey` read has
-    /// been made for: one per string constant or known prefix of the key.
-    pub idx_atom_done: once::AtomsDone,
-    /// (key node, holder, call, entry) a rule-M3-CALL `IdxKeyCall` lookup
-    /// has been made for: one per string constant or known prefix of the key.
-    pub idx_call_atom_done: crate::pts::FxHashSet<(NodeId, Tok, CallId, Atom)>,
+    pub str_store_done: crate::pts::FxHashSet<(NodeId, NodeId, NodeId, SiteId, Key)>,
+    /// (key node, holder, destination, key) a rule-M3 `IdxKey` read has
+    /// been made for: one per string constant of the key and one per union
+    /// of its solver entries (`solve::strs::EntryKeys`).
+    pub idx_atom_done: once::KeysDone,
+    /// (key node, holder, call, key) a rule-M3-CALL `IdxKeyCall` lookup
+    /// has been made for, as `idx_atom_done`.
+    pub idx_call_atom_done: crate::pts::FxHashSet<(NodeId, Tok, CallId, Key)>,
     /// The interned string-constant sets (`StrSet`) and their index.
     pub str_sets: Vec<Box<[Atom]>>,
     pub str_set_index: crate::solve::strs::StrSetIndex,
@@ -3774,6 +3848,9 @@ pub struct Model {
     pub(crate) str_set_class: Vec<u8>,
     /// What the `+` rules made of large sets (`strs::SumMemo`).
     pub(crate) sum_memo: crate::solve::strs::SumMemo,
+    /// Per string set (`STRS_RUN` off) used as a computed key: the keys its
+    /// entries name (`Model::strs_keys`). A set never changes.
+    pub(crate) strs_keys: crate::pts::FxHashMap<StrSet, crate::solve::strs::EntryKeysRef>,
     /// One source node per string literal atom (`Gen::str_literal`).
     pub str_literals: crate::pts::FxHashMap<Atom, NodeId>,
     /// For-in bodies that define a property under their key.
@@ -4150,6 +4227,10 @@ pub struct Model {
     /// Negative control (`FactsConfig::sabotage` = `work`): the old work
     /// accounting, without the BOUND1 R-WORK charges (`charge_step`).
     pub work_sabotage: bool,
+    /// Negative control (`FactsConfig::sabotage` = `proxyfwd`): a Proxy's
+    /// forward names no root call, so a Proxy that reaches itself makes a class
+    /// per forward, without an end before `PROXY_FWD_CUT_CALLS`.
+    pub proxy_fwd_sabotage: bool,
     /// SKINROOT12: a copy's named `__proto__` stores (value node, site) into
     /// a receiver whose copy store has not reached `__proto__` yet.
     pub proto_copy_wait: crate::pts::FxHashMap<(SiteId, Tok), Vec<(NodeId, SiteId)>>,
@@ -4195,6 +4276,8 @@ pub struct Model {
     /// The keys stored into ⊤ (this unit's stores and the replayed ones);
     /// `None`: under a computed key.
     pub top_stored: crate::pts::FxHashSet<Option<Atom>>,
+    /// The store sites with ⊤ among their receivers.
+    pub top_sites: crate::pts::FxHashSet<SiteId>,
     /// `PERRY_WPF_FILTER_CHECK=1` (diagnostic only, off by default): per
     /// output of a `Cons::FieldTruthy`, its hosts; a token reaching the
     /// output that no host holds at that moment is printed

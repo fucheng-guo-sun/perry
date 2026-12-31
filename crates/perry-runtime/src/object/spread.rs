@@ -8,7 +8,12 @@
 use super::header::meta_form_alloc_bytes;
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::shapes::LayoutFacts;
 use shapes::{SpreadKeys, SpreadNames};
+
+mod rest;
+#[cfg(test)]
+pub(super) use rest::js_object_rest_keys;
 
 /// A POINTER value carrying an ordinary-band shape is an ObjectHeader (rule
 /// 3). The slab record supplies both layout and the CopyDataProperties proof.
@@ -44,6 +49,13 @@ unsafe fn source_record(value: f64) -> Option<(*const ObjectHeader, u32, shapes:
 /// string-keyed data property ([`source_record`]); 0 for any other value.
 pub(super) unsafe fn plain_data_key_count(value: f64) -> u32 {
     source_record(value).map_or(0, |(_, _, record)| record.logical_key_count())
+}
+
+/// Whether the shape of `value` proves that reading its own keys runs no code
+/// of the program and that they are all it has ([`source_record`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_object_is_plain_data(value: f64) -> i32 {
+    i32::from(source_record(value).is_some())
 }
 
 /// The own key count of `value` when its shape proves every own key an
@@ -223,6 +235,9 @@ fn birth_width(count: u32, tail: u32) -> usize {
 /// The object literal `{ prefix, ...source, tail keys }` up to and with the
 /// spread. `prefix` is the object of the keys before it, or undefined; `tail`
 /// is the number of literal keys after it.
+///
+/// # Safety
+/// `prefix` and `source` must be live JavaScript values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_spread_fresh(prefix: f64, source: f64, tail: u32) -> f64 {
     let keys = SpreadKeys::room_for(tail);
@@ -683,7 +698,7 @@ unsafe fn accessor_spread(source: f64, tail: u32) -> Option<f64> {
                 }
                 getter_ran = true;
                 let acc = super::accessor_pair::getter_half_of_value(bits);
-                match field_get_set::call_getter(src, acc) {
+                match field_get_set::call_getter(crate::value::js_nanbox_pointer(src as i64), acc) {
                     Some(value) => Some(value.to_bits()),
                     // A static class entry: the complete read calls it.
                     None => {
@@ -784,7 +799,7 @@ unsafe fn copy_by_layout(
         || record.logical_key_count().saturating_add(keys.room()) > inline
         || !overflow::table(object).is_null()
     {
-        return copy_to_target(prefix, object, word, record, keys, before);
+        return copy_to_target(prefix, object, word, record, keys, before, 0);
     }
     let result = born_on(LayoutWord(word), record);
     if result.is_null() {
@@ -826,7 +841,9 @@ unsafe fn copy_suppressed(
 }
 
 /// [`copy_by_layout`] of a source whose own layout is not the result's: the
-/// result is born on the layout the source's shape steps to.
+/// result is born on the layout the source's shape steps to. Bit `at` of
+/// `excluded`: the copy leaves the key at that position out, which only a
+/// caller that holds collection off may ask for.
 #[inline(never)]
 unsafe fn copy_to_target(
     prefix: f64,
@@ -835,15 +852,18 @@ unsafe fn copy_to_target(
     record: shapes::ShapeRecordRef,
     keys: SpreadKeys,
     values: *const f64,
+    excluded: u64,
 ) -> Option<(f64, u64)> {
+    debug_assert!(excluded == 0 || crate::gc::gc_is_suppressed());
     if !record.spread_by_layout() {
         return None;
     }
     let leading = prefix.to_bits() == crate::value::TAG_UNDEFINED;
     let mut source = Copied::new(object, word, record);
+    source.absent = excluded;
     let table = overflow::table(object);
     if !table.is_null() {
-        return if leading && keys.before() == 0 && record.spread_same_layout() {
+        return if excluded == 0 && leading && keys.before() == 0 && record.spread_same_layout() {
             clone_table(&source, table, keys.after() + keys.room()).map(|copy| (copy, u64::MAX))
         } else {
             None
@@ -981,8 +1001,9 @@ unsafe fn mint_result(
     let mut base = 0;
     let mut after = u64::MAX;
     let own_keys = step.keys.before() + step.keys.after();
+    let keys_changed = own_keys != 0 || source.absent != 0;
     let (keys, rep) =
-        if before.is_none() && own_keys == 0 && record.summary() == 0 && !source.slots_keyed {
+        if before.is_none() && !keys_changed && record.summary() == 0 && !source.slots_keyed {
             let rep = field_rep::normalized_without_special(record.rep());
             (
                 record.keys_view_of(source.count),
@@ -1099,12 +1120,14 @@ unsafe fn clone_table(source: &Copied, table: *const overflow::Table, tail: u32)
 unsafe fn intern_result(keys: ObjectKeys, rep: u64, tail: u32) -> u32 {
     shapes::publish_shape_result(shapes::shape_descriptor_intern_with_rep(
         keys,
-        keys.count(),
-        keys.count().saturating_add(tail),
-        0,
-        shapes::ShapeObjectKind::Ordinary,
-        0,
-        shapes::PROTO_ID_DEFAULT,
+        LayoutFacts {
+            logical_key_count: keys.count(),
+            live_inline_slot_count: keys.count().saturating_add(tail),
+            semantic_generation: 0,
+            object_kind: shapes::ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: shapes::PROTO_ID_DEFAULT,
+        },
         0,
         rep,
         &[],

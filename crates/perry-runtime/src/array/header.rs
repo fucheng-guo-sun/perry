@@ -893,9 +893,13 @@ pub(crate) unsafe fn canonicalize_array_numeric_store_bits(
     // #6011: the raw-f64-or-holes invariant needs numeric stores canonicalized
     // exactly like the dense layout — an INT32-boxed store left verbatim would
     // read as NaN payload through the guard's raw-f64 loads.
-    if (array_numeric_layout(arr) == Some(NumericArrayLayout::RawF64)
-        || array_has_raw_f64_holes_flag(arr))
-        && let Some(number) = value_bits_to_number(value_bits)
+    // The value first: classifying the array costs far more, and no other
+    // value depends on its layout.
+    let Some(number) = value_bits_to_number(value_bits) else {
+        return value_bits;
+    };
+    if array_numeric_layout(arr) == Some(NumericArrayLayout::RawF64)
+        || array_has_raw_f64_holes_flag(arr)
     {
         return number.to_bits();
     }
@@ -952,7 +956,7 @@ pub(crate) unsafe fn array_gc_header(arr: *const ArrayHeader) -> Option<*mut cra
 }
 
 #[inline]
-pub(super) unsafe fn array_has_raw_f64_layout_flag(arr: *const ArrayHeader) -> bool {
+pub(crate) unsafe fn array_has_raw_f64_layout_flag(arr: *const ArrayHeader) -> bool {
     array_gc_header(arr)
         .is_some_and(|header| (*header)._reserved & crate::gc::GC_ARRAY_RAW_F64_LAYOUT != 0)
 }

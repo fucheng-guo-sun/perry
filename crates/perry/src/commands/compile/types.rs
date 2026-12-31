@@ -611,6 +611,10 @@ pub struct CompilationContext {
     pub(crate) macro_import_stack: Vec<PathBuf>,
     /// Native TypeScript modules to compile
     pub native_modules: perry_hir::ModuleMap,
+    /// The worker threads the passes over `native_modules` run on.
+    pub(crate) module_pool: super::module_pool::ModulePool,
+    /// The environment part of the object keys, set once the facts pass ran.
+    pub(crate) object_env: Option<super::object_cache::ObjectEnv>,
     /// Files that start with `"use native"`, for `native_files`.
     pub(crate) native_files: super::native_files::NativeFiles,
     pub(crate) reexport_pruner: super::collect_modules::reexport_prune::ReexportPruner,
@@ -680,6 +684,12 @@ pub struct CompilationContext {
     /// Whether this build exposes Perry's Bun compatibility namespace as the
     /// real `Bun` / `globalThis.Bun` global. Off by default.
     pub bun_platform: bool,
+    /// Whether `import.meta` has Bun's `dir`, `file` and `path`.
+    /// Starts in `run_pipeline::context` and is settled by
+    /// `import_meta_bun_names::settle` once every module is known.
+    pub import_meta_bun_names: bool,
+    /// A module was lowered without those names and may have read one.
+    pub import_meta_bun_names_missed: bool,
     pub native_browser_code_type: Option<perry_hir::BrowserCodeType>,
     /// Whether perry/ui module is imported (needs UI library linking).
     /// On the harmonyos target this is forced back to false after the
@@ -955,6 +965,9 @@ pub struct CompilationContext {
     /// NFC/NFD/NFKC/NFKD tables); collation needs normalization for canonical
     /// equivalence and locale-primary weights.
     pub uses_string_normalize: bool,
+    /// Whether any TS module names `localeCompare` or `Collator`. Installs
+    /// `perry-runtime/intl-collation` (the CLDR sorting rules, about 1 MB).
+    pub uses_collation: bool,
     /// Whether any TS module constructs an `Intl.Segmenter`. Installs
     /// `perry-runtime/intl-segmenter` (`unicode-segmentation`, ~73 KB of UAX #29
     /// grapheme/word/sentence tables). Other `Intl.*` APIs don't need it.
@@ -1049,6 +1062,10 @@ pub struct CompilationContext {
     /// (`RealmTop::DynamicModule`). Every CommonJS
     /// wrapper is one, so a reader also looks at the lowered module.
     pub possible_events_loads: std::collections::BTreeSet<PathBuf>,
+    /// The modules whose source loads any module by a name that is no
+    /// constant, or lets a loader reach another module
+    /// (`RealmTop::DynamicModule`). Read with the lowered module, as above.
+    pub computed_loads: std::collections::BTreeSet<PathBuf>,
     /// What each module takes from the runtime, kept when
     /// [`Self::checks_stdlib_uses`].
     pub stdlib_uses:
@@ -1529,9 +1546,18 @@ impl CompilationContext {
         }
     }
 
+    /// The environment part of this build's object keys.
+    pub(crate) fn object_env(&self) -> &super::object_cache::ObjectEnv {
+        self.object_env
+            .as_ref()
+            .expect("the switches are read before the first object key")
+    }
+
     pub fn new(project_root: PathBuf) -> Self {
         Self {
             native_modules: Default::default(),
+            module_pool: Default::default(),
+            object_env: None,
             native_files: Default::default(),
             has_build_time_execution: false,
             analysis_out_of_memory: false,
@@ -1564,6 +1590,8 @@ impl CompilationContext {
             declaration_sidecars: BTreeMap::new(),
             needs_wasm_runtime: false,
             bun_platform: false,
+            import_meta_bun_names: false,
+            import_meta_bun_names_missed: false,
             native_browser_code_type: None,
             needs_ui: false,
             web_dom_is_closed: false,
@@ -1631,6 +1659,7 @@ impl CompilationContext {
             uses_event_emitter: false,
             uses_url: false,
             uses_string_normalize: false,
+            uses_collation: false,
             uses_intl_segmenter: false,
             uses_intl_display_names: false,
             uses_intl_namespace: false,
@@ -1665,6 +1694,7 @@ impl CompilationContext {
             uses_node_test: false,
             uses_get_builtin_module: false,
             possible_events_loads: Default::default(),
+            computed_loads: Default::default(),
             stdlib_uses: Default::default(),
             free_texts: Default::default(),
             global_object_escapes: false,

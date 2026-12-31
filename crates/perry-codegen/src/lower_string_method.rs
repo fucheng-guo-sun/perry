@@ -3,7 +3,7 @@
 //! Contains `lower_string_method`, `lower_string_self_append`,
 //! `lower_string_coerce_concat`, and `lower_string_concat`.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::expr::{
@@ -216,11 +216,17 @@ fn certified_string_proof(ctx: &FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Opti
         return None;
     }
     debug_assert!(ctx.wpfacts.native_member_calls.contains(byte_offset));
-    Some(if matches!(property.as_str(), "charAt" | "charCodeAt") {
-        StringProof::CertifiedEntry
-    } else {
-        StringProof::Proven
-    })
+    // The entries of these read a growing string where it is.
+    Some(
+        if matches!(
+            property.as_str(),
+            "charAt" | "charCodeAt" | "indexOf" | "trim"
+        ) {
+            StringProof::CertifiedEntry
+        } else {
+            StringProof::Proven
+        },
+    )
 }
 
 fn lower_string_method_with_proof(
@@ -635,6 +641,12 @@ fn lower_string_method_dispatch(
     group: &RootedGroup<'_>,
     recv: EmittedValue,
 ) -> Result<String> {
+    // These arms read a first argument; an absent one is `undefined`
+    // (`s.repeat()` is `""`, the others return the string).
+    if args.is_empty() && matches!(property, "padStart" | "padEnd" | "repeat" | "substr") {
+        let args = [Expr::Undefined];
+        return lower_string_method_dispatch(ctx, object, property, &args, group, recv);
+    }
     match property {
         "indexOf" => {
             // No `searchString` → `undefined`, which `js_string_coerce`
@@ -868,12 +880,6 @@ fn lower_string_method_dispatch(
             Ok(result)
         }
         "repeat" => {
-            if args.is_empty() {
-                bail!(
-                    "perry-codegen: String.repeat expects at least 1 arg, got {}",
-                    args.len()
-                );
-            }
             // `ToNumber(count)` runs before the receiver is unboxed
             // (`coerce.rs`): `js_string_repeat` takes the raw receiver.
             let arg_group = lower_coerced_args(ctx, property, args)?;
@@ -1049,13 +1055,6 @@ fn lower_string_method_dispatch(
             Ok(result)
         }
         "padStart" | "padEnd" => {
-            if args.is_empty() {
-                bail!(
-                    "perry-codegen: String.{} expects 1 or 2 args, got {}",
-                    property,
-                    args.len()
-                );
-            }
             // `ToLength(maxLength)` (ECMA-262 §22.1.3.16 `StringPad` step 1)
             // must run — including any `valueOf`/`toString` on an object
             // `maxLength` — BEFORE `ToString(fillString)`, and both before the
@@ -1167,12 +1166,10 @@ fn lower_string_method_dispatch(
             // `(locales, options)` are resolved exactly as `Construct(%Collator%,
             // «locales, options»)` would — CanonicalizeLocaleList then every
             // InitializeCollator GetOption read, each option read ONCE — for the
-            // throwing side effects and the resolved `numeric` flag (#2781,
-            // #5906). Collation ordering otherwise stays locale-neutral (full
-            // ICU deferred). The comparison takes that flag and reads no JS
-            // value, so nothing runs user code once the string addresses are
-            // taken below (#12539).
-            let numeric = if args.len() >= 2 {
+            // throwing side effects and the packed configuration (#2781, #5906).
+            // The comparison takes that and reads no JS value, so nothing runs
+            // user code once the string addresses are taken below (#12539).
+            let config = if args.len() >= 2 {
                 let loc = arg_group.reread(ctx, 1)?;
                 let opts = if args.len() >= 3 {
                     arg_group.reread(ctx, 2)?
@@ -1193,11 +1190,11 @@ fn lower_string_method_dispatch(
             let other_handle = arg_group.reread_emitted(ctx, other);
             let blk = ctx.block();
             // Returns a plain f64 (-1/0/1) — NOT NaN-tagged.
-            let result = if let Some(numeric) = numeric {
+            let result = if let Some(config) = config {
                 Ok(blk.call(
                     DOUBLE,
                     "js_string_locale_compare_resolved",
-                    &[(I64, &recv_handle), (I64, &other_handle), (I32, &numeric)],
+                    &[(I64, &recv_handle), (I64, &other_handle), (I32, &config)],
                 ))
             } else {
                 Ok(blk.call(
@@ -1354,12 +1351,6 @@ fn lower_string_method_dispatch(
             // the rest of the string. Routed to the dedicated runtime helper
             // `js_string_substr`, which coerces both args via ToIntegerOrInfinity
             // (#2897).
-            if args.is_empty() {
-                bail!(
-                    "perry-codegen: String.substr expects 1 or 2 args, got {}",
-                    args.len()
-                );
-            }
             // `ToNumber` of both arguments (spec order, start first) runs before
             // the receiver is unboxed (`coerce.rs`) — `js_string_substr` takes
             // the raw receiver and would otherwise run a `{ valueOf }` with it

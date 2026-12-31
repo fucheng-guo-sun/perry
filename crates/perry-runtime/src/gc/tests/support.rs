@@ -1,5 +1,6 @@
 use super::super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::shapes::LayoutFacts;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static YOUNG_LEAF_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -76,7 +77,7 @@ pub(super) unsafe fn alloc_old_test_promise() -> *mut crate::promise::Promise {
         ptr,
         crate::promise::Promise {
             native_pinned: 0,
-            internally_handled: 0,
+            marks: 0,
             vf_payload: 0,
             _shape_word_pad: [0; 4],
             state: crate::promise::PromiseState::Pending,
@@ -992,7 +993,7 @@ pub(super) fn allocate_dead_malloc_churn_headers(per_type: usize) -> Vec<usize> 
                 ptr,
                 crate::promise::Promise {
                     native_pinned: 0,
-                    internally_handled: 0,
+                    marks: 0,
                     vf_payload: 0,
                     _shape_word_pad: [0; 4],
                     state: crate::promise::PromiseState::Pending,
@@ -1238,12 +1239,14 @@ pub(super) unsafe fn restamp_with_rep(obj: *mut crate::object::ObjectHeader, rep
     let d = shape_descriptor_for_word(object_shape_stamp(obj)).expect("live shape");
     let id = publish_shape_result(shape_descriptor_ensure_with_rep(
         d.keys as usize as *const crate::array::ArrayHeader,
-        d.logical_key_count,
-        d.live_inline_slot_count,
-        d.semantic_generation,
-        d.object_kind,
-        d.hole_count,
-        d.proto_id,
+        LayoutFacts {
+            logical_key_count: d.logical_key_count,
+            live_inline_slot_count: d.live_inline_slot_count,
+            semantic_generation: d.semantic_generation,
+            object_kind: d.object_kind,
+            hole_count: d.hole_count,
+            proto_id: d.proto_id,
+        },
         crate::object::shapes::ReceiverFacts::of_descriptor(&d, d.summary),
         rep,
         None,

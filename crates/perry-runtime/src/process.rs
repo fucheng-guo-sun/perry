@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) mod argv_once;
 mod attributes;
 mod credentials;
+mod env_cache;
 mod env_misc;
 mod environment;
 #[cfg(test)]
@@ -55,6 +56,11 @@ pub(crate) fn private_environment_snapshot() -> Option<Vec<(String, String)>> {
     }
 }
 
+/// Another number after each write to an environment block.
+pub(crate) fn environment_generation() -> u64 {
+    env_cache::generation()
+}
+
 pub(crate) fn effective_environment_var(name: &str) -> Option<String> {
     environment::get(name)
 }
@@ -76,6 +82,12 @@ pub(crate) fn remove_effective_environment_var(name: &str) {
 pub(crate) fn install_image_environment(entries: Option<Vec<(String, String)>>) {
     environment::install_image(entries);
 }
+
+pub use env_cache::js_process_note_foreign_code;
+pub(crate) use env_cache::note_foreign_code;
+pub use env_cache::note_write as note_environment_write;
+#[cfg(test)]
+pub(crate) use env_cache::{test_keep as test_keep_env_read, test_kept as test_kept_env_read};
 
 // ── env_misc re-exports (preserve `crate::process::*` paths) ────────────────
 #[cfg(windows)]
@@ -104,7 +116,8 @@ pub use attributes::{
     js_process_resource_usage, js_process_set_title, js_process_title, js_process_umask,
     js_process_umask_set,
 };
-pub use exec_env::{js_process_chdir_jsv, js_process_execve, js_process_load_env_file};
+pub(crate) use exec_env::js_process_chdir_jsv;
+pub use exec_env::{js_process_execve, js_process_load_env_file};
 
 // ── finalization re-exports ─────────────────────────────────────────────────
 pub use finalization::{
@@ -456,6 +469,7 @@ fn process_exec_argv_value() -> f64 {
     let values = crate::once_init::get_or_init(&EXEC_ARGV, || {
         let raw = std::env::var("PERRY_PROCESS_EXEC_ARGV").unwrap_or_else(|_| "[]".to_string());
         unsafe { std::env::remove_var("PERRY_PROCESS_EXEC_ARGV") };
+        env_cache::note_write();
         serde_json::from_str(&raw).unwrap_or_default()
     });
     crate::realm_decl! { birth crate::array::realm_string_array(&values.iter().map(String::as_str).collect::<Vec<_>>(), false); realm { process.execArgv, value = dynamic, elements = string; "node:process.execArgv", value = dynamic, elements = string; } }
@@ -520,7 +534,10 @@ static MAIN_ARGV: std::sync::atomic::AtomicPtr<*const std::ffi::c_char> =
 /// `js_gc_init_with_layouts`). Windows ignores them: its C `argv` is the
 /// ANSI code page's, and `args_os` already reads the UTF-16 command line.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_set_process_args(argc: i32, argv: *const *const std::ffi::c_char) {
+pub(crate) unsafe extern "C" fn js_set_process_args(
+    argc: i32,
+    argv: *const *const std::ffi::c_char,
+) {
     #[cfg(unix)]
     {
         use std::sync::atomic::Ordering;

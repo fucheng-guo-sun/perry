@@ -57,11 +57,6 @@ pub type HandlePropertySetDispatchExtensionFn = unsafe extern "C" fn(
     value: f64,
 ) -> i32;
 
-/// Function pointer type for reporting own property names on handle-backed
-/// values. Returns a NaN-boxed Array, or `undefined` when the handle has no
-/// custom shape.
-pub type HandleOwnPropertyNamesDispatchFn = unsafe extern "C" fn(handle: i64) -> f64;
-
 /// Who asks for the prototype of a registry handle.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrototypeRead {
@@ -190,7 +185,6 @@ static HANDLE_PROPERTY_SET_DISPATCH_PTR: AtomicPtr<()> = AtomicPtr::new(ptr::nul
 static HANDLE_METHOD_EXTENSION_DISPATCH_PTRS: ExtensionTable = ExtensionTable::new();
 static HANDLE_PROPERTY_EXTENSION_DISPATCH_PTRS: ExtensionTable = ExtensionTable::new();
 static HANDLE_PROPERTY_SET_EXTENSION_DISPATCH_PTRS: ExtensionTable = ExtensionTable::new();
-static HANDLE_OWN_PROPERTY_NAMES_DISPATCH_PTR: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static HANDLE_PROTOTYPE_DISPATCH_PTR: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static STREAM_HANDLE_PROBE_PTR: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static STREAM_EXPANDO_SET_PTR: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
@@ -513,16 +507,6 @@ pub fn handle_property_set_dispatch() -> Option<HandlePropertySetDispatchFn> {
 }
 
 #[inline]
-pub fn handle_own_property_names_dispatch() -> Option<HandleOwnPropertyNamesDispatchFn> {
-    let p = HANDLE_OWN_PROPERTY_NAMES_DISPATCH_PTR.load(Ordering::Acquire);
-    if p.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*mut (), HandleOwnPropertyNamesDispatchFn>(p) })
-    }
-}
-
-#[inline]
 pub fn handle_prototype_dispatch() -> Option<HandlePrototypeDispatchFn> {
     let p = HANDLE_PROTOTYPE_DISPATCH_PTR.load(Ordering::Acquire);
     if p.is_null() {
@@ -562,6 +546,9 @@ pub(crate) unsafe fn handle_lacks_method(handle: i64, name: &str) -> bool {
 }
 
 /// Register a function to handle method calls on handle-based objects.
+///
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_handle_method_dispatch(f: HandleMethodDispatchFn) {
     HANDLE_METHOD_DISPATCH_PTR.store(f as *mut (), Ordering::Release);
@@ -615,6 +602,9 @@ pub fn stream_handle_id(value: f64) -> Option<usize> {
 }
 
 /// #1545: register the Web Streams handle probe (called by the stdlib at init).
+///
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_stream_handle_probe(f: StreamHandleProbeFn) {
     STREAM_HANDLE_PROBE_PTR.store(f as *mut (), Ordering::Release);
@@ -649,6 +639,9 @@ pub fn stream_handle_kind_probe() -> Option<StreamHandleKindProbeFn> {
 }
 
 /// #1545: register the Web Streams kind probe (called by the stdlib at init).
+///
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_stream_handle_kind_probe(f: StreamHandleKindProbeFn) {
     STREAM_HANDLE_KIND_PROBE_PTR.store(f as *mut (), Ordering::Release);
@@ -666,6 +659,9 @@ pub fn fetch_handle_kind_probe() -> Option<FetchHandleKindProbeFn> {
 }
 
 /// Register the fetch-handle kind probe (called by the stdlib at init).
+///
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_fetch_handle_kind_probe(f: FetchHandleKindProbeFn) {
     FETCH_HANDLE_KIND_PROBE_PTR.store(f as *mut (), Ordering::Release);
@@ -681,6 +677,8 @@ pub fn net_socket_handle_probe() -> Option<NetSocketHandleProbeFn> {
     }
 }
 
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_net_socket_handle_probe(f: NetSocketHandleProbeFn) {
     NET_SOCKET_HANDLE_PROBE_PTR.store(f as *mut (), Ordering::Release);
@@ -707,7 +705,9 @@ pub fn tls_handle_kind_probe() -> Option<TlsHandleKindProbeFn> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_http_client_handle_kind_probe(f: HttpClientHandleKindProbeFn) {
+pub(crate) unsafe extern "C" fn js_register_http_client_handle_kind_probe(
+    f: HttpClientHandleKindProbeFn,
+) {
     HTTP_CLIENT_HANDLE_KIND_PROBE_PTR.store(f as *mut (), Ordering::Release);
 }
 
@@ -739,6 +739,9 @@ pub extern "C" fn js_http_server_handle_constructor(kind: u8) -> f64 {
 /// Register perry-ext-http's server handle classifier (#13802). The extension
 /// registers it directly, so it works whether or not the linked stdlib was
 /// built with the external http-server pump.
+///
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_http_server_handle_kind_probe(f: HttpServerHandleKindProbeFn) {
     // The handles' property read compares inherited members with the stream
@@ -756,6 +759,8 @@ pub extern "C" fn js_is_registered_net_socket_handle(handle: i64) -> i32 {
         .unwrap_or(0)
 }
 
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_tls_handle_kind_probe(f: TlsHandleKindProbeFn) {
     TLS_HANDLE_KIND_PROBE_PTR.store(f as *mut (), Ordering::Release);
@@ -796,6 +801,9 @@ pub extern "C" fn js_is_registered_ffi_handle(handle: i64) -> i32 {
 }
 
 /// Register a function to handle property access on handle-based objects.
+///
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_handle_property_dispatch(f: HandlePropertyDispatchFn) {
     HANDLE_PROPERTY_DISPATCH_PTR.store(f as *mut (), Ordering::Release);
@@ -809,6 +817,9 @@ pub unsafe extern "C" fn js_register_handle_property_dispatch_extension(
 }
 
 /// Register a function to handle property set on handle-based objects.
+///
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_handle_property_set_dispatch(f: HandlePropertySetDispatchFn) {
     HANDLE_PROPERTY_SET_DISPATCH_PTR.store(f as *mut (), Ordering::Release);
@@ -821,15 +832,10 @@ pub unsafe extern "C" fn js_register_handle_property_set_dispatch_extension(
     register_extension(&HANDLE_PROPERTY_SET_EXTENSION_DISPATCH_PTRS, f as *mut ());
 }
 
-/// Register a function to report own property names on handle-backed objects.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_handle_own_property_names_dispatch(
-    f: HandleOwnPropertyNamesDispatchFn,
-) {
-    HANDLE_OWN_PROPERTY_NAMES_DISPATCH_PTR.store(f as *mut (), Ordering::Release);
-}
-
 /// Register a function to resolve prototypes for handle-backed objects.
+///
+/// # Safety
+/// `f` must stay callable, on every thread, for the life of the process.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_register_handle_prototype_dispatch(f: HandlePrototypeDispatchFn) {
     HANDLE_PROTOTYPE_DISPATCH_PTR.store(f as *mut (), Ordering::Release);

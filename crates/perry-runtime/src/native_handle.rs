@@ -213,13 +213,15 @@ fn init_debug_name(dst: &mut [u8; DEBUG_NAME_CAP], ptr: *const u8, len: usize) -
 
 unsafe fn native_handle_new(
     resource_ptr: i64,
-    type_id: i64,
-    ownership: u8,
-    nullable: i32,
-    thread_affinity: i32,
-    finalizer: *mut c_void,
-    debug_name_ptr: *const u8,
-    debug_name_len: i64,
+    HandleSpec {
+        type_id,
+        ownership,
+        nullable,
+        thread_affinity,
+        finalizer,
+        debug_name_ptr,
+        debug_name_len,
+    }: HandleSpec,
     callbacks: bool,
     #[cfg(feature = "native-host-wasm")] permitted: bool,
 ) -> f64 {
@@ -283,6 +285,17 @@ unsafe fn native_handle_new(
     f64::from_bits(crate::value::JSValue::pointer(handle as *const u8).bits())
 }
 
+/// What the binding declares of its handle.
+struct HandleSpec {
+    type_id: i64,
+    ownership: u8,
+    nullable: i32,
+    thread_affinity: i32,
+    finalizer: *mut c_void,
+    debug_name_ptr: *const u8,
+    debug_name_len: i64,
+}
+
 unsafe fn handle_from_value(value: f64) -> *mut NativeHandleHeader {
     let js_value = crate::value::JSValue::from_bits(value.to_bits());
     if !js_value.is_pointer() {
@@ -298,6 +311,9 @@ unsafe fn handle_from_value(value: f64) -> *mut NativeHandleHeader {
     if handle.is_null() || !crate::value::addr_class::is_plausible_heap_addr(handle as usize) {
         return ptr::null_mut();
     }
+    if known_handles::holds(handle as usize) {
+        return handle;
+    }
     let gc_header =
         (handle as *const u8).sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
     if !crate::gc::gc_malloc_header_is_tracked(gc_header) {
@@ -309,7 +325,50 @@ unsafe fn handle_from_value(value: f64) -> *mut NativeHandleHeader {
     if (*handle).magic != NATIVE_HANDLE_MAGIC {
         return ptr::null_mut();
     }
+    known_handles::add(handle as usize);
     handle
+}
+
+/// The handles this thread proved last: a program passes the same few objects
+/// to a native library again and again, and each proof is a search in the
+/// table of all `gc_malloc` cells. An entry leaves when its cell is freed.
+mod known_handles {
+    use std::cell::Cell;
+
+    const SLOTS: usize = 8;
+
+    crate::perry_thread_local! {
+        static KNOWN: [Cell<usize>; SLOTS] = const { [const { Cell::new(0) }; SLOTS] };
+    }
+
+    fn slot(cell: usize) -> usize {
+        (cell >> 4) % SLOTS
+    }
+
+    #[inline]
+    pub(super) fn holds(cell: usize) -> bool {
+        KNOWN
+            .try_with(|known| known[slot(cell)].get() == cell)
+            .unwrap_or(false)
+    }
+
+    pub(super) fn add(cell: usize) {
+        // The cells of a host heap leave without a word.
+        #[cfg(feature = "external-gc")]
+        if crate::gc::host_active() {
+            return;
+        }
+        let _ = KNOWN.try_with(|known| known[slot(cell)].set(cell));
+    }
+
+    pub(super) fn forget(cell: usize) {
+        let _ = KNOWN.try_with(|known| {
+            let known = &known[slot(cell)];
+            if known.get() == cell {
+                known.set(0);
+            }
+        });
+    }
 }
 
 unsafe fn finalize_once(handle: *mut NativeHandleHeader) -> bool {
@@ -383,6 +442,7 @@ const OWED_RELEASE_BATCH: usize = 64;
 /// drop frees. (Kept charged until the drop, they re-based every band on dead
 /// bytes: fulls 177 -> 34 and peak RSS 332 -> 1000 MB on the GCC1 zlib bench.)
 pub(crate) unsafe fn finalize_native_handle_for_gc(handle: *mut NativeHandleHeader) {
+    known_handles::forget(handle as usize);
     #[cfg(debug_assertions)]
     if !(*handle).resource_ptr.is_null() {
         crate::native_object::assert_not_in_table(handle);
@@ -540,13 +600,15 @@ pub(crate) unsafe fn native_handle_new_rust_payload(
     let word = vtable as *const crate::native_payload::PayloadVTable as *mut c_void;
     let value = native_handle_new(
         resource_ptr as i64,
-        type_id as i64,
-        OWNERSHIP_OWNED,
-        0,
-        THREAD_CREATOR as i32,
-        word,
-        debug_name.as_ptr(),
-        debug_name.len() as i64,
+        HandleSpec {
+            type_id: type_id as i64,
+            ownership: OWNERSHIP_OWNED,
+            nullable: 0,
+            thread_affinity: THREAD_CREATOR as i32,
+            finalizer: word,
+            debug_name_ptr: debug_name.as_ptr(),
+            debug_name_len: debug_name.len() as i64,
+        },
         callbacks,
         #[cfg(feature = "native-host-wasm")]
         crate::native_wasm_v2::owned_resource::permits(type_id, vtable, callbacks),
@@ -720,13 +782,15 @@ pub extern "C" fn js_native_handle_new_owned(
     unsafe {
         native_handle_new(
             resource_ptr,
-            type_id,
-            OWNERSHIP_OWNED,
-            nullable,
-            thread_affinity,
-            finalizer,
-            debug_name_ptr,
-            debug_name_len,
+            HandleSpec {
+                type_id,
+                ownership: OWNERSHIP_OWNED,
+                nullable,
+                thread_affinity,
+                finalizer,
+                debug_name_ptr,
+                debug_name_len,
+            },
             false,
             #[cfg(feature = "native-host-wasm")]
             false,
@@ -748,13 +812,15 @@ pub extern "C" fn js_native_handle_new_borrowed(
     unsafe {
         native_handle_new(
             resource_ptr,
-            type_id,
-            OWNERSHIP_BORROWED,
-            nullable,
-            thread_affinity,
-            ptr::null_mut(),
-            debug_name_ptr,
-            debug_name_len,
+            HandleSpec {
+                type_id,
+                ownership: OWNERSHIP_BORROWED,
+                nullable,
+                thread_affinity,
+                finalizer: ptr::null_mut(),
+                debug_name_ptr,
+                debug_name_len,
+            },
             false,
             #[cfg(feature = "native-host-wasm")]
             false,
@@ -982,6 +1048,28 @@ mod tests {
                 "{addr:#x} must not unwrap as a native handle"
             );
         }
+    }
+
+    /// Unwrapping remembers the cell; freeing it makes the next proof search
+    /// again, so a new tenant of the address is never taken for the old one.
+    #[test]
+    fn a_freed_handle_is_no_longer_known() {
+        let value = borrowed(0x1234, "A");
+        let cell = crate::value::JSValue::from_bits(value.to_bits()).as_pointer::<u8>() as usize;
+        assert!(!known_handles::holds(cell));
+        let unwrap = || {
+            js_native_handle_unwrap(
+                value,
+                type_id("A"),
+                0,
+                OWNERSHIP_BORROWED as i32,
+                THREAD_ANY as i32,
+            )
+        };
+        assert_eq!((unwrap(), unwrap()), (0x1234, 0x1234));
+        assert!(known_handles::holds(cell));
+        unsafe { finalize_native_handle_for_gc(cell as *mut NativeHandleHeader) };
+        assert!(!known_handles::holds(cell));
     }
 
     #[test]

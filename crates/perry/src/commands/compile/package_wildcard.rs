@@ -8,6 +8,7 @@
 
 use perry_parser::reads::AskPath;
 use std::collections::HashSet;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::path::Path;
 
 use super::resolve::{
@@ -15,7 +16,7 @@ use super::resolve::{
 };
 
 /// The wildcards of `compilePackages`, and the host's allow policy.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Hash)]
 pub struct PackageWildcard {
     universal: bool,
     scopes: Vec<String>,
@@ -70,6 +71,11 @@ impl PackageWildcard {
 pub(crate) struct RequirePackages<'a> {
     pub(super) listed: &'a HashSet<String>,
     pub(super) wildcard: Option<&'a PackageWildcard>,
+    /// `@parcel/watcher` is the npm original, not Perry's facade.
+    pub(super) watcher_original: bool,
+    /// Where an import that is found nowhere else is looked up.
+    pub(super) project_root: Option<&'a Path>,
+    pub(super) bunfs_root: Option<&'a Path>,
 }
 
 impl<'a> From<&'a HashSet<String>> for RequirePackages<'a> {
@@ -77,11 +83,22 @@ impl<'a> From<&'a HashSet<String>> for RequirePackages<'a> {
         Self {
             listed,
             wildcard: None,
+            watcher_original: false,
+            project_root: None,
+            bunfs_root: None,
         }
     }
 }
 
 impl RequirePackages<'_> {
+    /// Tells apart two sets of packages.
+    pub(super) fn digest(&self) -> u64 {
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        (self.listed.iter()).fold(hasher.hash_one(self.wildcard), |all, name| {
+            all.wrapping_add(hasher.hash_one(name))
+        })
+    }
+
     pub(super) fn takes(&self, package: &str, source_path: &Path) -> bool {
         self.listed.contains("*")
             || self.listed.contains(package)
@@ -114,6 +131,9 @@ mod tests {
         RequirePackages {
             listed: &listed,
             wildcard: wildcard.as_ref(),
+            watcher_original: false,
+            project_root: None,
+            bunfs_root: None,
         }
         .takes(package, module)
     }

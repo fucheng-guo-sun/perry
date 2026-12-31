@@ -15,6 +15,7 @@ members = [
     "crates/perry-runtime-manifest",
     "crates/perry-abi",
     "crates/perry-runtime",
+    "crates/perry-runtime-contract-tests",
     "crates/perry-math",
     "crates/perry-x509",
     "crates/perry-intl-data",
@@ -323,6 +324,37 @@ opt-level = 3
 [profile.perry-dev.package.memchr]
 opt-level = 3
 
+# Release code generation without LTO, for unit tests and correctness runs whose
+# time goes into rebuilding perry: `cargo build --profile lane -p perry
+# -p perry-runtime-static -p perry-stdlib-static`, artifacts in target/lane.
+# Not for performance comparisons, instruction counts, size reports or anything
+# that ships. Both sides of a comparison must be built with one profile, the two
+# runtime archives included. Set PERRY_RUNTIME_DIR to the directory of the
+# archives you mean: started in a checkout that has a target/release, perry
+# links those archives before the ones beside itself.
+[profile.lane]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+# `inherits` brings the package overrides of `release` along, opt levels and
+# `strip = false` included. The ones that ask for one unit are lifted here: the
+# runtime is the longest unit of the build, and the crates of one build must all
+# use one count (#5928). #5140, the reason for the wrappers' single unit, is about
+# LTO dropping their exported C API.
+[profile.lane.package.perry-runtime]
+codegen-units = 16
+[profile.lane.package.perry-runtime-static]
+codegen-units = 16
+[profile.lane.package.perry-stdlib-static]
+codegen-units = 16
+[profile.lane.package.perry-ext-http]
+codegen-units = 16
+[profile.lane.package.perry-ext-net]
+codegen-units = 16
+[profile.lane.package.perry-ext-ws]
+codegen-units = 16
+
 # Optimized production build. It inherits release/distribution settings and
 # package overrides except for its parallel codegen-unit count, while writing
 # to target/prod/ to keep artifacts distinct. Official release workflows and
@@ -416,7 +448,8 @@ codegen-units = 1
 codegen-units = 1
 
 [workspace.package]
-version = "0.5.1663"
+# The one place that holds the version. Change it with scripts/release/set_version.sh.
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/PerryTS/perry"
@@ -613,7 +646,7 @@ perry-transform = { path = "crates/perry-transform" }
 perry-codegen = { path = "crates/perry-codegen" }
 perry-dispatch = { path = "crates/perry-dispatch" }
 perry-runtime-manifest = { path = "crates/perry-runtime-manifest" }
-perry-abi = { path = "crates/perry-abi", version = "0.5.1654" }
+perry-abi = { path = "crates/perry-abi" }
 # Math.* as Node computes it; perry-runtime adds the C math names (`c-abi`).
 perry-math = { path = "crates/perry-math" }
 perry-x509 = { path = "crates/perry-x509" }
@@ -632,8 +665,8 @@ perry-component-io = { path = "crates/perry-component-io" }
 # still builds perry-runtime as a *selected* package, so its own `default`
 # applies — tests and the shipped prebuilt keep every engine. This mirrors why
 # `wasm-host` must stay out of `default`, generalized to all heavy features.
-perry-runtime = { path = "crates/perry-runtime", version = "0.5.1011", default-features = false }
-perry-ffi = { path = "crates/perry-ffi", version = "0.6.0" }
+perry-runtime = { path = "crates/perry-runtime", default-features = false }
+perry-ffi = { path = "crates/perry-ffi" }
 # turnloop P11: the one copy of P6's outbound TLS
 # client session — no socket, no loop, no I/O — shared by perry-stdlib's fetch
 # and SMTP engines (which drive it from a completion sink) and by
@@ -651,7 +684,7 @@ perry-http-client = { path = "crates/perry-http-client" }
 # framework server). See its lib.rs header for why the core moved down into a
 # crate instead of those bindings taking an edge to perry-ext-http.
 perry-http-server = { path = "crates/perry-http-server" }
-perry-native-registration = { path = "crates/perry-native-registration", version = "0.5.1534" }
+perry-native-registration = { path = "crates/perry-native-registration" }
 perry-ext-argon2 = { path = "crates/perry-ext-argon2" }
 perry-ext-bcrypt = { path = "crates/perry-ext-bcrypt" }
 perry-perex = { path = "crates/perry-perex" }

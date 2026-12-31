@@ -102,14 +102,17 @@ fn fixture_ctx(root: &Path, workers: usize) -> CompilationContext {
 }
 
 fn render(root: &Path, workers: usize) -> String {
+    render_with(root, &mut fixture_ctx(root, workers))
+}
+
+fn render_with(root: &Path, ctx: &mut CompilationContext) -> String {
     let entry = root.join("main.js");
-    let mut ctx = fixture_ctx(root, workers);
     let mut visited = HashSet::new();
     let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
     collect_modules(
         &entry,
-        &mut ctx,
+        ctx,
         &mut visited,
         super::WalkMode {
             format: OutputFormat::Text,
@@ -121,7 +124,7 @@ fn render(root: &Path, workers: usize) -> String {
         None,
     )
     .expect("fixture collects");
-    render_ctx(&ctx, visited, &class_ids)
+    render_ctx(ctx, visited, &class_ids)
 }
 
 fn render_ctx(
@@ -171,6 +174,80 @@ fn prepared_ahead_and_serial_walks_collect_identical_modules() {
         assert_eq!(collect(dir.path(), 4), serial);
     }
     assert_eq!(collect(dir.path(), 1), serial);
+}
+
+/// `require` follows `perry.compilePackages` as `import` does: a listed npm
+/// package brings its own code, and Perry's version of it is not linked.
+#[test]
+fn a_required_npm_package_does_not_link_our_version_of_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write(
+        root,
+        "node_modules/better-sqlite3/package.json",
+        r#"{"name":"better-sqlite3","version":"1.0.0","main":"index.js"}"#,
+    );
+    write(
+        root,
+        "node_modules/better-sqlite3/index.js",
+        "module.exports = class Database {};",
+    );
+    for source in [
+        "const Database = require('better-sqlite3'); console.log(Database);",
+        "import { createRequire } from 'node:module';\n\
+         console.log(createRequire(import.meta.url)('better-sqlite3'));",
+    ] {
+        write(root, "main.js", source);
+        for listed in [false, true] {
+            let mut ctx = fixture_ctx(root, 0);
+            if listed {
+                ctx.compile_packages.insert("better-sqlite3".into());
+            }
+            render_with(root, &mut ctx);
+            assert_eq!(
+                ctx.native_module_imports.contains("better-sqlite3"),
+                !listed,
+                "listed: {listed}, {source}"
+            );
+        }
+    }
+}
+
+/// `@parcel/watcher` is Perry's facade until `perry.nativeAddons` approves the
+/// npm original: listing it in `compilePackages` alone changes nothing.
+#[test]
+fn an_approved_watcher_is_the_npm_original() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write(
+        root,
+        "node_modules/@parcel/watcher/package.json",
+        r#"{"name":"@parcel/watcher","version":"1.0.0","main":"index.js"}"#,
+    );
+    write(
+        root,
+        "node_modules/@parcel/watcher/index.js",
+        "exports.subscribe = function original() {};",
+    );
+    for source in [
+        "import watcher from '@parcel/watcher'; watcher.subscribe('.', () => {});",
+        "const watcher = require('@parcel/watcher'); watcher.subscribe('.', () => {});",
+    ] {
+        write(root, "main.js", source);
+        for approved in [false, true] {
+            let mut ctx = fixture_ctx(root, 0);
+            ctx.compile_packages.insert("@parcel/watcher".into());
+            if approved {
+                ctx.native_addon_packages.insert("@parcel/watcher".into());
+            }
+            let rendered = render_with(root, &mut ctx);
+            assert_eq!(
+                rendered.contains("module: \"@parcel/watcher\""),
+                !approved,
+                "approved: {approved}, {source}"
+            );
+        }
+    }
 }
 
 /// The fixture walked twice the way a compile walks it
@@ -534,5 +611,104 @@ fn an_added_class_and_a_new_import_order_leave_the_other_named_ids() {
     assert_eq!(after.len(), before.len() + 1);
     for (class, id) in &before {
         assert_eq!(after.get(class), Some(id), "{class:?}");
+    }
+}
+
+/// The whole preparation of an ES module that loads packages through
+/// `createRequire`: each module is part of the program, and the call names it by
+/// the key it is registered under.
+#[test]
+fn a_created_require_names_the_modules_of_the_program() {
+    // The scans over the text take a quote for the end of a specifier.
+    for (project, mark) in [
+        ("plain", ""),
+        ("it's a project", ""),
+        ("marked", "\u{feff}"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join(project);
+        for (file, text) in [
+            (
+                "listed/package.json",
+                r#"{"exports":{"./x.node":"./index.cjs"}}"#,
+            ),
+            ("listed/index.cjs", "module.exports = 1;"),
+            ("unlisted/package.json", r#"{"main":"index.js"}"#),
+            ("unlisted/index.js", "module.exports = 2;"),
+            ("esm/package.json", r#"{"type":"module","main":"index.js"}"#),
+            ("esm/index.js", "export const a = 1;"),
+            ("events/package.json", r#"{"main":"events.js"}"#),
+            ("events/events.js", "module.exports = 3;"),
+        ] {
+            write(&root, &format!("node_modules/{file}"), text);
+        }
+        write(
+            &root,
+            "main.js",
+            &format!(
+                r#"{mark}import {{ createRequire }} from "node:module";
+const require = createRequire(import.meta.url);
+export const all = [
+  require("listed/x.node"),
+  createRequire(import.meta.url)('unlisted'),
+  require("unlisted/package.json"),
+  require("esm"),
+  createRequire(import.meta.url)("events/"),
+  () => require("events"),
+  () => require("missing"),
+  () => require("node:fs"),
+  () => require.resolve("listed/x.node"),
+  (require) => require("listed/x.node"),
+  () => require(request),
+];
+const request = "listed/x.node";
+"#
+            ),
+        );
+        let mut ctx = CompilationContext::new(root.clone());
+        ctx.compile_packages
+            .extend(["listed", "esm", "events"].map(String::from));
+        let entry = root.join("main.js");
+        ctx.entry_canonical = Some(entry.clone());
+        let raw = std::fs::read_to_string(&entry).unwrap();
+        let class = PrepClass {
+            wrap_eligible: true,
+            is_json: false,
+            is_text: false,
+            is_entry: true,
+        };
+        let inputs = super::source_prep::PrepInputs::of(&WalkConfig::of(&ctx), None);
+        let source = super::source_prep::prepare_from_raw(raw, &entry, class, &inputs)
+            .unwrap()
+            .source;
+        let module = |file: &str| root.join("node_modules").join(file);
+        for (call, file) in [
+            ("  require(", "listed/index.cjs"),
+            ("  createRequire(import.meta.url)(", "unlisted/index.js"),
+            ("  require(", "unlisted/package.json"),
+            ("  createRequire(import.meta.url)(", "events/events.js"),
+        ] {
+            let path = module(file).canonicalize().unwrap();
+            let key = perry_hir::source_remap::baked_path_of(&path).into_owned();
+            let call = format!("{call}{}),\n", serde_json::to_string(&key).unwrap());
+            assert!(source.contains(&call), "{project}: {call} in\n{source}");
+        }
+        for left in [
+            "() => require(\"missing\"),",
+            "() => require(\"node:fs\"),",
+            "() => require(\"events\"),",
+            "() => require.resolve(\"listed/x.node\"),",
+            "(require) => require(\"listed/x.node\"),",
+            // A call before the declaration throws.
+            "() => require(request),",
+        ] {
+            assert!(source.contains(left), "{project}: {left} in\n{source}");
+        }
+
+        render_with(&root, &mut ctx);
+        for file in ["listed/index.cjs", "unlisted/package.json"] {
+            let path = module(file).canonicalize().unwrap();
+            assert!(ctx.native_modules.contains_key(&path), "{project}: {file}");
+        }
     }
 }

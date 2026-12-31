@@ -31,7 +31,7 @@ pub(crate) use walk_origin::{EntryOrigin as EntryWalkOrigin, WalkOrigin};
 pub use rooted_values::RootedValues;
 #[cfg(test)]
 pub(crate) use runtime_handles::RawArgsSabotage;
-pub(crate) use runtime_handles::RootedArgs;
+pub(crate) use runtime_handles::{RootedArgs, RootedRun};
 pub use runtime_handles::{RuntimeHandle, RuntimeHandleScope};
 pub(super) use runtime_handles::{
     new_runtime_handle_root_scan_state, scan_runtime_handle_roots_mut,
@@ -173,6 +173,9 @@ pub(super) struct MutableRootScannerList {
     runtime_len: usize,
     dynamic: Vec<(usize, MutableRootScannerEntry)>,
 }
+
+/// Shows every root it holds to the visitor.
+pub type RootScanner = fn(&mut dyn FnMut(f64));
 
 impl MutableRootScannerList {
     pub(super) const fn new() -> Self {
@@ -319,7 +322,7 @@ impl MutableRootScannerList {
 }
 
 crate::perry_thread_local! {
-    pub(super) static ROOT_SCANNERS: RefCell<Vec<fn(&mut dyn FnMut(f64))>> = RefCell::new(Vec::new());
+    pub(super) static ROOT_SCANNERS: RefCell<Vec<RootScanner>> = RefCell::new(Vec::new());
     pub(super) static MUTABLE_ROOT_SCANNERS: RefCell<MutableRootScannerList> = const { RefCell::new(MutableRootScannerList::new()) };
     pub(super) static FFI_ROOT_SCANNERS: RefCell<Vec<PerryFfiRootScanner>> = RefCell::new(Vec::new());
     pub(super) static FFI_MUTABLE_ROOT_SCANNERS: RefCell<Vec<PerryFfiMutableRootScanner>> = RefCell::new(Vec::new());
@@ -451,7 +454,7 @@ pub(super) fn enter_gc_root_lock() {
 }
 
 /// Drop one level of root-lock depth; true when this released the outermost.
-fn release_gc_root_lock_depth() -> bool {
+pub(super) fn release_gc_root_lock_depth() -> bool {
     GC_ROOT_LOCK_DEPTH.with(|depth| {
         let current = depth.get();
         debug_assert!(current > 0, "GC root lock depth underflow");
@@ -495,7 +498,7 @@ fn exit_gc_root_lock_noncollecting(pending_at_entry: bool) {
 /// This legacy API exposes copied values only. It remains supported for
 /// fallback/full GC, where discovered targets can be pinned, but registering
 /// any copy-only scanner makes low-pause copied-minor collection ineligible.
-pub fn gc_register_root_scanner(scanner: fn(&mut dyn FnMut(f64))) {
+pub fn gc_register_root_scanner(scanner: RootScanner) {
     ROOT_SCANNERS.with(|scanners| {
         scanners.borrow_mut().push(scanner);
     });
@@ -689,7 +692,7 @@ pub(super) const PERRY_FFI_ROOT_SLOT_NANBOX_U64: u32 = 5;
 
 /// Register a native-package root scanner through a stable C ABI.
 ///
-/// `perry-ffi` adapts its Rust-facing `fn(&mut dyn FnMut(f64))`
+/// `perry-ffi` adapts its Rust-facing `RootScanner`
 /// convenience API to this callback shape so native wrapper archives
 /// can stay runtime-free. Like the Rust legacy scanner API, this is
 /// copy-only storage from the GC's perspective. Registration keeps the
@@ -720,6 +723,8 @@ pub extern "C" fn perry_ffi_gc_register_mutable_root_scanner(scanner: PerryFfiMu
 ///
 /// The `source` bytes are accepted for ABI compatibility with `perry-ffi`;
 /// current root-source telemetry groups these with other FFI mutable scanners.
+/// Registers for the calling thread; a repeated call on it does nothing, so a
+/// wrapper calls this before each store and needs no latch.
 #[unsafe(no_mangle)]
 pub extern "C" fn perry_ffi_gc_register_mutable_root_scanner_named(
     _source_ptr: *const u8,
@@ -728,7 +733,13 @@ pub extern "C" fn perry_ffi_gc_register_mutable_root_scanner_named(
     scanner: PerryFfiNamedMutableRootScanner,
 ) {
     FFI_NAMED_MUTABLE_ROOT_SCANNERS.with(|scanners| {
-        scanners.borrow_mut().push((scanner, scanner_id));
+        let mut scanners = scanners.borrow_mut();
+        let known = scanners
+            .iter()
+            .any(|&(known, id)| id == scanner_id && std::ptr::fn_addr_eq(known, scanner));
+        if !known {
+            scanners.push((scanner, scanner_id));
+        }
     });
 }
 
@@ -1790,9 +1801,7 @@ pub(super) fn mark_copy_only_scanner_bits(
     valid_ptrs: &ValidPointerSet,
     pin_discoveries: bool,
 ) -> Option<usize> {
-    let Some(header) = nanboxed_root_header(bits, valid_ptrs) else {
-        return None;
-    };
+    let header = nanboxed_root_header(bits, valid_ptrs)?;
     unsafe {
         super::root_words::mark_admitted_root_header(header, false);
     }
@@ -1984,7 +1993,7 @@ pub(crate) fn image_visit_roots(visit: &mut dyn FnMut(u64)) {
     let mut mark = |value: f64| visit(value.to_bits());
     let mut visitor = RuntimeRootVisitor::for_copy(&mut mark);
     visit_ffi_mutable_registered_roots(&mut visitor);
-    let legacy: Vec<fn(&mut dyn FnMut(f64))> = ROOT_SCANNERS.with(|s| s.borrow().clone());
+    let legacy: Vec<RootScanner> = ROOT_SCANNERS.with(|s| s.borrow().clone());
     for scanner in legacy {
         scanner(&mut |value: f64| visit(value.to_bits()));
     }
@@ -2024,7 +2033,7 @@ pub(crate) fn census_visit_roots(visit: &mut dyn FnMut(&'static str, u64)) {
     let mut mark = |value: f64| visit("ffi_mutable_scanner", value.to_bits());
     let mut visitor = RuntimeRootVisitor::for_copy(&mut mark);
     visit_ffi_mutable_registered_roots(&mut visitor);
-    let legacy: Vec<fn(&mut dyn FnMut(f64))> = ROOT_SCANNERS.with(|s| s.borrow().clone());
+    let legacy: Vec<RootScanner> = ROOT_SCANNERS.with(|s| s.borrow().clone());
     for scanner in legacy {
         scanner(&mut |value: f64| visit("legacy_scanner", value.to_bits()));
     }

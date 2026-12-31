@@ -48,12 +48,18 @@ pub(crate) extern "C" fn global_this_array_thunk(
     crate::value::js_nanbox_pointer(arr as i64)
 }
 
-pub(crate) extern "C" fn global_this_string_thunk(
+/// `String` as a value. `String()` is `""` and `String(undefined)` is
+/// `"undefined"`, so the body takes its arguments in place.
+pub(crate) unsafe extern "C" fn global_this_string_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
+    args: *const f64,
+    len: usize,
 ) -> f64 {
-    let string_ptr = crate::builtins::js_string_coerce(value);
+    let string_ptr = match unsafe { super::array_error::native_args(args, len) }.first() {
+        Some(&value) => crate::builtins::js_string_coerce(value),
+        None => crate::string::js_string_from_bytes(b"".as_ptr(), 0),
+    };
     crate::value::js_nanbox_string(string_ptr as i64)
 }
 
@@ -74,22 +80,43 @@ pub(crate) extern "C" fn global_this_object_thunk(
     crate::object::js_object_coerce(value)
 }
 
+/// The first argument, which Node requires: an explicit `undefined` is one,
+/// an absent one throws.
+fn required_argument(args: &[f64], name: &str) -> f64 {
+    let Some(&value) = args.first() else {
+        crate::fs::validate::throw_type_error_with_code(
+            &format!("The \"{name}\" argument must be specified"),
+            "ERR_MISSING_ARGS",
+        )
+    };
+    value
+}
+
 pub(crate) extern "C" fn global_this_structured_clone_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
-    options: f64,
+    args: *const f64,
+    argc: usize,
 ) -> f64 {
+    let args = unsafe { super::array_error::native_args(args, argc) };
+    // Node passes the whole sentence as the name, so its message holds it twice.
+    let value = required_argument(args, "The value argument must be specified");
+    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
     // The direct call's body (`js_structured_clone_with_options`): a value
     // call honours `{ transfer }` exactly as `structuredClone(v, o)` does.
-    crate::thread_hook_slots::structured_clone(value, options)
+    crate::thread_hook_slots::structured_clone(value, args.get(1).copied().unwrap_or(undefined))
 }
 
 pub(crate) extern "C" fn global_this_atob_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
+    args: *const f64,
+    argc: usize,
 ) -> f64 {
+    let value = required_argument(
+        unsafe { super::array_error::native_args(args, argc) },
+        "input",
+    );
     let decoded = crate::string::js_atob(value);
     crate::value::js_nanbox_string(decoded as i64)
 }
@@ -97,8 +124,13 @@ pub(crate) extern "C" fn global_this_atob_thunk(
 pub(crate) extern "C" fn global_this_btoa_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
+    args: *const f64,
+    argc: usize,
 ) -> f64 {
+    let value = required_argument(
+        unsafe { super::array_error::native_args(args, argc) },
+        "input",
+    );
     let encoded = crate::string::js_btoa(value);
     crate::value::js_nanbox_string(encoded as i64)
 }
@@ -428,19 +460,18 @@ pub(crate) extern "C" fn global_this_unescape_thunk(
 // `Object`/`String` already have dedicated thunks above; these mirror the
 // bare-call HIR lowering (`Expr::NumberCoerce` / `Expr::BooleanCoerce`) so
 // `const N = Number; N("42")` and `const B = Boolean; B(0)` match Node.
-pub(crate) extern "C" fn global_this_number_thunk(
+/// `Number()` is 0 and `Number(undefined)` is NaN, so the body takes its
+/// arguments in place.
+pub(crate) unsafe extern "C" fn global_this_number_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
+    args: *const f64,
+    len: usize,
 ) -> f64 {
-    let jsv = crate::value::JSValue::from_bits(value.to_bits());
-    if jsv.is_undefined() {
-        // `Number()` with no args returns 0; an explicit `undefined` arg → NaN.
-        // The closure-call path zero-fills missing args with TAG_UNDEFINED, so
-        // we can't distinguish — match the common `Number()` → 0 case.
-        return f64::from_bits(crate::value::JSValue::number(0.0).bits());
+    match unsafe { super::array_error::native_args(args, len) }.first() {
+        Some(&value) => crate::builtins::js_number_from_value(value),
+        None => 0.0,
     }
-    crate::builtins::js_number_from_value(value)
 }
 
 pub(crate) extern "C" fn global_this_boolean_thunk(

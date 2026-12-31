@@ -177,6 +177,22 @@ pub const ATOM_KIND_REGISTERED_SYMBOL: u8 = 3;
 pub const fn runtime_symbol_atom_hash(n: u32) -> u64 {
     0x9e37_79b9_7f4a_7c15u64.wrapping_mul(n as u64 + 0x100)
 }
+/// The runtime's number of the symbol `EventEmitter.init` keeps
+/// `captureRejections` under.
+pub const RUNTIME_SYMBOL_K_CAPTURE: u32 = 0;
+/// The runtime's number of the symbol `EventEmitter.init` keeps its
+/// `_events` mode under.
+pub const RUNTIME_SYMBOL_SHAPE_MODE: u32 = 14;
+/// The place of each own key that `EventEmitter.init` creates: the layout of a
+/// subclass, which the compiler makes, leads with them in this order.
+pub mod emitter_init {
+    pub const EVENTS: usize = 0;
+    pub const EVENTS_COUNT: usize = 1;
+    pub const SHAPE_MODE: usize = 2;
+    pub const MAX_LISTENERS: usize = 3;
+    pub const CAPTURE: usize = 4;
+    pub const KEYS: usize = 5;
+}
 /// `StaticAtom.kind`: a module-local symbol (a top-level `const k =
 /// Symbol(desc)` of the program) as a key of a carried prototype layout;
 /// `string` is null, `hash` the compiler's hash of the binding (a key index
@@ -1387,6 +1403,11 @@ pub const ITERATOR_EPOCH_SLOT: usize = 3;
 pub const ITERATOR_KIND_VALUES: i32 = 0;
 pub const ITERATOR_KIND_KEYS: i32 = 1;
 pub const ITERATOR_KIND_ENTRIES: i32 = 2;
+
+/// Beside the array-iteration facts (bits 0..2) a walk's entry is handed:
+/// unknown code may hold the array, so the array itself must show that it has
+/// no own `@@iterator` and its birth prototype.
+pub const ITERATION_ARRAY_MAY_BE_HELD: u32 = 8;
 
 /// Operand bits of `js_array_record_stack_enter`: ask for the packed-f64
 /// admission of an array, or for the kind of a built-in iterator.

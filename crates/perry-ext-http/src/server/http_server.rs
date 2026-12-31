@@ -304,16 +304,55 @@ pub struct HttpPendingRequest {
     pub(crate) route: Option<crate::server::response::ResponseRoute>,
     pub h2_stream_handle: i64,
     pub h2_stream_headers: Vec<(String, String)>,
-    /// #5080 — routing only: when set, the `'checkContinue'` listeners fire
-    /// *instead of* the `'request'` listeners + handler (Node dispatches an
-    /// `Expect: 100-continue` request to `'checkContinue'` when a listener
-    /// exists, and only emits `'request'` otherwise). The listener ADDRESSES
-    /// are deliberately not carried here: a snapshot parked in the channel
-    /// goes stale across a moving collection, so the dispatcher re-reads them
-    /// from the server handle (#8082).
-    /// #5080 — route this request to `'checkContinue'` rather than the
-    /// normal `'request'` path.
-    pub is_check_continue: bool,
+    /// Which event takes the request instead of `'request'`. The listener
+    /// ADDRESSES are deliberately not carried here: a snapshot parked in the
+    /// channel goes stale across a moving collection, so the dispatcher
+    /// re-reads them from the server handle (#8082).
+    pub(crate) expect: Expect,
+    /// An HTTP/1.1 request without a `Host` field, which `requireHostHeader`
+    /// refuses.
+    pub(crate) hostless: bool,
+}
+
+/// What a request's `Expect` header asks of node's `parserOnIncoming`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Expect {
+    /// No such header, or HTTP/1.0, where it has no meaning.
+    Nothing,
+    /// `'checkContinue'`, or `100 Continue` and `'request'` without a listener.
+    Continue,
+    /// `'checkExpectation'`, or the answer 417 without a listener.
+    Other,
+}
+
+impl Expect {
+    pub(crate) fn of(version: u8, headers: &[(String, String)]) -> Self {
+        let mut found = Self::Nothing;
+        if version == 0 {
+            return found;
+        }
+        for (_, value) in headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("expect"))
+        {
+            if names_continue(value.as_bytes()) {
+                return Self::Continue;
+            }
+            found = Self::Other;
+        }
+        found
+    }
+}
+
+/// node's `/(?:^|\W)100-continue(?:$|\W)/i`.
+fn names_continue(value: &[u8]) -> bool {
+    const TOKEN: &[u8] = b"100-continue";
+    let ends_word = |b: Option<&u8>| b.is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+    value.windows(TOKEN.len()).enumerate().any(|(at, part)| {
+        part.eq_ignore_ascii_case(TOKEN)
+            && ends_word(value[..at].last())
+            && ends_word(value.get(at + TOKEN.len()))
+    })
 }
 
 impl HttpPendingRequest {
@@ -528,6 +567,7 @@ perry_ffi::realm_decl! {
         // runtime emits through the server's own `emit`.
         calls(field(result, emit), this = result, args = [str("request"), returned(2), returned(3)], throws = host);
         calls(field(result, emit), this = result, args = [str("checkContinue"), returned(2), returned(3)], throws = host);
+        calls(field(result, emit), this = result, args = [str("checkExpectation"), returned(2), returned(3)], throws = host);
         calls(field(result, emit), this = result,
             args = [str("dropRequest"), returned(2), field(returned(2), socket)], throws = host);
         calls(field(returned(3), writeContinue), this = returned(3), args = [], throws = host);
@@ -578,6 +618,7 @@ perry_ffi::realm_decl! {
         // runtime emits through the server's own `emit`.
         calls(field(result, emit), this = result, args = [str("request"), returned(2), returned(3)], throws = host);
         calls(field(result, emit), this = result, args = [str("checkContinue"), returned(2), returned(3)], throws = host);
+        calls(field(result, emit), this = result, args = [str("checkExpectation"), returned(2), returned(3)], throws = host);
         calls(field(result, emit), this = result,
             args = [str("dropRequest"), returned(2), field(returned(2), socket)], throws = host);
         calls(field(returned(3), writeContinue), this = returned(3), args = [], throws = host);
@@ -1544,6 +1585,33 @@ pub(crate) fn connection_of(req: f64) -> Option<RootedSocket> {
         .then(|| RootedSocket::new(socket))
 }
 
+/// Node's answer to an HTTP/1.1 request without a `Host`, if the server's
+/// `requireHostHeader` asks for one.
+///
+/// # Safety
+/// Both arguments are live values on this agent.
+unsafe fn refuse_hostless(owner: f64, response: f64) -> bool {
+    let scope = perry_ffi::TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let response = scope.root_nanbox(response);
+    // SAFETY: every value is read from its root after each allocation.
+    unsafe {
+        let required = perry_ffi::runtime_get(owner.get(), b"requireHostHeader");
+        if !crate::server::response_payload::truthy(required) {
+            return false;
+        }
+        let name = scope.root_nanbox(constructor::key("Connection"));
+        let close = scope.root_nanbox(constructor::key("close"));
+        let headers = perry_ffi::js_array_alloc(2);
+        let headers = perry_ffi::js_array_push(headers, JsValue::from_bits(name.get().to_bits()));
+        let headers = perry_ffi::js_array_push(headers, JsValue::from_bits(close.get().to_bits()));
+        let headers = f64::from_bits(JsValue::from_object_ptr(headers.cast::<u8>()).bits());
+        perry_ffi::runtime_call(response.get(), b"writeHead", &[400.0, headers]);
+        perry_ffi::runtime_call(response.get(), b"end", &[]);
+    }
+    true
+}
+
 /// Construct the response of an exchange on a server object and deliver both
 /// messages, as node's `parserOnIncoming`. A throw anywhere in it is an
 /// uncaught exception that stops the connection's parser. The response, unless
@@ -1595,6 +1663,9 @@ fn dispatch_exchange(
 
     let delivered = unsafe {
         call_catching(|| {
+            if pending.hostless && refuse_hostless(owner.get(), response.get()) {
+                return undefined;
+            }
             if crate::server::response::limit_exchange(owner.get(), socket.get(), response.get()) {
                 let event = constructor::key("dropRequest");
                 perry_ffi::runtime_call(owner.get(), b"emit", &[event, req.get(), socket.get()]);
@@ -1602,15 +1673,20 @@ fn dispatch_exchange(
                 perry_ffi::runtime_call(response.get(), b"end", &[]);
                 return undefined;
             }
-            let event = if pending.is_check_continue
-                && serve::has_listener(object_handle(owner.get()), "checkContinue")
-            {
-                "checkContinue"
-            } else {
-                if pending.is_check_continue {
+            let listens = |event| serve::has_listener(object_handle(owner.get()), event);
+            let event = match pending.expect {
+                Expect::Nothing => "request",
+                Expect::Continue if listens("checkContinue") => "checkContinue",
+                Expect::Continue => {
                     perry_ffi::runtime_call(response.get(), b"writeContinue", &[]);
+                    "request"
                 }
-                "request"
+                Expect::Other if listens("checkExpectation") => "checkExpectation",
+                Expect::Other => {
+                    perry_ffi::runtime_call(response.get(), b"writeHead", &[417.0]);
+                    perry_ffi::runtime_call(response.get(), b"end", &[]);
+                    return undefined;
+                }
             };
             let event = constructor::key(event);
             perry_ffi::runtime_call(owner.get(), b"emit", &[event, req.get(), response.get()]);
@@ -1710,13 +1786,13 @@ fn process_pending(mut pending: HttpPendingRequest) {
     // moving collection between arrival and dispatch leaves them stale (the
     // forced gate faulted on them at the microtask-pump safepoint minors).
     // Re-read them from the server handle, whose side tables the registered
-    // scanner DOES rewrite; the routing decision (`is_check_continue`) keeps
+    // scanner DOES rewrite; the routing decision (`expect`) keeps
     // the arrival-time snapshot semantics. Then root the refreshed values,
     // because each callback below can itself run a moving collection.
     // (`req_root.get()`/`server_this` are small handle ids; the response is rooted above.)
     let (fresh_request_listeners, fresh_check_continue_listeners, fresh_handler) =
         match get_handle_mut::<HttpServer>(pending.server_handle) {
-            Some(server) if pending.is_check_continue => (
+            Some(server) if pending.expect == Expect::Continue => (
                 Vec::new(),
                 take_server_event_listeners(server, "checkContinue"),
                 server.handler,
@@ -1734,7 +1810,7 @@ fn process_pending(mut pending: HttpPendingRequest) {
     let request_rooted = scope.root_addrs(&fresh_request_listeners);
     let handler_rooted = scope.root_addr(fresh_handler);
 
-    if pending.is_check_continue {
+    if pending.expect == Expect::Continue {
         for cb in &check_continue_rooted {
             let addr = cb.get();
             if addr == 0 {
@@ -1870,6 +1946,7 @@ pub(crate) fn synthesize_default_response_if_needed(response_handle: i64) {
             body,
             auto_content_length,
             removed: sr.removed,
+            should_keep_alive: None,
             first: FirstChunk::Other,
         };
         if let Some((conn, seq)) = sr.turnloop {

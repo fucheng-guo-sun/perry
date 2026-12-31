@@ -1,7 +1,8 @@
 //! Array representation for Perry — split into topical sub-modules.
 mod alloc;
 mod append;
-pub use append::js_array_append_set;
+#[cfg(test)]
+pub(crate) use append::js_array_append_set;
 pub(crate) use append::{try_append, try_fill_hole};
 #[cfg(test)]
 mod append_tests;
@@ -126,8 +127,8 @@ mod storage;
 #[path = "tagged_template_tests.rs"]
 mod tagged_template_tests;
 pub use storage::array_elements_ptr;
-pub(crate) use storage::shift_dense;
 pub(crate) use storage::{array_front_offset, array_physical_capacity, array_truncate_length};
+pub(crate) use storage::{js_array_queue_push, shift_dense};
 pub(crate) mod plain_elements;
 mod subclass;
 pub(crate) mod subclass_elements;
@@ -179,10 +180,11 @@ mod tests;
 mod typed_array_receiver_tests;
 
 pub(crate) use self::alloc::{
-    array_length_range_error, fill_capacity_with_holes_from, fill_newborn_array,
-    js_array_alloc_canonical_keys, js_array_alloc_key_list, js_array_alloc_key_list_reserved,
-    js_array_alloc_pointer_elements, js_array_alloc_tag_scanned, js_array_alloc_with_length_exact,
-    js_array_try_alloc_tag_scanned_unfilled, publish_newborn_elements,
+    array_alloc_literal_no_collect, array_length_range_error, fill_capacity_with_holes_from,
+    fill_newborn_array, is_ordinary_number, js_array_alloc_canonical_keys, js_array_alloc_key_list,
+    js_array_alloc_key_list_reserved, js_array_alloc_pointer_elements, js_array_alloc_tag_scanned,
+    js_array_alloc_with_length_exact, js_array_try_alloc_tag_scanned_unfilled,
+    publish_newborn_elements,
 };
 pub use self::alloc::{
     js_array_alloc, js_array_alloc_literal, js_array_alloc_with_length,
@@ -306,12 +308,12 @@ pub use self::iter_methods::{
     js_array_forEach, js_array_map, js_array_map_discard, js_array_reduce, js_array_some,
     js_array_to_locale_string, js_validate_array_callback, js_validate_array_map_callback,
 };
+pub(crate) use self::iter_object::dispatch_array_iterator_method;
 pub(crate) use self::iter_object::dispatch_array_iterator_method_builtin;
 pub(crate) use self::iter_object::typed_view_iter;
 pub use self::iter_object::{
     ARRAY_ITERATOR_CLASS_ID, arguments_values_iter, array_entries_iter, array_keys_iter,
-    array_values_iter, dispatch_array_iterator_method, js_array_entries_iter_obj,
-    js_array_keys_iter_obj, js_array_values_iter_obj,
+    array_values_iter, js_array_entries_iter_obj, js_array_keys_iter_obj, js_array_values_iter_obj,
 };
 pub(crate) use self::iterator::iter_bt_dump;
 pub(crate) use self::iterator::{
@@ -328,9 +330,7 @@ pub use self::join::{js_array_join, js_array_join_value};
 /// The element kind a realm array birth declares.
 pub use perry_abi::realm_header::ArrayElements;
 
-pub use self::numeric_range::{
-    js_array_fill_range_strided_tagged, js_array_numeric_range_add, js_array_numeric_range_add_len,
-};
+pub use self::numeric_range::{js_array_numeric_range_add, js_array_numeric_range_add_len};
 #[cfg(test)]
 pub(crate) use self::prototype_addr::birth_writes_thread_entries;
 pub use self::prototype_addr::scan_prototype_addr_cache_roots_mut;
@@ -428,18 +428,18 @@ pub(crate) use self::alloc::{
     arraylike_has_no_indexed_properties, js_array_from_arraylike, js_array_from_string_codepoints,
 };
 pub(crate) use self::flat_clone::{
-    dense_number_prefix, dense_spread_copy, dense_spread_source, flattenable_array_ptr,
-    number_prefix_resolved, plain_call_spread_source,
+    dense_number_prefix, dense_spread_copy, dense_spread_source, dense_value_prefix,
+    flattenable_array_ptr, number_prefix_resolved, plain_call_spread_source,
 };
 pub(crate) use self::header::{
     MIN_ARRAY_CAPACITY, NumericArrayLayout, array_byte_size, array_byte_size_within_ceiling,
     array_gc_header, array_has_default_prototype_resolved, array_has_element_accessors_resolved,
     array_has_element_descriptors, array_has_element_descriptors_resolved, array_has_named_layout,
-    array_has_plain_shape_resolved, array_is_frozen, array_is_sealed_or_no_extend, array_is_sparse,
-    array_numeric_layout_resolved, array_numeric_raw_f64_get,
-    array_numeric_raw_f64_push_inbounds_resolved, array_numeric_raw_f64_set_inbounds,
-    array_object_flags, array_object_flags_from_tag, array_object_flags_resolved,
-    array_ptr_as_proxy, array_receiver_addr, array_receiver_gc_tag,
+    array_has_plain_shape_resolved, array_has_raw_f64_layout_flag, array_is_frozen,
+    array_is_sealed_or_no_extend, array_is_sparse, array_numeric_layout_resolved,
+    array_numeric_raw_f64_get, array_numeric_raw_f64_push_inbounds_resolved,
+    array_numeric_raw_f64_set_inbounds, array_object_flags, array_object_flags_from_tag,
+    array_object_flags_resolved, array_ptr_as_proxy, array_receiver_addr, array_receiver_gc_tag,
     buffer_receiver_as_uint8_typed_array, canonicalize_array_numeric_store_value_from_flags,
     clean_arr_ptr, clean_arr_ptr_mut, clean_headed_arr_ptr, clear_array_numeric_layout,
     clear_array_numeric_layout_ptr, fill_resolved_array_slot, finish_array_dense_move_layout,
@@ -479,11 +479,14 @@ pub use iterator_record_cleanup::{js_array_record_abrupt, js_array_record_finish
 pub use iterator_step::{
     js_array_record_close, js_array_record_close_absent, js_array_record_enter,
     js_array_record_enter_counted, js_array_record_literal, js_array_record_literal_needs_iterator,
-    js_array_record_needs_iterator, js_array_record_stack_enter, js_iterator_next_method,
-    js_iterator_step, js_iterator_step_rest_to_array,
+    js_array_record_needs_iterator, js_array_record_stack_enter, js_array_walk_is_born,
+    js_iterator_next_method, js_iterator_step, js_iterator_step_rest_to_array,
 };
 
-pub(crate) use iterator_method::array_shape_iterator;
+pub(crate) use iterator_method::{
+    array_iteration_unwritten, array_shape_iterator, note_array_iteration_write,
+};
+pub(crate) use iterator_step::array_record_needs_iterator;
 #[cfg(test)]
 pub(crate) use iterator_step::js_array_record_iterator_at;
 #[cfg(test)]

@@ -30,7 +30,7 @@ fn headers(raw: &[f64]) -> (f64, bool) {
         return (copy, true);
     }
     let fresh = empty();
-    for line in raw.chunks_exact(2) {
+    for line in raw.as_chunks::<2>().0 {
         let name = read(line[0]).to_ascii_lowercase();
         let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
         crate::object::js_object_set_field_by_name(object(fresh), key, line[1]);
@@ -76,6 +76,21 @@ fn names_that_come_a_third_time_are_copied_with_the_values_of_the_request() {
     let (next, copy) = headers(&line("5"));
     assert!(copy);
     assert_eq!(show(next), expected("5"));
+}
+
+/// Node's default limit is far higher; a browser sends around twenty lines.
+#[test]
+fn a_request_of_forty_names_is_known_and_one_of_a_hundred_is_not() {
+    let _lock = crate::gc::global_side_table_test_lock();
+    let _no_move = crate::gc::GcSuppressScope::new();
+    for (count, known) in [(42, true), (100, false)] {
+        let line: Vec<f64> = (0..count)
+            .flat_map(|at| [text(&format!("X-Of-{count}-{at}")), text(&format!("v{at}"))])
+            .collect();
+        let all = [0; 3].map(|_| headers(&line));
+        assert_eq!(all.map(|(_, copy)| copy), [false, false, known]);
+        assert_eq!(show(all[2].0), show(all[0].0));
+    }
 }
 
 #[test]
@@ -128,8 +143,8 @@ fn a_setter_on_object_prototype_ends_the_copies() {
         let lines = [text("Host"), text("a")];
         let copies = [(); 3].map(|()| headers(&lines).1);
         assert_eq!(copies, [false, false, true]);
-        let prototype = crate::object::OBJECT_INTRINSIC_PROTO_PTR
-            .load(std::sync::atomic::Ordering::Acquire) as i64;
+        let prototype =
+            crate::object::OBJECT_INTRINSIC_PROTO_PTR.load(std::sync::atomic::Ordering::Acquire);
         crate::object::own_override::as_builtin_definition(|| {
             let function = crate::object::js_get_global_this_builtin_value(b"Object".as_ptr(), 6);
             let prototype = crate::value::js_nanbox_pointer(prototype);
