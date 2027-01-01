@@ -483,6 +483,12 @@ fn dispatch_staged() {
         // a timeout scheduled beside it. The generated loop's poll holds it
         // for `run_close_phase`; every other turn delivers it here.
         if checkpoint && matches!(completion.result, turnloop::OpResult::Closed) {
+            // The end of the check phase delivers a socket's own, and has to
+            // know by then that it arrived.
+            if crate::turnloop_net::is_queued_close(&completion) {
+                route(completion);
+                continue;
+            }
             CLOSING.with(|closing| closing.borrow_mut().push(completion));
             continue;
         }
@@ -1588,7 +1594,7 @@ fn print_stats(id: AgentId, stats: LoopStats) {
     );
     // P4's own "the subject ran" line. `completions` above cannot distinguish a
     // socket P1 carried from a blocking job P4 carried, and a program that ran
-    // one bcrypt hash exits with every live count at zero — so the lifetime
+    // one key derivation exits with every live count at zero — so the lifetime
     // totals are what an A/B or an acceptance test reads to know the work
     // really left the JS thread. `refused` is separate on purpose: a refused
     // submission ran the caller's own fallback, so a nonzero value means the

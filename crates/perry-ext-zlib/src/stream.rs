@@ -84,7 +84,8 @@ pub(crate) unsafe fn read_input_from_bits(bits: i64) -> Option<Vec<u8>> {
         if ptr.is_null() {
             None
         } else {
-            perry_ffi::read_bytes(perry_ffi::JsString::from_raw(ptr as *mut _)).map(|s| s.to_vec())
+            perry_ffi::read_utf8(perry_ffi::JsString::from_raw(ptr as *mut _))
+                .map(|s| s.into_owned())
         }
     }
 }
@@ -545,6 +546,11 @@ static HOOKS: ns::StreamHooks = ns::StreamHooks {
     release,
     after_step: Some(progress),
 };
+/// Codec memory of its own (zlib, brotli, zstd contexts).
+impl perry_ffi::native_stream::Payload for driver::Payload {
+    const RELEASE: perry_ffi::native_stream::ReleaseKind =
+        perry_ffi::native_stream::ReleaseKind::Leaf;
+}
 static CODEC_VTABLE: ns::PayloadVTable = ns::payload_vtable::<driver::Payload>(Some(&HOOKS));
 
 static GZIP: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload>(

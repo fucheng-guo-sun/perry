@@ -4,6 +4,7 @@
 //! move of the single ~1770-line orchestrator; all helpers it calls remain in
 //! the parent `link` module and are pulled in via `use super::*`.
 
+use super::super::post_link::KeptSymbolTable;
 use super::*;
 use rayon::prelude::*;
 
@@ -42,6 +43,10 @@ pub(crate) struct LinkInvocation<'a> {
     /// `--debug-symbols`: keep symbols / emit a PDB so RUST_BACKTRACE
     /// panics in the compiled app symbolize. Windows-active today.
     pub(crate) debug_symbols: bool,
+    /// What stays of the symbol table in the finished executable.
+    pub(in crate::commands::compile) kept_symbols: KeptSymbolTable,
+    /// Something reads the symbols of this link's executable.
+    pub(crate) symbols_are_read: bool,
     /// `--verbose` (#6899): print the exact linker invocation before spawning
     /// it and its exit status after. The hang reported in #6899 sits between
     /// the `[strip-dedup]` line and the `Wrote executable:` line, a window that logs
@@ -80,9 +85,12 @@ pub(crate) fn build_and_run_link(link: LinkInvocation<'_>) -> Result<LinkCacheSt
         exe_path,
         format,
         debug_symbols,
+        kept_symbols,
+        symbols_are_read,
         verbose,
         lazy_import_candidates,
     } = link;
+    let mut stripped = false;
     // #498 - supply-chain gate. Before any prebuilt archive hits the
     // linker, hash it and compare against `perry.lock`. First build
     // writes the lockfile; subsequent builds verify. Mismatch fails
@@ -94,7 +102,7 @@ pub(crate) fn build_and_run_link(link: LinkInvocation<'_>) -> Result<LinkCacheSt
     // inherits the gate from one chokepoint.
     super::super::run_lock_verify_for_compile(ctx, target)?;
     if ctx.needs_stdlib && stdlib_lib.is_none() {
-        super::super::library_search::check_missing_stdlib(target)?;
+        super::super::library_search::report_missing_stdlib(target)?;
     }
 
     let platform = LinkPlatform::of(target);
@@ -285,6 +293,10 @@ pub(crate) fn build_and_run_link(link: LinkInvocation<'_>) -> Result<LinkCacheSt
             }
             if let Some(mode) = lld {
                 super::elf_linker::add_link_args(&mut cmd, mode);
+                if super::super::bootstrap::is_debug_build() {
+                    stripped = kept_symbols == KeptSymbolTable::Nothing && !symbols_are_read;
+                    super::elf_linker::add_debug_link_args(&mut cmd, stripped);
+                }
             }
             // An Android program is a shared object, and a shared object
             // exports every default-visibility symbol: each one is a
@@ -532,22 +544,6 @@ pub(crate) fn build_and_run_link(link: LinkInvocation<'_>) -> Result<LinkCacheSt
                 },
                 prepare_well_known,
             );
-            // ld64 can satisfy js_sqlite_prepare from the full stdlib even
-            // with the chosen wrapper first. Root a wrapper-exclusive entry so
-            // those handles and their registered property getter have one owner.
-            if is_macos
-                && prepared.safe_to_precede_stdlib
-                && super::super::optimized_libs::links_better_sqlite3(
-                    &source_well_known_libs,
-                    target,
-                )
-            {
-                if is_cross_macos {
-                    cmd.args(["-u", "_js_better_sqlite3_open"]);
-                } else {
-                    cmd.arg("-Wl,-u,_js_better_sqlite3_open");
-                }
-            }
             (prepared.paths, prepared.safe_to_precede_stdlib)
         } else {
             (source_well_known_libs, true)
@@ -618,16 +614,7 @@ pub(crate) fn build_and_run_link(link: LinkInvocation<'_>) -> Result<LinkCacheSt
                     cmd.arg(dedup_runtime_for_tier3(target, &runtime_for_link, stdlib));
                 }
             } else {
-                if ctx.needs_stdlib {
-                    perry_parser::say!(
-                        "Warning: stdlib required but {} not found, using runtime-only",
-                        if is_windows {
-                            "perry_stdlib.lib"
-                        } else {
-                            "libperry_stdlib.a"
-                        }
-                    );
-                }
+                // No stdlib beside the runtime: reported above when it is needed.
                 cmd.arg(runtime_lib);
             }
         } else {
@@ -682,8 +669,6 @@ pub(crate) fn build_and_run_link(link: LinkInvocation<'_>) -> Result<LinkCacheSt
             for wk in &well_known_libs {
                 cmd.arg(wk);
             }
-        } else {
-            perry_parser::say!("Warning: stdlib required but libperry_stdlib.a not found");
         }
     }
     // Optional archives can provide runtime-level services (for example the
@@ -1836,11 +1821,15 @@ pub(crate) fn build_and_run_link(link: LinkInvocation<'_>) -> Result<LinkCacheSt
         &ctx.cache_dir,
         target,
         &cmd,
-        obj_paths,
-        obj_fingerprints,
+        LinkObjects {
+            paths: obj_paths,
+            fingerprints: obj_fingerprints,
+        },
         exe_path,
-        super::super::post_link::keeps_debug_data(ctx, target, false),
+        kept_symbols,
+        ctx.pass_results.as_deref().map(|kept| &kept.link),
     );
+    link_cache_status.stripped = stripped;
     if !link_cache_status.linked {
         if let Some(path) = embedded_info_plist_path {
             let _ = fs::remove_file(path);

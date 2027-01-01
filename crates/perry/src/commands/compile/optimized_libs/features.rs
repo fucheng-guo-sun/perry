@@ -44,8 +44,9 @@ pub(crate) fn links_perf_hooks(ctx: &CompilationContext) -> bool {
 /// `process-stdio` install, only when the program can hold one as a value:
 /// a module's shape says so (`perry_hir::stdio_reach`), the program
 /// resolves builtins at run time (dynamic code, `getBuiltinModule`), the
-/// global object escapes, a native addon reaches the world, or it imports a
-/// module that hands out stdio streams. Otherwise the streams are never
+/// global object escapes, a native addon reaches the world, or hands out its
+/// receiver (the global object of a plain call) to a read of `process` or
+/// `console`, or it imports a module that hands out stdio streams. Otherwise the streams are never
 /// born, and `process.stdout.write(...)` is the builtin write on fd 1
 /// (`CompileOptions::process_stdio_unlinked`).
 pub(crate) fn links_process_stdio(ctx: &CompilationContext) -> bool {
@@ -53,6 +54,7 @@ pub(crate) fn links_process_stdio(ctx: &CompilationContext) -> bool {
         || super::resolves_builtins_at_run_time(ctx)
         || ctx.global_object_escapes
         || ctx.native_addons_reach(NodeApiReach::World)
+        || (ctx.reads_console_or_process_member && !ctx.native_addons.is_empty())
         || ctx.native_module_imports.iter().any(|m| {
             matches!(
                 m.strip_prefix("node:").unwrap_or(m),
@@ -89,12 +91,9 @@ fn needs_node_test(ctx: &CompilationContext) -> bool {
 /// (pinned by `gc_instrument_knobs_match_the_runtime`).
 pub(crate) const GC_INSTRUMENT_KNOBS: &[&str] = &[
     "PERRY_GC_CENSUS",
-    "PERRY_GC_PROTECT_FROMSPACE",
     "PERRY_GC_PROTECT_OLD_SWEEP",
     "PERRY_GC_BUDGETED_OLD_RECLAIM",
     "PERRY_GC_SCHEDULE_SEED",
-    "PERRY_GC_FROMSPACE_SCAN",
-    "PERRY_GC_FROMSPACE_SCAN_ABORT",
     "PERRY_ALLOC_SITE_SAMPLE",
     "PERRY_GC_VERIFY_MARK",
     "PERRY_STACK_SYMBOLS",
@@ -381,6 +380,7 @@ pub(crate) fn auto_optimized_cross_features(
         || ctx.uses_worker_threads
         || (ctx.needs_ui && !ctx.web_dom_is_closed)
         || ctx.needs_plugins
+        // Also a closed one: it can replace `flags` of a RegExp it is handed.
         || !ctx.native_addons.is_empty()
         || ctx
             .native_module_imports
@@ -458,6 +458,8 @@ pub(crate) fn auto_optimized_cross_features(
     if features.contains("crypto")
         || features.contains("database-sqlite")
         || ctx.uses_bigint
+        // `bytes[k](0)` and `view[k](0)` can read a 64-bit integer.
+        || (ctx.uses_typedarray && ctx.uses_computed_member_keys)
         || ipc_channel_possible(ctx)
         || super::resolves_builtins_at_run_time(ctx)
         || ctx.uses_temporal

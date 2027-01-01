@@ -76,7 +76,7 @@ use explicit_target::{
     WEAROS_TILE_TARGET_NAMES, WEB_LEGACY_TARGET_NAMES, validate_explicit_target,
 };
 pub(crate) use export_tables::KeptTables;
-pub(crate) use link_stage::AtomCensuses;
+pub(crate) use link_stage::{AtomCensuses, KeptSymbols};
 pub(crate) use program_layouts::KeptCensus;
 pub(crate) use static_shapes::BirthsPass;
 
@@ -223,7 +223,6 @@ fn compile_target(
         _unit_objects,
         trace_hir,
         opt_report_format,
-        statepoint_report_format,
     } = session_knobs::configure(&mut args, format, verbose)?;
 
     let context::ProgramContext {
@@ -425,6 +424,10 @@ fn compile_target(
             anyhow::bail!(backend_disabled_msg("wearos-tile", "backend-wear-tiles"));
         }
     }
+
+    // Every target left links the runtime. Its archives must have the built-ins
+    // of perry's realm tables; codegen reads the tables with the facts on or off.
+    super::runtime_compat::check_archives(&ctx, args.target.as_deref())?;
 
     let i18n_table = hir_finish::run(
         &args,
@@ -1231,7 +1234,6 @@ fn compile_target(
         reach_report,
         cteval,
         source_need,
-        statepoint_report_format,
         target,
         typed_feedback,
         use_color,

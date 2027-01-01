@@ -8,6 +8,9 @@
 //! would silently break. `PERRY_LOOP_PROPERTY_HOIST=0` restores the old
 //! lowering, and every program here must produce identical output either way.
 
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -40,13 +43,27 @@ fn compile(dir: &Path, source: &str, hoist: bool) -> PathBuf {
     output
 }
 
+fn hir_of(dir: &Path, source: &str) -> String {
+    let entry = dir.join("hir.ts");
+    std::fs::write(&entry, source).expect("write entry");
+    let compile = Command::new(perry_bin())
+        .current_dir(dir)
+        .args(["compile", "--trace", "hir"])
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.join("hir_bin"))
+        .env("PERRY_NO_CACHE", "1")
+        .output()
+        .expect("run perry compile");
+    String::from_utf8_lossy(&compile.stdout).into_owned()
+}
+
 fn run(bin: &Path, dir: &Path) -> Output {
     Command::new(bin)
         .current_dir(dir)
         // The hoisted value is an ordinary local, so it is GC-tracked like any
         // other binding; forcing evacuation proves that rather than assuming it.
-        .env("PERRY_GC_FORCE_EVACUATE", "1")
-        .env("PERRY_GC_VERIFY_EVACUATION", "1")
+        .envs(gc_stress::ENV)
         .output()
         .expect("run compiled binary")
 }
@@ -61,6 +78,35 @@ fn stdout_of(bin: &Path, dir: &Path) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The hoisted value is an ordinary local, so the collector has to find it. The loop
+/// allocates, so the stress run collects while the hoisted array is live. A call in the
+/// loop would refuse the hoist, so the concatenation allocates.
+#[test]
+fn the_hoisted_array_is_kept_by_a_collection_in_the_loop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = r#"
+        const holder: { arr: string[] } = { arr: [] };
+        for (let i = 0; i < 2000; i++) holder.arr.push("item " + i);
+        let length = 0;
+        let last = "";
+        const suffix = ">".repeat(2000);
+        for (let i = 0; i < holder.arr.length; i++) {
+          last = "<" + holder.arr[i] + suffix;
+          length += last.length;
+        }
+        console.log(length, last);
+        "#;
+    let run = gc_stress::compile_and_run(dir.path(), source, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        format!("4018890 <item 1999{}\n", ">".repeat(2000))
+    );
+    assert!(
+        hir_of(dir.path(), source).contains("__perry_hoist_arr"),
+        "the loop is not hoisted, so the run says nothing about the hoisted array"
+    );
 }
 
 /// Compiles `source` twice and asserts both builds print `expected`. Running

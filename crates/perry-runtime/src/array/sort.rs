@@ -270,6 +270,8 @@ pub(crate) unsafe fn sort_lanes(
 /// Sort indices into the rooted source instead of moving GC values during
 /// comparisons. The source is private to this sort, so callbacks can move its
 /// objects but cannot mutate its slots. No copied heap value survives a call.
+/// Part of the sort that calls it, which is what the check of the byte-cell births names.
+#[inline(always)]
 unsafe fn with_sorted_indices<R>(
     data: &RootedArrayElems<'_>,
     n: usize,
@@ -550,9 +552,12 @@ unsafe fn sort_spec_set(
                     value_handle.get_nanbox_f64(),
                 );
             } else {
-                crate::collection_iter::throw_type_error(&format!(
-                    "Cannot set property {index} which has only a getter"
-                ));
+                arr_handle.with_mut_ptr::<ArrayHeader, _>(|array| {
+                    crate::error::throw_getter_only(
+                        crate::value::js_nanbox_pointer(array as i64),
+                        &index.to_string(),
+                    )
+                });
             }
             return;
         }
@@ -789,9 +794,11 @@ pub extern "C" fn js_array_sort_default(arr: *mut ArrayHeader) -> *mut ArrayHead
             return crate::typedarray_hook_slots::js_typed_array_sort_default(ta)
                 as *mut ArrayHeader;
         }
+        let receiver = arr;
         let arr = clean_arr_ptr(arr as *const ArrayHeader) as *mut ArrayHeader;
         if arr.is_null() {
-            return arr;
+            return crate::array::buffer_receiver_dispatch(receiver, "sort", &[])
+                .map_or(arr, crate::array::dispatch_result_as_array);
         }
         sort_array_receiver(arr, None)
     }
@@ -922,9 +929,12 @@ fn sort_with_comparator(
             return crate::typedarray_hook_slots::js_typed_array_sort_with_comparator(ta, comparator)
                 as *mut ArrayHeader;
         }
+        let receiver = arr;
         let arr = clean_arr_ptr(arr as *const ArrayHeader) as *mut ArrayHeader;
         if arr.is_null() {
-            return arr;
+            let args = [crate::array::callback_arg(comparator)];
+            return crate::array::buffer_receiver_dispatch(receiver, "sort", &args)
+                .map_or(arr, crate::array::dispatch_result_as_array);
         }
         sort_array_receiver(
             arr,

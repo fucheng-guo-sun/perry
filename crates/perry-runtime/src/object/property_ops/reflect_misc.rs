@@ -85,13 +85,13 @@ pub extern "C" fn js_reflect_own_keys(target: f64) -> f64 {
         return keys.get_nanbox_f64();
     }
     let symbols = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(symbols));
-    let array = |handle: crate::gc::RuntimeHandle<'_>| {
+    let array = |handle: &crate::gc::RuntimeHandle<'_>| {
         crate::value::js_nanbox_get_pointer(handle.get_nanbox_f64())
             as *mut crate::array::ArrayHeader
     };
-    for i in 0..crate::array::js_array_length(array(symbols)) {
-        let symbol = crate::array::js_array_get(array(symbols), i);
-        let grown = crate::array::js_array_push_f64(array(keys), f64::from_bits(symbol.bits()));
+    for i in 0..crate::array::js_array_length(array(&symbols)) {
+        let symbol = crate::array::js_array_get(array(&symbols), i);
+        let grown = crate::array::js_array_push_f64(array(&keys), f64::from_bits(symbol.bits()));
         keys.set_nanbox_f64(crate::value::js_nanbox_pointer(grown as i64));
     }
     keys.get_nanbox_f64()
@@ -195,12 +195,8 @@ pub extern "C" fn js_reflect_define_property(obj: f64, key: f64, bag: f64) -> f6
             return reflect_non_object_typeerror("defineProperty");
         }
         let scope = crate::gc::RuntimeHandleScope::new();
-        // Public operands can use the admitted legacy raw object ABI. Convert
-        // them allocation-free before the collecting ToPropertyKey call.
-        let receiver =
-            scope.root_nanbox_f64(crate::object::object_ops::normalize_descriptor_operand(obj));
-        let bag =
-            scope.root_nanbox_f64(crate::object::object_ops::normalize_descriptor_operand(bag));
+        let receiver = scope.root_nanbox_f64(obj);
+        let bag = scope.root_nanbox_f64(bag);
         let key = scope.root_nanbox_f64(crate::object::js_to_property_key(key));
         let descriptor = crate::object::object_ops::decode_property_descriptor(&scope, &bag);
         // DEC 250: a definition the lock refuses is a failed

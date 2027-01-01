@@ -109,7 +109,6 @@ fn builtin_value_in(global: f64, name: &str) -> f64 {
 pub extern "C" fn js_object_create(proto_value: f64) -> f64 {
     #[cfg(perry_contract_checks)]
     crate::contracts::object_create(proto_value);
-    let proto_value = unsafe { normalize_descriptor_operand(proto_value) };
     // #2816 prototype validation: only an object or `null` is permitted. A
     // Symbol is pointer-tagged but not an object, so reject it explicitly.
     let proto_jv = crate::value::JSValue::from_bits(proto_value.to_bits());
@@ -854,6 +853,10 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                     && let Some(proto) = promise_intrinsic_prototype()
                 {
                     return proto;
+                }
+                // Neither does a Date: its own `constructor` is not its prototype.
+                if (*gc).obj_type == crate::gc::GC_TYPE_DATE_CELL {
+                    return crate::date_hook_slots::date_cell_prototype(obj_value);
                 }
                 if crate::gc_type_is_array!((*gc).obj_type)
                     && let Some(proto) =

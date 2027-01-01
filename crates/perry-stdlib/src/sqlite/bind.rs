@@ -6,39 +6,10 @@ use perry_runtime::{
     js_object_alloc_null_proto_ordinary, js_object_get_field_by_name, js_object_set_field,
     js_object_set_keys, js_string_from_bytes,
 };
-use rusqlite::{Connection, ffi, types::Value as SqliteValue};
+use rusqlite::{Connection, ffi};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
-
-/// Convert SQLite value to JSValue
-pub(crate) unsafe fn sqlite_value_to_jsvalue(value: &SqliteValue) -> JSValue {
-    match value {
-        SqliteValue::Null => JSValue::null(),
-        SqliteValue::Integer(n) => JSValue::number(*n as f64),
-        SqliteValue::Real(n) => JSValue::number(*n),
-        SqliteValue::Text(s) => {
-            let ptr = js_string_from_bytes(s.as_ptr(), s.len() as u32);
-            JSValue::string_ptr(ptr)
-        }
-        SqliteValue::Blob(b) => {
-            // Return blob as hex string. Hand-rolled to avoid pulling in
-            // the `hex` crate, which lives behind the `crypto` Cargo
-            // feature — auto-optimize builds that enable only
-            // `database-sqlite` (e.g. mango: better-sqlite3 + mongodb +
-            // fetch, no crypto) would otherwise fail to resolve `perry_codec::hex::`
-            // and fall back to the prebuilt full stdlib.
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let mut out = Vec::with_capacity(b.len() * 2);
-            for &byte in b {
-                out.push(HEX[(byte >> 4) as usize]);
-                out.push(HEX[(byte & 0x0f) as usize]);
-            }
-            let ptr = js_string_from_bytes(out.as_ptr(), out.len() as u32);
-            JSValue::string_ptr(ptr)
-        }
-    }
-}
 
 pub(crate) struct RawNodeStatement {
     pub(crate) ptr: *mut ffi::sqlite3_stmt,
@@ -182,12 +153,14 @@ pub(crate) unsafe fn bind_node_sqlite_value(
     bind_rc(db, rc)
 }
 
-pub(crate) unsafe fn node_args_from_array(args_arr: *const ArrayHeader) -> Vec<f64> {
+pub(crate) unsafe fn node_args_from_array(
+    args_arr: *const ArrayHeader,
+) -> perry_runtime::gc::HeldValues {
     if args_arr.is_null() || ((args_arr as usize as u64) >> 48) != 0 {
-        return Vec::new();
+        return perry_runtime::gc::HeldValues::new();
     }
     let len = js_array_length(args_arr);
-    let mut args = Vec::with_capacity(len as usize);
+    let mut args = perry_runtime::gc::HeldValues::with_capacity(len as usize);
     for i in 0..len {
         args.push(f64_from_jsvalue(js_array_get(args_arr, i)));
     }
@@ -507,6 +480,7 @@ pub(crate) unsafe fn set_object_keys_from_names(obj: *mut ObjectHeader, names: &
     js_object_set_keys(obj, keys);
 }
 
+/// Allocates before it reads `values`: the caller roots them.
 pub(crate) unsafe fn make_null_proto_object(
     names: &[String],
     values: &[JSValue],
@@ -542,7 +516,8 @@ pub(crate) unsafe fn node_sqlite_row_value_with_mode(
     }
 
     let mut names = Vec::with_capacity(column_count as usize);
-    let mut values = Vec::with_capacity(column_count as usize);
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let mut values = perry_runtime::gc::RootedSlice::with_capacity(column_count as usize);
     for index in 0..column_count {
         let name_ptr = ffi::sqlite3_column_name(raw_stmt, index);
         let name = if name_ptr.is_null() {
@@ -551,9 +526,15 @@ pub(crate) unsafe fn node_sqlite_row_value_with_mode(
             CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
         };
         names.push(name);
-        values.push(node_sqlite_column_value(raw_stmt, index, read_bigints));
+        let value = node_sqlite_column_value(raw_stmt, index, read_bigints);
+        values.push(scope.root_nanbox_u64(value.bits()));
     }
-    JSValue::object_ptr(make_null_proto_object(&names, &values) as *mut u8)
+    // `values` roots them until the object holds them.
+    let row: Vec<_> = values
+        .iter()
+        .map(|value| JSValue::from_bits(value.get_nanbox_u64()))
+        .collect();
+    JSValue::object_ptr(make_null_proto_object(&names, &row) as *mut u8)
 }
 
 /// Build packed keys (null-separated) and a shape_id from column names.
@@ -584,8 +565,6 @@ mod tests {
         // not) is the raw f64, never an INT32 word, so a row field the facts
         // prove to be a Number reads as a plain double.
         for n in [0i64, 5, -1, i32::MAX as i64, i32::MIN as i64, 1 << 40] {
-            let v = unsafe { super::sqlite_value_to_jsvalue(&super::SqliteValue::Integer(n)) };
-            assert_eq!(v.bits(), (n as f64).to_bits(), "INTEGER {n}");
             // node:sqlite's column reader (`sqlite3_column_int64` ->
             // `node_sqlite_integer_value`): the same raw double (P3 B1 audit,
             // NUM_SEEDS.md "int32-box producers").

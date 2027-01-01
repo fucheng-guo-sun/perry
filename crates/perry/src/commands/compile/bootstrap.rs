@@ -325,11 +325,12 @@ pub(super) fn rerun_collect_with_class_field_types(
     }
     // Module linking sees every import of the walked graph, before export
     // demand drops the specifiers no kept code reads.
-    named_exports::enforce_link(ctx)?;
+    let modules = kept_links::Modules::between_walks(ctx);
+    kept_links::enforce_link(ctx, modules)?;
     let export_prunes = super::export_demand::make_plan(ctx, &demand_roots)?;
     // A named import of an opaque CommonJS module is exported by the module's
     // wrap, which the first walk prepared before every importer was known.
-    let demand = named_exports::opaque_cjs_demand(ctx);
+    let demand = kept_links::opaque_cjs_demand(ctx, modules)?;
     let demand_rerun = demand != ctx.cjs_demanded_exports;
     ctx.cjs_demanded_exports = demand;
     // R-CJS-FLAT: the first walk wrapped each CommonJS module before the
@@ -339,6 +340,10 @@ pub(super) fn rerun_collect_with_class_field_types(
     ctx.cjs_wrap_closed = perry_hir::program_is_cjs_closed(ctx.native_modules.values());
     let flat_rerun =
         ctx.cjs_wrap_closed && ctx.native_modules.values().any(|m| m.is_commonjs_wrap());
+    ctx.cjs_wrap_reloads = !ctx.cjs_wrap_closed
+        && (ctx.native_modules.values())
+            .filter_map(|m| m.class_family_syntax.as_ref())
+            .any(|syntax| syntax.names_module_cache);
     // Loop-helper copies go by the size of the whole program, which the first
     // walk knew only at its end (`perry_transform::inline::ProgramGrowth`).
     if field_map.is_empty()
@@ -621,7 +626,7 @@ pub(super) fn enforce_static_import_exports(ctx: &mut CompilationContext) -> Res
         }
     }
 
-    named_exports::enforce(ctx)
+    kept_links::enforce(ctx)
 }
 
 #[cfg(test)]
@@ -1718,4 +1723,6 @@ pub(super) fn dump_hir_for_debug(ctx: &CompilationContext, focus: Option<&str>) 
 mod named_exports_tests;
 
 mod export_table;
+mod kept_links;
+pub(super) use kept_links::KeptLinks;
 pub(super) mod named_exports;

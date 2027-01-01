@@ -238,10 +238,7 @@ fn array_length_fast_lane(arr: *const ArrayHeader) -> Option<u32> {
     if raw >= crate::gc::GC_HEADER_SIZE
         && raw % std::mem::align_of::<crate::gc::GcHeader>() == 0
         && crate::value::addr_class::is_plausible_heap_addr(raw)
-        && !matches!(
-            crate::arena::classify_heap_generation(raw),
-            crate::arena::HeapGeneration::Unknown
-        )
+        && crate::arena::classify_cell_base(raw).is_some()
     {
         // SAFETY: owned arena page, header-aligned; the header word
         // precedes every arena block.
@@ -371,14 +368,10 @@ pub extern "C" fn js_array_length(arr: *const ArrayHeader) -> u32 {
     unsafe {
         let bits = arr as u64;
         let top16 = bits >> 48;
-        let raw_ptr = if top16 >= 0x7FF8 {
-            if top16 == 0x7FFC {
-                return 0;
-            }
-            (bits & 0x0000_FFFF_FFFF_FFFF) as *const ArrayHeader
-        } else {
-            arr
-        };
+        if top16 == 0x7FFC {
+            return 0;
+        }
+        let raw_ptr = crate::value::addr_class::word_payload_addr(bits) as *const ArrayHeader;
         if !raw_ptr.is_null() && (raw_ptr as usize) >= crate::gc::GC_HEADER_SIZE + 0x1000 {
             let gc_header =
                 (raw_ptr as *const u8).sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
@@ -597,14 +590,10 @@ pub extern "C" fn js_array_get_f64(arr: *const ArrayHeader, index: u32) -> f64 {
     let raw_ptr = {
         let bits = arr as u64;
         let top16 = bits >> 48;
-        if top16 >= 0x7FF8 {
-            if top16 == 0x7FFC {
-                return f64::NAN;
-            }
-            (bits & 0x0000_FFFF_FFFF_FFFF) as *const ArrayHeader
-        } else {
-            arr
+        if top16 == 0x7FFC {
+            return f64::NAN;
         }
+        crate::value::addr_class::word_payload_addr(bits) as *const ArrayHeader
     };
     unsafe {
         // #11875: the floor is the handle band, not one page. A Proxy held in
@@ -1085,7 +1074,8 @@ fn array_strict_index_write_guard_resolved(clean: *mut ArrayHeader, index: u32, 
         let key = index.to_string();
         if let Some(accessor) = crate::object::get_accessor_descriptor(clean as usize, &key) {
             if accessor.set == 0 {
-                throw_frozen_array_index_write(index);
+                let array = crate::value::js_nanbox_pointer(clean as i64);
+                crate::error::throw_getter_only(array, &key);
             }
             return;
         }
@@ -1175,10 +1165,7 @@ pub(crate) unsafe fn try_strict_dense_number_store(
         if target < crate::gc::GC_HEADER_SIZE
             || !target.is_multiple_of(std::mem::align_of::<crate::gc::GcHeader>())
             || !crate::value::addr_class::is_plausible_heap_addr(target)
-            || matches!(
-                crate::arena::classify_heap_generation(target),
-                crate::arena::HeapGeneration::Unknown
-            )
+            || crate::arena::classify_cell_base(target).is_none()
         {
             return None;
         }
@@ -1916,9 +1903,7 @@ pub(crate) fn array_spec_set(
                     // A getter-only inherited index rejects the Set. Sloppy
                     // code observes that as a no-op (#9394); strict throws.
                     if strict {
-                        crate::collection_iter::throw_type_error(&format!(
-                            "Cannot set property {index} which has only a getter"
-                        ));
+                        crate::error::throw_getter_only(receiver(), &key);
                     }
                 } else {
                     crate::object::invoke_accessor_setter(

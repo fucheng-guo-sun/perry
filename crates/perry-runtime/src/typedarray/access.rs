@@ -348,17 +348,10 @@ unsafe fn classify_set_source(source_value: f64, dst_kind: u8) -> Option<SetSour
         );
         return Some(SetSource::CodeUnits(units.unwrap_or_default()));
     }
-    let bits = source_value.to_bits();
-    let top16 = bits >> 48;
-    let addr = if top16 == 0x7FFD {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if top16 == 0 && bits >= 0x10000 && crate::buffer::header_is_owned(bits as usize) {
-        // A raw word must be vouched for by the allocator before the probes
-        // below read its header (#10694); a subnormal number has this shape.
-        bits as usize
-    } else {
+    let addr = crate::value::addr_class::object_ref_addr(source_value);
+    if addr == 0 {
         return Some(SetSource::Empty);
-    };
+    }
 
     // Source is another typed array (coercion-free).
     if lookup_typed_array_kind(addr).is_some() {
@@ -600,7 +593,7 @@ pub extern "C" fn js_typed_array_set_from(
     // The conversions below run user code that can collect: the source can move,
     // and the receiver (which does not) can lose its last reference.
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_raw_mut_ptr(ta);
+    let _kept = scope.root_raw_mut_ptr(ta);
     let source_root = scope.root_nanbox_f64(source_value);
     // targetOffset = ToIntegerOrInfinity(offset): ToNumber (valueOf-aware),
     // NaN → 0, ±Infinity preserved so a negative/out-of-range infinite offset
@@ -704,8 +697,9 @@ pub extern "C" fn js_typed_array_copy_within(
     // Each conversion can run a `valueOf` that collects: the operands are read
     // from their roots, and the receiver (which does not move) stays alive.
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_raw_mut_ptr(ta);
-    let args = scope.root_args(&[target_value, start_value, end_value]);
+    let _kept = scope.root_raw_mut_ptr(ta);
+    let args_buf = [target_value, start_value, end_value];
+    let args = scope.root_args(&args_buf);
     unsafe {
         let len = crate::buffer::store::validated_length(ta as usize) as i64;
         let rel = |v: f64| -> i64 {

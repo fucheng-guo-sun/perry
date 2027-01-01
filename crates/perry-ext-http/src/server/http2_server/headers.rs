@@ -110,7 +110,7 @@ fn string_array(items: &[String]) -> f64 {
 }
 
 /// An array of rooted values.
-pub(super) fn array(items: &[TransientRootedNanbox]) -> f64 {
+pub(crate) fn array(items: &[TransientRootedNanbox]) -> f64 {
     let scope = TransientRootScope::enter();
     let array = scope.root_addr(unsafe { perry_ffi::js_array_alloc(items.len() as u32) } as i64);
     for item in items {
@@ -448,7 +448,14 @@ pub(super) fn request_head(
             }
         }
     }
-    let pseudo_headers = [":method", ":authority", ":scheme", ":path", ":protocol"];
+    let pseudo_headers = [
+        ":status",
+        ":method",
+        ":authority",
+        ":scheme",
+        ":path",
+        ":protocol",
+    ];
     validate(&fields, &pseudo_headers);
     RequestHead {
         sent,
@@ -505,7 +512,7 @@ pub(super) fn ends_stream(method: &str, options: f64) -> bool {
     truthy(f64::from_bits(explicit.bits()))
 }
 
-/// What `stream.respond(headers)` sends.
+/// What `stream.respond(headers)` sends, once it is [`ResponseHead::validated`].
 pub(super) struct ResponseHead {
     pub(super) sent: Sent,
     pub(super) status: u16,
@@ -513,8 +520,27 @@ pub(super) struct ResponseHead {
     pub(super) fields: Fields,
 }
 
+impl ResponseHead {
+    /// The fields may go on the wire, or it throws.
+    pub(super) fn validated(self) -> Self {
+        validate(&self.fields, &[]);
+        self
+    }
+}
+
+/// The option `sendDate`: a response has a date unless the program says no.
+pub(super) fn sends_date(options: f64) -> bool {
+    let value = perry_ffi::object_field_by_name(JsValue::from_bits(options.to_bits()), "sendDate");
+    let value = f64::from_bits(value.bits());
+    super::controls::is_nullish(value) || truthy(value)
+}
+
 /// Node's `prepareResponseHeadersObject`: the status and the date it adds.
-pub(super) fn response_head(scope: &TransientRootScope, source: f64) -> ResponseHead {
+pub(super) fn prepare_head(
+    scope: &TransientRootScope,
+    source: f64,
+    send_date: bool,
+) -> ResponseHead {
     let (mut sent, mut fields) = read(scope, source);
     let status = match fields.iter().position(|(name, _)| name == ":status") {
         Some(at) => int32(&fields.remove(at).1),
@@ -522,7 +548,7 @@ pub(super) fn response_head(scope: &TransientRootScope, source: f64) -> Response
     };
     let status = if status == 0 { 200 } else { status };
     sent.set(":status", Value::Number(f64::from(status)));
-    if !fields.iter().any(|(name, _)| name == "date") {
+    if send_date && !fields.iter().any(|(name, _)| name == "date") {
         let date = httpdate::fmt_http_date(std::time::SystemTime::now());
         sent.set("date", Value::Text(date.clone()));
         fields.push(("date".to_string(), vec![date]));
@@ -534,7 +560,6 @@ pub(super) fn response_head(scope: &TransientRootScope, source: f64) -> Response
             ErrorKind::RangeError,
         );
     }
-    validate(&fields, &[]);
     ResponseHead {
         sent,
         status: status as u16,
@@ -620,7 +645,7 @@ mod tests {
             ("X-A", Value::Text("1".into())),
             ("date", Value::Text("now".into())),
         ]);
-        let Sent::Entries(sent) = response_head(&scope, source).sent else {
+        let Sent::Entries(sent) = prepare_head(&scope, source, true).sent else {
             panic!("no value here has an identity");
         };
         assert_eq!(

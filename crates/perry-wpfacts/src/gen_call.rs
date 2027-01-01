@@ -297,6 +297,9 @@ impl<'a> Gen<'a> {
                     && fused_fill_receiver(object);
                 self.new_array_site = None;
                 let o = self.expr(fx, object);
+                if let Some(getter) = self.private_getter_callee(fx.module, object) {
+                    return self.private_getter_value_call(getter, o, args, spread, lit);
+                }
                 if fused_fill {
                     // DESIGN-p4l1 §2.6: `new Array(k).fill(v)` is born
                     // hole-free. The receiver is the fresh array, with no
@@ -861,7 +864,7 @@ impl<'a> Gen<'a> {
         let ret = cfx.ret;
         // A sloppy function expression's body reads its `this` through the
         // view (`sloppy_this`); an arrow's `this` is its creator's.
-        let sloppy = !*is_strict && !*is_arrow && crate::ctor_phase::body_mentions_this(body);
+        let sloppy = !*is_strict && !*is_arrow && crate::ctor_phase::code_reads_this(params, body);
         let mut sfx;
         let cfx = if sloppy {
             sfx = cfx.clone();
@@ -1748,7 +1751,7 @@ pub(crate) fn stmt_reads_this(stmt: &Stmt) -> bool {
     perry_hir::walker::stmt_any_expr(stmt, &mut expr_reads_this)
 }
 
-fn expr_reads_this(e: &Expr) -> bool {
+pub(crate) fn expr_reads_this(e: &Expr) -> bool {
     match e {
         Expr::This
         | Expr::SuperCall(_, _)

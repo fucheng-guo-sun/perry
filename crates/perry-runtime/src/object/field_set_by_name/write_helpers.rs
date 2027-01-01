@@ -118,9 +118,7 @@ pub(super) unsafe fn closure_set_field_by_name(
     }
     if let Some(accessor) = super::get_accessor_descriptor(obj as usize, name_str) {
         if accessor.set == 0 {
-            crate::collection_iter::throw_type_error(&format!(
-                "Cannot set property {name_str} of #<Function> which has only a getter"
-            ));
+            crate::error::throw_getter_only(crate::value::js_nanbox_pointer(obj as i64), name_str);
         }
         super::invoke_accessor_setter(
             accessor.set,
@@ -201,10 +199,31 @@ pub(crate) unsafe fn nm_field_set_override(
             property_name,
             false,
         );
-        super::native_module::native_namespace_prop_override_store(
-            &module_name,
-            property_name,
-            value,
+        if !super::native_module::native_namespace_has_attrs(obj) {
+            super::native_module::native_namespace_prop_override_store(
+                &module_name,
+                property_name,
+                value,
+            );
+            return true;
+        }
+        // The store populates the global of `console`, which can collect:
+        // the slot is written with the operands read again.
+        let property_name = property_name.to_owned();
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let obj = scope.root_raw_mut_ptr(obj);
+        let value = scope.root_nanbox_f64(value);
+        let (_, obj) = obj.across_mut::<ObjectHeader, _>(|| {
+            super::native_module::native_namespace_prop_override_store(
+                &module_name,
+                &property_name,
+                value.get_nanbox_f64(),
+            )
+        });
+        super::nm_namespace_hooks::nm_store_defined_slot(
+            obj,
+            &property_name,
+            value.get_nanbox_f64(),
         );
         return true;
     }

@@ -22,7 +22,7 @@
 //! |---|---|
 //! | HEADER_TABLE_SIZE | the decoder admits the peer's table-size updates up to the advertised value, so any value is honoured |
 //! | INITIAL_WINDOW_SIZE | the core adjusts every stream's receive window when the setting is sent, so any value in range is honoured |
-//! | MAX_CONCURRENT_STREAMS | `Limits::streams` is both the advertisement and the size of the stream table; advertising more produces `REFUSED_STREAM` from inside `receive`, which is a connection error |
+//! | MAX_CONCURRENT_STREAMS | `Limits::streams` is the size of the stream table (`conn::MOST_STREAMS` unless the program named a limit); a stream above it is refused |
 //! | MAX_FRAME_SIZE | `decode_frame(input, limits.frame_size)` rejects anything larger as FRAME_SIZE_ERROR |
 //! | MAX_HEADER_LIST_SIZE | the decoder's own limit, fixed at construction |
 //!
@@ -64,6 +64,9 @@ pub(crate) fn clamp_to_core(
     out.max_concurrent_streams = requested
         .max_concurrent_streams
         .min(advertised.max_concurrent_streams);
+    if out.names(3) {
+        out.max_concurrent_streams = out.max_concurrent_streams.min(conn::MOST_STREAMS);
+    }
     out.max_frame_size = requested
         .max_frame_size
         .clamp(16_384, advertised.max_frame_size);
@@ -75,7 +78,7 @@ pub(crate) fn clamp_to_core(
     out
 }
 
-fn settings_payload(role_is_client: bool, settings: &Http2SettingsState) -> Vec<u8> {
+pub(super) fn settings_payload(role_is_client: bool, settings: &Http2SettingsState) -> Vec<u8> {
     let mut payload = Vec::with_capacity(6 * 6);
     let mut put = |id: u16, value: u32| {
         payload.extend_from_slice(&id.to_be_bytes());
@@ -167,7 +170,10 @@ pub(crate) fn drain_pending(c: &mut H2Conn) {
                 last_stream,
                 opaque,
             } => {
-                write_goaway(c, code, last_stream, &opaque);
+                write_program_goaway(c, code, last_stream, &opaque);
+            }
+            PendingControl::Frame(frame) => {
+                conn::write_raw(c, &frame);
             }
             // The GOAWAY follows the requests made before the `close()`.
             PendingControl::Close => c.shutdown_due = true,
@@ -177,10 +183,10 @@ pub(crate) fn drain_pending(c: &mut H2Conn) {
 
 /// `session.goaway(code, lastStreamID, opaqueData)`.
 ///
-/// `Connection::shutdown` always sends NO_ERROR with its own `last_remote` and
-/// no opaque data, so the frame is hand-encoded. The session is **not** marked
-/// draining: Node's `goaway()` sends a frame and leaves the session usable,
-/// unlike `close()`.
+/// The session is **not** marked draining: Node's `goaway()` sends a frame and
+/// leaves the session usable, unlike `close()`. As in nghttp2, a frame that
+/// names a stream of this side is not sent, a later frame names no higher
+/// stream than an earlier one, and a server that sent one takes no new stream.
 pub(crate) fn send_goaway(
     conn_id: impl Into<Target>,
     code: u32,
@@ -189,6 +195,10 @@ pub(crate) fn send_goaway(
 ) -> bool {
     let conn_id = conn_id.into();
     conn::with_owned(conn_id, |c| {
+        let own_parity = u32::from(c.role == turnloop_http::http2::Role::Client);
+        if last_stream_id != 0 && last_stream_id % 2 == own_parity {
+            return false;
+        }
         if !conn::transport_ready(c) {
             c.pending_controls.push(PendingControl::Goaway {
                 code,
@@ -197,9 +207,27 @@ pub(crate) fn send_goaway(
             });
             return true;
         }
-        write_goaway(c, code, last_stream_id, opaque)
+        write_program_goaway(c, code, last_stream_id, opaque)
     })
     .unwrap_or(false)
+}
+
+fn write_program_goaway(c: &mut H2Conn, code: u32, last_stream_id: u32, opaque: &[u8]) -> bool {
+    let last = match last_stream_id {
+        0 => c.last_peer,
+        id => id,
+    };
+    c.goaway_last = c.goaway_last.min(last);
+    let last = c.goaway_last;
+    if c.role == turnloop_http::http2::Role::Client {
+        return write_goaway(c, code, last, opaque);
+    }
+    let sent = c
+        .core
+        .as_mut()
+        .is_some_and(|core| core.goaway(code, last, opaque).is_ok());
+    conn::flush(c);
+    sent
 }
 
 /// Zero as `last_stream_id` names the last stream the peer opened.
@@ -218,6 +246,20 @@ pub(super) fn write_goaway(c: &mut H2Conn, code: u32, last_stream_id: u32, opaqu
     }
     conn::write_raw(c, &frame);
     true
+}
+
+/// A frame of an extension, which the core does not know.
+pub(crate) fn send_extension(conn_id: impl Into<Target>, kind: u8, stream: u32, payload: &[u8]) {
+    let mut frame = Vec::with_capacity(9 + payload.len());
+    if encode_frame(kind, 0, stream, payload, &mut frame).is_err() {
+        return;
+    }
+    conn::with_owned(conn_id.into(), |c| match conn::transport_ready(c) {
+        true => {
+            conn::write_raw(c, &frame);
+        }
+        false => c.pending_controls.push(PendingControl::Frame(frame)),
+    });
 }
 
 /// `session.ping(payload, cb)` — a real PING frame. The callback fires from
@@ -263,7 +305,10 @@ pub(crate) fn session_destroy(conn_id: impl Into<Target>, code: u32) {
             write_goaway(c, code, 0, &[]);
         }
     });
-    conn::destroy_connection(conn_id);
+    if let Some(socket) = conn_id.socket() {
+        perry_ext_net::native_transport::discard_unread(socket.value());
+    }
+    conn::destroy_after_goaway(conn_id);
 }
 
 #[cfg(test)]

@@ -1160,7 +1160,6 @@ fn lower_new_impl_inner<'a>(
             || class.extends_name.is_some()
             || class.native_extends.is_some()
             || class.extends_expr.is_some(),
-        family_run: None,
         this_replaced: false,
         bind_watch: None,
     });
@@ -1459,7 +1458,6 @@ fn lower_new_impl_inner<'a>(
                         result_slot: parent_result_slot,
                         after_label: parent_after_label.clone(),
                         is_derived: parent_is_derived,
-                        family_run: None,
                         this_replaced: false,
                         bind_watch: None,
                     });
@@ -1529,7 +1527,12 @@ fn lower_new_impl_inner<'a>(
                 break;
             }
         }
-        if !found_inherited_ctor && let Some(kind) = node_stream_parent_kind(ctx, class) {
+        // An imported class has no constructor here, although it may declare one:
+        // its own symbol runs `super()`, the initializers and the body (below).
+        if !found_inherited_ctor
+            && !has_imported_ctor
+            && let Some(kind) = node_stream_parent_kind(ctx, class)
+        {
             let undef_lit =
                 crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
             let opts_box = lowered_args

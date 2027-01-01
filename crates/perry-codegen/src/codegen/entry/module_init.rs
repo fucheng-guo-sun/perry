@@ -298,6 +298,8 @@ pub(super) fn compile_module_init(
         let blk = init_fn.block_mut(0).unwrap();
         if write_barriers_enabled() {
             blk.call_void("js_gc_write_barriers_emitted", &[(I32, "1")]);
+        } else {
+            blk.call_void("js_gc_write_barriers_omitted", &[]);
         }
         // Each non-entry module runs its own string pool init at
         // the start of its module init function. The entry main
@@ -496,7 +498,7 @@ pub(super) fn compile_module_init(
         inline_ctor_return: Vec::new(),
         recv_run: None,
         recv_run_store_member: false,
-        fn_ctor_run: None,
+        this_run: Default::default(),
         new_target_stack: Vec::new(),
         class_stack: Vec::new(),
         in_static_member: false,
@@ -755,6 +757,7 @@ pub(super) fn compile_module_init(
         nonnegative_index_methods: &cross_module.nonnegative_index_methods,
         trusted_array_param_handles: HashMap::new(),
         versioned_indexed_loop_facts: Vec::new(),
+        in_rare_loop_copy: false,
         stable_packed_loop_facts: Vec::new(),
         pshape_tower_routable: &cross_module.pshape_tower_routable,
         proven_this: None,

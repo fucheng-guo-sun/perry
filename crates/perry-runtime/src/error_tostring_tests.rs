@@ -17,7 +17,6 @@ fn not_a_function_throw_bridge_is_unwind_capable() {
 fn unresolved_global_name_survives_collection_during_global_this_init() {
     let _copying_nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force_evacuation = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     crate::gc::register_runtime_handle_root_scanner_for_tests();
 
     // Mirror a generated module string slot: the collector rewrites this
@@ -33,9 +32,9 @@ fn unresolved_global_name_survives_collection_during_global_this_init() {
 
     let navigator = js_global_get_optional(key_value);
     let key_after = (key_value.to_bits() & crate::value::POINTER_MASK) as usize;
-    assert_ne!(
-        key_after, key_before,
-        "the forced collection must relocate the caller's rooted key"
+    assert!(
+        crate::gc::kept_in_place(key_after, key_before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert!(
         crate::value::JSValue::from_bits(navigator.to_bits()).is_pointer(),
@@ -70,8 +69,7 @@ fn typed_error_to_string_uses_subclass_name() {
 
 #[test]
 fn get_errors_on_regular_object_reads_real_property_not_fixed_slot() {
-    // Codegen lowers EVERY `obj.errors` read to `js_error_get_errors` and
-    // then OR-s POINTER_TAG onto the result. For a *regular* object (not a
+    // A caller OR-s POINTER_TAG onto the result. For a *regular* object (not a
     // native error), the `ErrorHeader.errors` byte offset (+48) is an
     // unrelated slot, so the `errors` property is resolved generically for non-errors;
     // otherwise the caller's re-tag turns NaN-boxed garbage into a handle-band id (e.g.
@@ -86,8 +84,7 @@ fn get_errors_on_regular_object_reads_real_property_not_fixed_slot() {
     let key = s(b"errors");
     crate::object::js_object_set_field_by_name(obj, key, arr_boxed);
 
-    // The accessor receives the *cleaned* (untagged) pointer, as codegen
-    // strips the tag before the call.
+    // The accessor receives the *cleaned* (untagged) pointer.
     let got = js_error_get_errors(obj as *mut ErrorHeader);
     assert_eq!(
         got as usize, arr as usize,

@@ -316,6 +316,17 @@ pub extern "C" fn perry_wasm_host_table_grow(
     .unwrap_or(0)
 }
 
+/// The number of a function: every handle to one function gives the same.
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_wasm_host_func_id(handle: *mut c_void) -> u64 {
+    let Some(Extern::Func(function)) = extern_from_handle(handle) else {
+        return u64::MAX;
+    };
+    // SAFETY: a `Func` is the index of its store and its own index there, two
+    // 32-bit words without padding. wasmi compares no functions itself.
+    unsafe { std::mem::transmute::<wasmi::Func, u64>(function) }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn perry_wasm_host_func_arity(handle: *mut c_void) -> usize {
     let Some(Extern::Func(function)) = extern_from_handle(handle) else {
@@ -435,4 +446,33 @@ pub extern "C" fn perry_wasm_host_func_call(
     }
     unsafe { *out_count = values.len() };
     1
+}
+
+/// Whether a table's elements are `externref`s.
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_wasm_host_table_is_externref(handle: *mut c_void) -> i32 {
+    let Some(table) = table_from_handle(handle) else {
+        return 0;
+    };
+    host_runtime::with_generation(extern_generation(handle), |runtime| {
+        i32::from(table.ty(&runtime.store).element() == ValType::ExternRef)
+    })
+    .unwrap_or(0)
+}
+
+/// This host's untyped calls take numbers only (`native_v2` has the typed
+/// ones), so it names no `externref` parameter.
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_wasm_host_func_externref_params(_handle: *mut c_void) -> u32 {
+    0
+}
+
+/// This host reports references through its typed snapshots, not here:
+/// `usize::MAX` tells the embedder to release nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_wasm_host_visit_externrefs(
+    _visit: unsafe extern "C" fn(*mut c_void, u64),
+    _context: *mut c_void,
+) -> usize {
+    usize::MAX
 }

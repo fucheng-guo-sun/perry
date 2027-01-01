@@ -63,7 +63,9 @@ pub unsafe fn deserialize_message(sv: &SerializedValue, include_ports: bool) -> 
     let scope = RuntimeHandleScope::new();
     let mut reader = Reader {
         scope: &scope,
-        made: Vec::new(),
+        made: crate::gc::RootedSlice::new(),
+        kinds: Vec::new(),
+        keep: crate::gc::RootedSlice::new(),
         ports: Vec::new(),
         message: None,
         shapes: Vec::new(),
@@ -156,7 +158,11 @@ struct Reader<'s, 'm> {
     shapes: Vec<(RuntimeHandle<'s>, u32)>,
     strings: Vec<Option<RuntimeHandle<'s>>>,
     scope: &'s RuntimeHandleScope,
-    made: Vec<(RuntimeHandle<'s>, Made)>,
+    // `fill` sets these handles: they are the rooted cells themselves.
+    made: crate::gc::RootedSlice<'s>,
+    kinds: Vec<Made>,
+    // Names the handles `ports`, `shapes` and `strings` hold.
+    keep: crate::gc::RootedSlice<'s>,
 }
 
 impl<'s, 'm> Reader<'s, 'm> {
@@ -167,7 +173,7 @@ impl<'s, 'm> Reader<'s, 'm> {
         let value = crate::messaging::port_transport::adopt(&self.message.unwrap().ports[index])
             .map(crate::messaging::port_transfer::adopt)
             .unwrap_or_else(|| f64::from_bits(TAG_UNDEFINED));
-        let root = self.scope.root_nanbox_f64(value);
+        let root = self.scope.root_nanbox_f64(value).held(&mut self.keep);
         let bits = root.get_nanbox_u64();
         self.ports[index] = Some(root);
         bits
@@ -177,21 +183,22 @@ impl<'s, 'm> Reader<'s, 'm> {
     #[optimize(size)]
     fn reserve(&mut self) -> usize {
         let handle = self.scope.root_nanbox_u64(TAG_UNDEFINED);
-        self.made.push((handle, Made::Value));
+        self.made.push(handle);
+        self.kinds.push(Made::Value);
         self.made.len() - 1
     }
 
     #[inline(never)]
     #[optimize(size)]
     fn fill(&mut self, slot: usize, bits: u64, made: Made) {
-        self.made[slot].0.set_nanbox_u64(bits);
-        self.made[slot].1 = made;
+        self.made[slot].set_nanbox_u64(bits);
+        self.kinds[slot] = made;
     }
 
     #[inline(never)]
     #[optimize(size)]
     fn get(&self, slot: usize) -> u64 {
-        self.made[slot].0.get_nanbox_u64()
+        self.made[slot].get_nanbox_u64()
     }
 
     #[optimize(size)]
@@ -203,7 +210,17 @@ impl<'s, 'm> Reader<'s, 'm> {
     /// ArrayBuffer now and remember it.
     #[optimize(size)]
     unsafe fn resolve(&mut self, slot: usize) -> u64 {
-        let buffer = match self.made[slot].1 {
+        if let Made::Value = self.kinds[slot] {
+            return self.get(slot);
+        }
+        self.view_backing(slot)
+    }
+
+    /// The ArrayBuffer of the view in `slot`, which owns its bytes.
+    #[inline(never)]
+    #[optimize(size)]
+    unsafe fn view_backing(&mut self, slot: usize) -> u64 {
+        let buffer = match self.kinds[slot] {
             Made::Value => return self.get(slot),
             Made::BytesOfUint8Array => {
                 crate::buffer::ensure_buffer_ab_alias(self.ptr::<u8>(slot) as usize)
@@ -307,16 +324,11 @@ impl<'s, 'm> Reader<'s, 'm> {
                 return POINTER_TAG | crate::r#box::js_box_alloc_bits(value as i64) as u64;
             }
             SerializedValue::ScopeCapture(slots) => return self.scope_capture(slots),
-            SerializedValue::Uint8Array(bytes) => owned_uint8array(bytes),
-            SerializedValue::ArrayBuffer(bytes) => array_buffer(bytes),
-            SerializedValue::ResizableArrayBuffer(bytes, max) => {
-                let buffer =
-                    crate::buffer::alloc_resizable_array_buffer(bytes.len() as i32, *max as i32);
-                fill_bytes(buffer.cast(), bytes)
-            }
-            SerializedValue::TransferredArrayBuffer(store) => {
-                JSValue::pointer(store.take_buffer().cast()).bits()
-            }
+            SerializedValue::Uint8Array(_)
+            | SerializedValue::ArrayBuffer(_)
+            | SerializedValue::ResizableArrayBuffer(..)
+            | SerializedValue::TransferredArrayBuffer(_)
+            | SerializedValue::SharedArrayBuffer { .. } => rebuilt_byte_cell(sv),
             SerializedValue::View {
                 kind,
                 buffer,
@@ -351,12 +363,6 @@ impl<'s, 'm> Reader<'s, 'm> {
                 // Set before the first key exists, process-wide.
                 None => TAG_UNDEFINED,
             },
-            SerializedValue::SharedArrayBuffer { addr } => {
-                // Same process-global store (#4913), no copy. Its header
-                // carries the SharedArrayBuffer brand (#10694), so this
-                // thread's checks recognise it without registering it.
-                JSValue::pointer(crate::shared_sab::wrap_shared_sab(*addr).cast::<u8>()).bits()
-            }
             // The boundary rejects these before anything is read.
             SerializedValue::Unsupported(_) => TAG_UNDEFINED,
         };
@@ -382,7 +388,8 @@ impl<'s, 'm> Reader<'s, 'm> {
                 )
             });
             let id = crate::object::shapes::object_shape_stamp(seed);
-            self.shapes.push((self.scope.root_raw_mut_ptr(seed), id.0));
+            self.shapes
+                .push((self.scope.root_raw_mut_ptr(seed).held(&mut self.keep), id.0));
         }
     }
 
@@ -405,7 +412,7 @@ impl<'s, 'm> Reader<'s, 'm> {
             return handle.get_nanbox_u64();
         }
         let bits = string_bits(&self.message.unwrap().strings[index]);
-        self.strings[index] = Some(self.scope.root_nanbox_u64(bits));
+        self.strings[index] = Some(self.scope.root_nanbox_u64(bits).held(&mut self.keep));
         bits
     }
 
@@ -680,6 +687,7 @@ impl<'s, 'm> Reader<'s, 'm> {
         rooted.with_mut_ptr(|base: *mut u8| POINTER_TAG | base as u64)
     }
 
+    #[inline(never)]
     #[optimize(size)]
     unsafe fn view(
         &mut self,
@@ -836,6 +844,37 @@ unsafe fn heap_string(bytes: &[u8]) -> *mut crate::string::StringHeader {
         },
         bytes.len() as u32,
     )
+}
+
+/// The byte cell a message holds, in this thread's arena. The writer makes
+/// these forms only from a byte cell (`clone_write.rs`), so one exists.
+///
+/// This function, [`Reader::view`] and [`Reader::view_backing`] hold every
+/// allocation of a byte cell the reader makes. Never inlined: the byte-cell
+/// births check cuts its walk at the three
+/// (`scripts/gc_call_effects/byte_cell_births.txt`).
+#[inline(never)]
+#[optimize(size)]
+unsafe fn rebuilt_byte_cell(sv: &SerializedValue) -> u64 {
+    match sv {
+        SerializedValue::Uint8Array(bytes) => owned_uint8array(bytes),
+        SerializedValue::ArrayBuffer(bytes) => array_buffer(bytes),
+        SerializedValue::ResizableArrayBuffer(bytes, max) => {
+            let buffer =
+                crate::buffer::alloc_resizable_array_buffer(bytes.len() as i32, *max as i32);
+            fill_bytes(buffer.cast(), bytes)
+        }
+        SerializedValue::TransferredArrayBuffer(store) => {
+            JSValue::pointer(store.take_buffer().cast()).bits()
+        }
+        SerializedValue::SharedArrayBuffer { addr } => {
+            // Same process-global store (#4913), no copy. Its header
+            // carries the SharedArrayBuffer brand (#10694), so this
+            // thread's checks recognise it without registering it.
+            JSValue::pointer(crate::shared_sab::wrap_shared_sab(*addr).cast::<u8>()).bits()
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Perry's Uint8Array is a `BufferHeader` plus a brand; restore both (#10103).

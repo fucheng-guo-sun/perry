@@ -8,15 +8,11 @@ fn static_layout_records_are_present_without_an_inline_floor() {
     let scope = crate::gc::RuntimeHandleScope::new();
     let descriptors = [
         RECORD_V026::desc(),
-        RECORD_F0_0::desc(),
         RECORD_F6_0::desc(),
         RECORD_F7_0::desc(),
         RECORD_F13_0::desc(),
         RECORD_F17_0::desc(),
         RECORD_F20_0::desc(),
-        RECORD_F29_0::desc(),
-        RECORD_F30_0::desc(),
-        RECORD_F31_0::desc(),
         RECORD_F37_0::desc(),
         RECORD_F327_0::desc(),
         RECORD_F328_0::desc(),
@@ -181,6 +177,7 @@ fn static_layout_node_timing_snapshot_keeps_managed_values_after_gc() {
 
 #[test]
 fn static_layout_record_buffer_keeps_values_across_collection() {
+    crate::pheap::scan::test_force_scan();
     crate::gc::initialize_runtime_fixture();
     super::runtime_layouts::runtime_record!(record, RECORD_F418_0);
     let bytes = vec![b'x'; 8192];

@@ -281,6 +281,56 @@ fn literal_cases_are_tested_inline_and_other_cases_keep_the_helper() {
     );
 }
 
+/// A case expression can collect, and a property's value has no root of its
+/// own: each comparison reads the discriminant from its root, below the case
+/// expression, and one block releases that root on every way out of the tests.
+#[test]
+fn a_switch_value_is_read_from_its_root_after_every_collecting_case() {
+    let read = |id, name: &str| Expr::PropertyGet {
+        byte_offset: 0,
+        byte_end: 0,
+        object: Box::new(Expr::LocalGet(id)),
+        property: name.to_string(),
+    };
+    let switch = |tests| {
+        vec![
+            let_any(R, "r", Expr::Undefined),
+            switch_on(read(X, "url"), tests),
+        ]
+    };
+    let ir = init_ir(
+        "switch_collecting_cases",
+        switch(vec![read(Y, "a"), read(Y, "b")]),
+    );
+    let lines: Vec<&str> = ir.lines().map(str::trim).collect();
+    let mut compared = 0;
+    for (at, line) in lines.iter().enumerate() {
+        let Some((_, args)) = line.split_once("call i32 @js_switch_strict_equals(double ") else {
+            continue;
+        };
+        compared += 1;
+        let value = args.split(',').next().unwrap();
+        let defined = lines[..at]
+            .iter()
+            .rposition(|line| line.starts_with(&format!("{value} = ")))
+            .unwrap_or_else(|| panic!("no definition of {value}:\n{ir}"));
+        assert!(
+            !lines[defined..at]
+                .iter()
+                .any(|line| line.contains("@js_object_get_field")),
+            "the switch value {value} is older than the case value:\n{ir}"
+        );
+    }
+    assert_eq!(compared, 2, "{ir}");
+    assert!(ir.contains("switch.chosen"), "{ir}");
+
+    let ir = init_ir(
+        "switch_literal_cases",
+        switch(vec![Expr::String("a".to_string()), Expr::Bool(true)]),
+    );
+    assert!(!ir.contains("switch.chosen"), "{ir}");
+}
+
 // ---------------------------------------------------------------------------
 // Math.max / Math.min
 // ---------------------------------------------------------------------------
@@ -617,11 +667,33 @@ pub(super) fn spread_after_ir() -> String {
 }
 
 /// One copy with the keys around the spread, looked up in the agent's table.
-/// The place of the spread owns a constant and no state.
+/// The place of the spread owns a constant and no state. Only an ELF
+/// executable names the class states of the page heap by their symbol.
 #[cfg(not(feature = "native-frontend-host"))]
 #[test]
 fn a_spread_copies_with_the_keys_around_it_and_keeps_no_state() {
-    let ir = spread_ir("m", Expr::Integer(2));
+    for (target, states) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            "@llvm.threadlocal.address.p0(ptr @PERRY_PHEAP_STATES)",
+        ),
+        ("x86_64-pc-windows-msvc", "call ptr @js_pheap_states()"),
+    ] {
+        spread_keeps_no_state(target, states);
+    }
+}
+
+#[cfg(not(feature = "native-frontend-host"))]
+fn spread_keeps_no_state(target: &str, states: &str) {
+    let mut module = Module::new("spread_around.ts");
+    module.init = vec![
+        let_any(X, "x", Expr::Undefined),
+        spread("m", Expr::Integer(2)),
+    ];
+    let mut options = super::class_field_barrier_tests::ir_opts();
+    options.target = Some(target.into());
+    let ir = compile_module(&module, options).expect("module compiles");
+    let ir = String::from_utf8(ir).expect("LLVM IR is UTF-8");
     assert_eq!(
         ir.matches("call i64 @perry_object_spread_copy(").count(),
         1,
@@ -629,6 +701,11 @@ fn a_spread_copies_with_the_keys_around_it_and_keeps_no_state() {
     );
     let fallback = block_body(&ir, "spread.runtime");
     assert!(fallback.contains("@js_object_spread_keys("), "{fallback}");
+    // The result is born in the page heap, as a literal is: the shared state
+    // never opens, and a copy that bumps it always ends in the runtime.
+    assert!(ir.contains(states), "{target}: {ir}");
+    assert!(!ir.contains("p0(ptr @PERRY_INLINE_ARENA_STATE)"), "{ir}");
+    assert!(!ir.contains("call ptr @js_inline_arena_state("), "{ir}");
     let foreign = block_body(&ir, "spread.foreign");
     assert!(!foreign.contains("call "), "{foreign}");
     assert!(!ir.contains("call i64 @js_object_alloc_plain("), "{ir}");

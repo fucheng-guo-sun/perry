@@ -310,6 +310,7 @@ pub(crate) fn scan_fs_stream_roots_mut(visitor: &mut crate::gc::RuntimeRootVisit
     UTF8_STREAM_REGISTRY.with(|registry| {
         for state in registry.borrow_mut().values_mut() {
             visitor.visit_nanbox_f64_slot(&mut state.object_value);
+            visitor.visit_nanbox_f64_slot(&mut state.mode_value);
             visitor.visit_nanbox_f64_slot(&mut state.retry_eagain);
             visitor.visit_nanbox_f64_slot(&mut state.custom_fs);
             for listeners in state.listeners.values_mut() {
@@ -760,7 +761,9 @@ use options_init::*;
 mod read_turn;
 use read_turn::*;
 mod readable;
-use readable::{create_read_stream_with_state, deliver_read_outcome, read_stream_deliver_impl};
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+use readable::deliver_read_outcome;
+use readable::{create_read_stream_with_state, read_stream_deliver_impl};
 pub(crate) use readable::{install_stream_methods, is_stream_instance};
 #[cfg(test)]
 mod readable_tests;

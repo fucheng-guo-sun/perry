@@ -27,9 +27,11 @@ macro_rules! wrapper_symbols {
 macro_rules! wrapper_symbols {
     ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
         $(
+            /// # Safety
+            /// None to uphold: it only aborts.
             #[unsafe(no_mangle)]
             #[linkage = "weak"]
-            pub extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+            pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
                 let _ = ($($arg,)*);
                 wrapper_not_linked(stringify!($name))
             }
@@ -105,7 +107,7 @@ wrapper_symbols! {
     fn js_http_response_raw_headers(handle: i64) -> f64;
     fn js_http_response_trailers(handle: i64) -> f64;
     fn js_http_status_code(handle: i64) -> f64;
-    fn js_http_status_message(handle: i64) -> *mut perry_runtime::StringHeader;
+    fn js_http_status_message(handle: i64) -> f64;
     fn js_net_block_list_add_address(handle: i64, address_ptr: i64, family_ptr: i64) -> f64;
     fn js_net_block_list_add_range(handle: i64, start_ptr: i64, end_ptr: i64, family_ptr: i64) -> f64;
     fn js_net_block_list_add_subnet(handle: i64, address_ptr: i64, prefix: f64, family_ptr: i64) -> f64;

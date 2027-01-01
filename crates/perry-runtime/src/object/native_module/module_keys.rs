@@ -1551,25 +1551,27 @@ pub(super) fn installed_enumerable_keys(module_name: &str) -> Option<&'static [&
             b"setDefaultAutoSelectFamilyAttemptTimeout",
         ]),
         "http" | "http.default" => Some(&[
+            b"_connectionListener",
             b"METHODS",
             b"STATUS_CODES",
-            b"createServer",
-            b"Server",
+            b"Agent",
+            b"ClientRequest",
             b"IncomingMessage",
             b"OutgoingMessage",
+            b"Server",
             b"ServerResponse",
-            b"ClientRequest",
-            b"Agent",
-            b"WebSocket",
-            b"_connectionListener",
-            b"get",
-            b"request",
-            b"maxHeaderSize",
-            b"globalAgent",
+            b"createServer",
             b"validateHeaderName",
             b"validateHeaderValue",
+            b"get",
+            b"request",
             b"setMaxIdleHTTPParsers",
             b"setGlobalProxyFromEnv",
+            b"maxHeaderSize",
+            b"globalAgent",
+            b"WebSocket",
+            b"CloseEvent",
+            b"MessageEvent",
         ]),
         "https" => Some(&[
             b"Agent",
@@ -1812,7 +1814,13 @@ mod tests {
             fs.contains(&&b"O_SYMLINK"[..]),
             cfg!(any(target_os = "macos", target_os = "ios"))
         );
-        assert_eq!(fs.contains(&&b"O_DIRECT"[..]), cfg!(target_os = "linux"));
+        assert_eq!(
+            fs.contains(&&b"O_DIRECT"[..]),
+            cfg!(any(target_os = "linux", windows))
+        );
+        for unix_only in [&b"O_NOFOLLOW"[..], b"S_IFSOCK", b"S_IRWXU", b"S_IXUSR"] {
+            assert_eq!(fs.contains(&unix_only), !cfg!(windows));
+        }
         let signals = node_constants_table_keys("os.constants.signals").unwrap();
         assert_eq!(
             signals.contains(&&b"SIGINFO"[..]),

@@ -60,6 +60,8 @@ const ERROR_FLAG_STACK_DELETED: u32 = 1 << 4;
 /// One of Node's internal (`ERR_*`) errors, whose stack, `toString` and
 /// inspect headline name the code: `TypeError [ERR_X]: message`.
 const ERROR_FLAG_NODE_INTERNAL: u32 = 1 << 3;
+/// Made by `new repl.Recoverable(err)`: `instanceof repl.Recoverable` reads it.
+const ERROR_FLAG_REPL_RECOVERABLE: u32 = 1 << 5;
 
 /// Special class IDs for `instanceof` checks (must match perry-codegen/src/expr.rs)
 pub const CLASS_ID_ERROR: u32 = 0xFFFF0001;
@@ -346,6 +348,15 @@ pub(crate) unsafe fn error_is_node_internal(error: *const ErrorHeader) -> bool {
     (*error).flags & ERROR_FLAG_NODE_INTERNAL != 0
 }
 
+/// Mark `error` as a `repl.Recoverable`.
+pub(crate) unsafe fn error_mark_repl_recoverable(error: *mut ErrorHeader) {
+    (*error).flags |= ERROR_FLAG_REPL_RECOVERABLE;
+}
+
+pub(crate) unsafe fn error_is_repl_recoverable(error: *const ErrorHeader) -> bool {
+    (*error).flags & ERROR_FLAG_REPL_RECOVERABLE != 0
+}
+
 pub(crate) unsafe fn error_set_cause(error: *mut ErrorHeader, cause: f64) {
     crate::gc::runtime_store_gc_jsvalue_slot(
         error as usize,
@@ -601,7 +612,7 @@ impl CoreError {
     /// of a core error: every other own property the runtime writes on one
     /// (`code`, `errno`, `syscall`, `path`, ...) holds a primitive. The
     /// compiler's realm table lists each call's literal `key`
-    /// (perry-runtime-manifest `realm_core_error.rs`, read from this source;
+    /// (perry-realm-gen `realm_core_error.rs`, read from this source;
     /// a non-literal key, or an `ExoticKind::Error` write outside this
     /// function, fails the table build), and the facts solver gives the
     /// shared core-error token that own property (`CORE_ERROR_OWN`).
@@ -1051,7 +1062,8 @@ pub extern "C" fn js_error_new_with_cause_from_value(value: f64, cause: f64) -> 
     // The message conversion (a `toString` runs JS) and the error allocation
     // can run a moving collection: `cause` is read from its root after them.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let cause = scope.root_args(&[cause]);
+    let cause_buf = [cause];
+    let cause = scope.root_args(&cause_buf);
     unsafe {
         let ptr = js_error_new_from_value(value);
         error_set_cause(ptr, cause.at(0));
@@ -1523,6 +1535,14 @@ pub extern "C" fn js_throw_reference_error_this_before_super() -> f64 {
     )
 }
 
+crate::cteval!(pure);
+/// `super()` ran a second time in one derived constructor: `this` is already
+/// bound.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_throw_reference_error_super_called_twice() -> f64 {
+    throw_reference_error_message(b"Super constructor may only be called once")
+}
+
 fn throw_capture_stack_trace_target_type_error() -> ! {
     let message = b"The \"targetObject\" argument must be an object";
     let msg = js_string_from_bytes(message.as_ptr(), message.len() as u32);
@@ -1781,10 +1801,10 @@ pub extern "C" fn js_error_get_cause(error: *mut ErrorHeader) -> f64 {
 
 /// Get the errors array of an AggregateError (raw ArrayHeader pointer).
 ///
-/// Codegen lowers EVERY `obj.errors` property read (regardless of `obj`'s
-/// static type — frequently `any`) to this accessor and then unconditionally
-/// re-applies `POINTER_TAG` to the result. That is only sound when `obj` is a
-/// genuine native error: the `errors` field lives at a fixed byte offset in
+/// `error` must come from a value whose tag names an object; compiled code
+/// reads `obj.errors` as an ordinary property. A caller that re-applies
+/// `POINTER_TAG` to the result is only sound when `obj` is a genuine native
+/// error: the `errors` field lives at a fixed byte offset in
 /// `ErrorHeader`, so applying it to a *regular* user object reads an unrelated
 /// property slot. Observed in the wild: a plain object whose `+48` slot held
 /// NaN-boxed `undefined`
@@ -2024,12 +2044,32 @@ pub(crate) fn throw_immutable_write(kind: u32, key: &str) -> ! {
 /// read-only. `key` is a property key, a Symbol included.
 ///
 /// A Proxy decides by its traps, which this must not run again: its write
-/// counts as read-only.
+/// counts as read-only. A deferred namespace refuses every write, and naming its
+/// property or its `toString` would evaluate the module, which a write must not.
 #[cold]
 pub(crate) fn throw_refused_write(receiver: f64, key: f64) -> ! {
     let scope = crate::gc::RuntimeHandleScope::new();
     let receiver = scope.root_nanbox_f64(receiver);
     let key = scope.root_nanbox_f64(key);
+    if crate::object::deferred_namespace::is_deferred(receiver.get_nanbox_f64()) {
+        let name = unsafe {
+            crate::object::object_ops::describe_value_for_type_error(key.get_nanbox_f64())
+        };
+        crate::collection_iter::throw_type_error(&format!(
+            "Cannot assign to property '{name}' of [object Deferred Module]"
+        ));
+    }
+    if crate::object::is_es_module_namespace(receiver.get_nanbox_f64()) {
+        let name = unsafe {
+            crate::object::object_ops::describe_value_for_type_error(key.get_nanbox_f64())
+        };
+        crate::collection_iter::throw_type_error(&format!(
+            "Cannot assign to property '{name}' of [object Module]"
+        ));
+    }
+    if let Some(holder) = getter_only_holder(receiver.get_nanbox_f64(), key.get_nanbox_f64()) {
+        throw_getter_only_of(holder, key.get_nanbox_f64());
+    }
     let is_new = crate::proxy_hooks::proxy_is_proxy(receiver.get_nanbox_f64()) == 0
         && crate::value::js_is_truthy(crate::object::js_object_is_extensible(
             receiver.get_nanbox_f64(),
@@ -2042,21 +2082,111 @@ pub(crate) fn throw_refused_write(receiver: f64, key: f64) -> ! {
             == crate::value::TAG_UNDEFINED;
     let name =
         unsafe { crate::object::object_ops::describe_value_for_type_error(key.get_nanbox_f64()) };
-    if !is_new {
-        if let Some(noun) = object_display_name(receiver.get_nanbox_f64()) {
-            crate::collection_iter::throw_type_error(&format!(
-                "Cannot assign to read only property '{name}' of object '{noun}'"
-            ));
-        }
+    if !is_new && let Some(noun) = object_display_name(receiver.get_nanbox_f64()) {
+        crate::collection_iter::throw_type_error(&format!(
+            "Cannot assign to read only property '{name}' of object '{noun}'"
+        ));
     }
     throw_immutable_write(u32::from(is_new), &name)
+}
+
+/// The TypeError of a strict write of `key` to `receiver` that an accessor
+/// without a setter refused.
+#[cold]
+pub(crate) fn throw_getter_only(receiver: f64, key: &str) -> ! {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_nanbox_f64(receiver);
+    let key = js_string_from_bytes(key.as_ptr(), key.len() as u32);
+    let key = scope.root_nanbox_f64(crate::value::js_nanbox_string(key as i64));
+    let holder = getter_only_holder(receiver.get_nanbox_f64(), key.get_nanbox_f64())
+        .unwrap_or_else(|| receiver.get_nanbox_f64());
+    throw_getter_only_of(holder, key.get_nanbox_f64())
+}
+
+/// The object of `receiver`'s chain that holds `key`, when it holds it as an
+/// accessor without a setter. No user code runs: a Proxy ends the walk.
+#[cold]
+fn getter_only_holder(receiver: f64, key: f64) -> Option<f64> {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let cur = scope.root_nanbox_f64(receiver);
+    let key = scope.root_nanbox_f64(key);
+    for _ in 0..1000 {
+        if crate::proxy_hooks::proxy_is_proxy(cur.get_nanbox_f64()) != 0
+            || !crate::JSValue::from_bits(cur.get_nanbox_f64().to_bits()).is_pointer()
+        {
+            return None;
+        }
+        let own = crate::object::js_object_get_own_property_descriptor(
+            cur.get_nanbox_f64(),
+            key.get_nanbox_f64(),
+        );
+        if own.to_bits() != crate::value::TAG_UNDEFINED {
+            let own = scope.root_nanbox_f64(own);
+            let field = |name: &[u8]| {
+                unsafe {
+                    crate::value::js_get_property(
+                        own.get_nanbox_f64(),
+                        name.as_ptr() as i64,
+                        name.len() as i64,
+                    )
+                }
+                .to_bits()
+            };
+            return (field(b"get") != crate::value::TAG_UNDEFINED
+                && field(b"set") == crate::value::TAG_UNDEFINED)
+                .then(|| cur.get_nanbox_f64());
+        }
+        cur.set_nanbox_f64(crate::object::js_object_get_prototype_of(
+            cur.get_nanbox_f64(),
+        ));
+    }
+    None
+}
+
+#[cold]
+fn throw_getter_only_of(holder: f64, key: f64) -> ! {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let holder = scope.root_nanbox_f64(holder);
+    let name = unsafe { crate::object::object_ops::describe_value_for_type_error(key) };
+    let noun = accessor_holder_name(holder.get_nanbox_f64());
+    crate::collection_iter::throw_type_error(&format!(
+        "Cannot set property {name} of {noun} which has only a getter"
+    ))
+}
+
+/// The holder of an accessor as V8 names it: a function by its source text, an
+/// Array as `[object Array]`, any other object by [`object_display_name`].
+#[cold]
+fn accessor_holder_name(holder: f64) -> String {
+    if let Some(text) = crate::object::class_object_source_text(holder) {
+        return shortened_source(text);
+    }
+    let addr = crate::value::js_nanbox_get_pointer(holder) as usize;
+    if crate::closure::is_closure_ptr(addr) {
+        return shortened_source(crate::node_vm::function_source_for_closure(addr));
+    }
+    if crate::value::js_is_truthy(crate::array::js_array_is_array(holder)) != 0 {
+        return "[object Array]".to_string();
+    }
+    object_display_name(holder).unwrap_or_else(|| "#<Object>".to_string())
+}
+
+/// V8 keeps the first 111 and the last 2 units of a text over 128.
+fn shortened_source(text: String) -> String {
+    let count = text.chars().count();
+    if count <= 128 {
+        return text;
+    }
+    let head: String = text.chars().take(111).collect();
+    let tail: String = text.chars().skip(count - 2).collect();
+    format!("{head}...<omitted>...{tail}")
 }
 
 /// An ordinary object as Node names it: `#<Account>` by its class or the
 /// constructor it inherits, else, or with a `toString` of its own,
 /// `[object Tag]`; `None` for every other value. No user code runs.
 #[cold]
-fn object_display_name(receiver: f64) -> Option<String> {
+pub(crate) fn object_display_name(receiver: f64) -> Option<String> {
     use crate::object::property_ops::put_value::{
         class_instance_display_name, data_to_string_tag, has_default_to_string,
         inherited_constructor_name,

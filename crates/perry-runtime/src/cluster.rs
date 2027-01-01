@@ -10,7 +10,7 @@
 //! the primary-coordinated shared ephemeral port for `listen(0)` are tracked
 //! in #4962.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod listen_index;
 
 use std::cell::{Cell, RefCell};
@@ -335,6 +335,12 @@ pub(crate) fn cluster_emit_event(event: &str, args: &[f64]) -> bool {
     if listeners.is_empty() {
         return false;
     }
+    // The registry may no longer name these, and each call can collect.
+    let _held = crate::gc::PinnedValues::new(
+        listeners
+            .iter()
+            .map(|listener| f64::from_bits(listener.callback_bits)),
+    );
     for listener in listeners {
         let cb = f64::from_bits(listener.callback_bits);
         unsafe {
@@ -391,10 +397,10 @@ pub extern "C" fn js_cluster_emit(event: f64, args: *const ArrayHeader) -> f64 {
         return TAG_FALSE_F64;
     };
     let values = if args.is_null() {
-        Vec::new()
+        crate::gc::HeldValues::new()
     } else {
         let len = crate::array::js_array_length(args);
-        let mut out = Vec::with_capacity(len as usize);
+        let mut out = crate::gc::HeldValues::with_capacity(len as usize);
         for i in 0..len {
             out.push(crate::array::js_array_get_f64(args, i));
         }
@@ -663,9 +669,9 @@ pub extern "C" fn js_cluster_disconnect(callback: f64) -> f64 {
             .worker_bits_by_id
             .iter()
             .map(|&(_, bits)| scope.root_nanbox_u64(bits))
-            .collect::<Vec<_>>()
+            .collect::<crate::gc::RootedSlice>()
     });
-    for worker in workers {
+    for worker in workers.iter() {
         // Worker.prototype owns disconnect. Its receiver identifies the IPC channel.
         unsafe {
             crate::runtime_state_key!(b"disconnect").call_value(
@@ -1308,7 +1314,7 @@ pub(crate) fn consume_internal_message(worker: f64, message: f64) -> bool {
     if let Some(act) = value_to_string(get_field(message.get_nanbox_f64(), b"act")) {
         match act.as_str() {
             "online" => mark_worker_online(worker.get_nanbox_f64()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             "queryListener" | "closeListener" => {
                 let Some(handle) = worker_reactor_handle(worker.get_nanbox_f64()) else {
                     return true;
@@ -1391,6 +1397,7 @@ fn primary_handle_query_server(_worker: f64, _message: f64) {}
 
 /// The reactor registry handle (`__cpHandle`) backing a decorated worker — the
 /// key used to send IPC frames/fds to that specific child.
+#[cfg(any(unix, windows))]
 fn worker_reactor_handle(worker: f64) -> Option<u64> {
     let h = get_field(worker, b"__cpHandle");
     let jv = JSValue::from_bits(h.to_bits());
@@ -1403,6 +1410,7 @@ fn worker_reactor_handle(worker: f64) -> Option<u64> {
 
 /// Read a numeric field off a parsed IPC message (handles both raw-f64 and
 /// int32-tagged number representations).
+#[cfg(any(unix, windows))]
 fn number_field(message: f64, name: &[u8]) -> i32 {
     let v = get_field(message, name);
     v as i32
@@ -1474,6 +1482,8 @@ fn drain_disconnect_callbacks_if_idle() {
         std::mem::take(&mut state.disconnect_callbacks)
     });
 
+    // The state no longer names these, and each closure allocation can collect.
+    let _held = crate::gc::PinnedValues::new(callbacks.iter().copied().map(f64::from_bits));
     for bits in callbacks {
         let deferred = crate::closure::js_closure_alloc(&infos::CLUSTER_CALLBACK_THUNK, 1);
         crate::closure::js_closure_set_capture_ptr(deferred, 0, bits as i64);
@@ -1561,7 +1571,7 @@ extern "C" fn cluster_internal_exit(
     set_field(worker, b"state", box_string("dead"));
     mark_worker_disconnected(worker);
     // #4962 — drop the dead worker from any SCHED_RR rotation it joined.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(handle) = worker_reactor_handle(worker) {
         crate::cluster_sched::primary_remove_worker(handle);
     }
@@ -1583,6 +1593,8 @@ fn invoke_disconnect_callbacks_if_idle() {
         }
         std::mem::take(&mut state.disconnect_callbacks)
     });
+    // The state no longer names these, and each call can collect.
+    let _held = crate::gc::PinnedValues::new(callbacks.iter().copied().map(f64::from_bits));
     for bits in callbacks {
         let callback = f64::from_bits(bits);
         unsafe {

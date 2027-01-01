@@ -1,3 +1,17 @@
+/// The closure address of an untyped listener argument. Any other value is
+/// node's TypeError, never an address.
+#[cfg(feature = "external-net-pump")]
+pub(crate) fn listener_address(value: f64) -> i64 {
+    // SAFETY: a null name selects the default argument name.
+    unsafe {
+        perry_runtime::fs::validate::js_validate_event_listener(
+            value.to_bits() as i64,
+            std::ptr::null(),
+            0,
+        )
+    }
+}
+
 #[cfg(feature = "external-http-client-pump")]
 const PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -259,14 +273,9 @@ pub(super) unsafe fn dispatch_client_incoming_property(
     use perry_runtime::JSValue;
     let value = match property_name {
         "statusCode" => unsafe { crate::common::wrapper_imports::js_http_status_code(handle) },
-        "statusMessage" => {
-            let ptr = unsafe { crate::common::wrapper_imports::js_http_status_message(handle) };
-            if ptr.is_null() {
-                f64::from_bits(0x7FFC_0000_0000_0001)
-            } else {
-                f64::from_bits(JSValue::string_ptr(ptr).bits())
-            }
-        }
+        "statusMessage" => unsafe {
+            crate::common::wrapper_imports::js_http_status_message(handle)
+        },
         "headers" => unsafe { crate::common::wrapper_imports::js_http_response_headers(handle) },
         "trailers" => unsafe { crate::common::wrapper_imports::js_http_response_trailers(handle) },
         "socket" | "connection" => unsafe {

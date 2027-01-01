@@ -8,7 +8,7 @@ fn large_native_json_output_is_an_individually_tracked_leaf() {
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
 
     let text = format!("[\"{}\"]", "abcdefgh".repeat(128 * 1024));
-    let result = crate::json::json_string_from_native_output_bytes(text.as_bytes());
+    let result = crate::json::json_string_from_native_output(&text);
 
     assert!(malloc_user_ptr_tracked(result.cast()));
     unsafe {
@@ -20,7 +20,7 @@ fn large_native_json_output_is_an_individually_tracked_leaf() {
     }
 
     let unicode = format!("[\"{}\"]", "é😀".repeat(128 * 1024));
-    let unicode_result = crate::json::json_string_from_native_output_bytes(unicode.as_bytes());
+    let unicode_result = crate::json::json_string_from_native_output(&unicode);
     assert!(malloc_user_ptr_tracked(unicode_result.cast()));
     unsafe {
         assert_eq!(
@@ -83,6 +83,7 @@ fn large_json_output_is_a_complete_malloc_leaf_and_obeys_runtime_roots() {
         result as usize
     });
 
+    drop(rooted);
     drop(scope);
     // This test isolates root/lifetime behavior. Automatic scheduling is
     // covered by the repeated-output budget test below.
@@ -155,7 +156,7 @@ fn exercise_large_parse_output_debt(use_result_entry: bool, block_boundary: bool
     gc_register_mutable_root_scanner(json_parse_mutable_root_scanner);
     let scope = RuntimeHandleScope::new();
     let payload = "x".repeat(1024 * 1024);
-    let sources: Vec<_> = (0..2)
+    let sources: crate::gc::RootedSlice<'_> = (0..2)
         .map(|id| {
             let text = format!(r#"{{"id":{id},"text":"{payload}"}}"#);
             scope.root_string_ptr(crate::js_string_from_bytes(
@@ -200,11 +201,13 @@ fn exercise_large_parse_output_debt(use_result_entry: bool, block_boundary: bool
                 "post-parse accounting must not cancel the completed 32 MiB output request"
             );
         }
-        // Model the caller's back-edge after JSON.parse returns. Allocation
-        // checks deliberately defer copying to this precise safepoint.
+        // The caller's back-edge after JSON.parse returns. Compiled code that is
+        // scanned holds no poll there: the next parse's own allocation collects.
         let result_scope = RuntimeHandleScope::new();
         let result = result_scope.root_nanbox_u64(value.bits());
-        js_gc_loop_safepoint();
+        if !crate::pheap::scan::any_point() {
+            js_gc_loop_safepoint();
+        }
         assert_eq!(
             crate::object::js_object_get_field(
                 crate::JSValue::from_bits(result.get_nanbox_u64()).as_pointer(),
@@ -238,11 +241,13 @@ fn exercise_large_parse_output_debt(use_result_entry: bool, block_boundary: bool
 
 #[test]
 fn repeated_large_parse_leaves_keep_sweep_armed_after_accounting() {
+    crate::pheap::scan::test_force_scan();
     exercise_large_parse_output_debt(false, false);
 }
 
 #[test]
 fn repeated_large_parse_result_leaves_keep_sweep_armed_after_accounting() {
+    crate::pheap::scan::test_force_scan();
     exercise_large_parse_output_debt(true, false);
 }
 

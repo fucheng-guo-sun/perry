@@ -11,6 +11,9 @@ mod array_type;
 mod async_module;
 pub use async_module::*;
 pub mod function_metadata;
+
+/// Node's default `highWaterMark` of a byte stream (`getDefaultHighWaterMark()`).
+pub const STREAM_HIGH_WATER_MARK: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
 mod function_source;
 pub use function_source::function_source;
 mod object_type;
@@ -34,7 +37,10 @@ mod realm_cells;
 pub use realm_cells::*;
 pub mod builtin_records;
 pub mod facts;
+mod file_source;
+pub use file_source::FileSource;
 pub mod layouts;
+pub mod pheap_classes;
 pub mod shape_record;
 pub mod snap_image;
 pub mod snap_image_read;
@@ -360,6 +366,8 @@ pub const AGENT_PTR_STACK_LIMIT: usize = 2;
 /// `tls_hot::HotTls::agent_ptrs` (Apple aarch64 TSD path; LP64): the first
 /// inline value, behind fixed-size fields only.
 pub const HOT_TLS_AGENT_PTRS_OFFSET: usize = 104;
+/// `tls_hot::HotTls::pheap_states` (Apple aarch64 TSD path; LP64).
+pub const HOT_TLS_PHEAP_STATES_OFFSET: usize = 72;
 
 /// `closure::ClosureHeader` (LP64): the u32 capture count at 0, the ShapeId
 /// at 4 (the same word as `ObjectHeader`), the function's
@@ -466,6 +474,9 @@ pub const GC_TYPE_BUFFER_UINT8ARRAY: u8 = 0x40;
 /// type byte carries `BYTES_TYPE_VIEW` too). Emitted DataView accessors
 /// (`lower_call/dataview_intrinsic.rs`) admit exactly this brand.
 pub const GC_TYPE_BUFFER_DATA_VIEW: u8 = 0x4d;
+/// `gc::GC_TYPE_DATE_CELL`: a `Date`. An emitted setter call tests it before its
+/// arguments (`property_get/read_first.rs`).
+pub const GC_TYPE_DATE_CELL: u8 = 17;
 /// `gc::GC_TYPE_BUFFER_ARRAY_BUFFER`: an `ArrayBuffer` owner. An emitted
 /// DataView `buffer` read answers a view's owner of exactly this type
 /// (`property_get/data_view_named.rs`).
@@ -1274,6 +1285,10 @@ pub const METHOD_SITE_BY_NAME: u64 = 0x7FFC_0000_0000_0010;
 /// `bits | 2 == METHOD_SITE_BY_NAME_DIRECT` tests for either by-name answer.
 pub const METHOD_SITE_BY_NAME_DIRECT: u64 = 0x7FFC_0000_0000_0012;
 const _: () = assert!(METHOD_SITE_BY_NAME | 2 == METHOD_SITE_BY_NAME_DIRECT);
+/// Set in the site operand of a call half, or in the dispatch id of a by-name
+/// spread call, whose method was read before the
+/// arguments. Neither a site number nor a dispatch id has it.
+pub const METHOD_SITE_LOOKED_UP: u64 = 1 << 63;
 /// What a native handle's method dispatcher returns when it ran no method: the
 /// receiver has none of that name, or is no handle it knows. A method that ran
 /// may return `undefined`. In the same never-a-value namespace.
@@ -1352,7 +1367,7 @@ pub const BYTES_AUX: usize = 4;
 pub const BYTES_LINK: usize = 8;
 pub const BYTES_STORE: usize = 16;
 /// A view whose link is its property bag finds its owner, NaN-boxed, in the
-/// bag's first inline slot: the bag is born holding `#<perry:view-owner>` as
+/// bag's first inline slot: the bag is born holding `VIEW_OWNER_KEY` as
 /// its first key with one inline slot, so the owner sits right after the
 /// 16-byte `ObjectHeader` on every target. Emitted view resolution and
 /// `buffer::store::owner` read it with one load, never a key lookup.
@@ -1381,12 +1396,21 @@ pub const BYTES_DETACHED: u16 = 1 << 14;
 pub const BYTES_ELEMENT_SHIFT: [u8; 19] = [0, 0, 0, 1, 1, 2, 2, 1, 2, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0];
 
 /// The accessor code of the `js_buffer_*_direct` entries: the byte width, the
-/// byte order, how the bytes become a Number, and the direction.
+/// byte order, how the bytes become a Number, and the direction. Eight bytes
+/// that are no float are a BigInt.
 pub const BUFFER_NUMERIC_WIDTH: i32 = 0xf;
 pub const BUFFER_NUMERIC_BIG_ENDIAN: i32 = 1 << 4;
 pub const BUFFER_NUMERIC_SIGNED: i32 = 1 << 5;
 pub const BUFFER_NUMERIC_FLOAT: i32 = 1 << 6;
 pub const BUFFER_NUMERIC_WRITE: i32 = 1 << 7;
+/// The `readUIntBE(offset, byteLength)` family, which has no default offset.
+pub const BUFFER_NUMERIC_VARIABLE: i32 = 1 << 8;
+
+/// The member codes of `js_buffer_text_direct` and `js_buffer_member_builtin`.
+/// 0 to 6 are the encoding tags of `utf8Slice`, `hexSlice`, `base64Slice`,
+/// `base64urlSlice`, `latin1Slice`, `asciiSlice` and `ucs2Slice`.
+pub const BUFFER_MEMBER_TO_STRING: i32 = 7;
+pub const BUFFER_MEMBER_SUBARRAY: i32 = 8;
 
 /// The class ids of the built-in iterator objects that compiled loops step in
 /// place.
@@ -1456,6 +1480,7 @@ pub mod component_host;
 pub mod component_io;
 pub mod native_class_ids;
 pub mod wasm_host;
+pub mod wtf8;
 
 /// Slot 3: address of the existing compiled-class function directory.
 pub const AGENT_PTR_CLASS_VALUES: usize = 3;
@@ -1585,8 +1610,8 @@ mod call_entry_layout_tests {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WasmEhCheckpoint {
     pub handles: u64,
-    pub shadow_frame_top: u64,
-    pub shadow_len: u64,
+    /// The birth number of the next self-naming list (`gc/roots/held_list.rs`).
+    pub held_lists: u64,
     pub async_context: u64,
     pub temp_roots: u64,
     pub pump: u64,

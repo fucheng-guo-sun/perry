@@ -5,7 +5,8 @@ use super::*;
 use perry_parser::reads::{self, AskPath};
 #[path = "wrap_platform.rs"]
 mod platform;
-use platform::{fold_parcel_watcher_template_require, is_watcher_facade, target_node_platform};
+pub(in crate::commands::compile) use platform::target_node_platform_and_arch;
+use platform::{fold_parcel_watcher_template_require, target_node_platform};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -82,10 +83,7 @@ fn resolved_native_addon(
 /// is the addon itself. The import of the package stays in the wrapper: it is
 /// what makes the collector check the approval and ship the file.
 fn required_package_addon(specifier: &str, source_path: &Path) -> Option<PathBuf> {
-    // `None` also when the original is approved: the entry of `@parcel/watcher`
-    // is JavaScript, never the addon itself.
-    if is_watcher_facade(specifier, None)
-        || perry_hir::is_node_builtin_module(specifier.strip_prefix("node:").unwrap_or(specifier))
+    if perry_hir::is_node_builtin_module(specifier.strip_prefix("node:").unwrap_or(specifier))
         || perry_hir::is_bare_prefix_only_builtin(specifier)
         || super::super::resolve::is_relative_specifier(specifier)
         || Path::new(specifier).is_absolute()
@@ -116,8 +114,7 @@ pub(super) fn resolve_compiled_require_target(
     {
         return Some(target);
     }
-    if is_watcher_facade(specifier, compile_packages)
-        || perry_hir::is_node_builtin_module(specifier.strip_prefix("node:").unwrap_or(specifier))
+    if perry_hir::is_node_builtin_module(specifier.strip_prefix("node:").unwrap_or(specifier))
         || perry_hir::is_bare_prefix_only_builtin(specifier)
     {
         return None;
@@ -208,6 +205,13 @@ fn required_file_an_import_misses(specifier: &str, source_path: &Path) -> Option
     (super::super::resolve::resolve_relative_import_path(specifier, source_path).as_ref()
         != Some(&target))
     .then_some(target)
+}
+
+/// Whether a relative `require` finds no file where an `import` finds one, such
+/// as a folder that has only `index.cjs`.
+fn only_an_import_finds(specifier: &str, source_path: &Path) -> bool {
+    super::super::resolve::resolve_relative_require_path(specifier, source_path).is_none()
+        && super::super::resolve::resolve_relative_import_path(specifier, source_path).is_some()
 }
 
 /// The ES module file a relative or absolute `require(specifier)` names.
@@ -486,6 +490,9 @@ pub(in crate::commands::compile) struct WrapOptions<'a> {
     pub(in crate::commands::compile) demanded_exports:
         Option<&'a std::collections::BTreeSet<String>>,
     pub(in crate::commands::compile) closed_program: bool,
+    /// The program can remove a module from the CommonJS cache, so the factory
+    /// can run again.
+    pub(in crate::commands::compile) reloads: bool,
     pub(in crate::commands::compile) defines: BranchDefines<'a>,
 }
 
@@ -506,6 +513,7 @@ fn wrap_form(
         native_addon_paths,
         demanded_exports,
         closed_program,
+        reloads,
         defines,
     } = options;
     // Equal-length compiler-owned aliases preserve source offsets and class
@@ -596,7 +604,12 @@ fn wrap_form(
         computed_require_warnings,
     );
     let mut require_specs = all_require_specs.clone();
-    let dead_specs = require_sites.dead;
+    let mut dead_specs = require_sites.dead;
+    dead_specs.extend(
+        (all_require_specs.iter())
+            .filter(|spec| only_an_import_finds(spec, source_path))
+            .cloned(),
+    );
     require_specs.retain(|spec| !dead_specs.contains(spec));
     // Literal builtins use ordinary hoisted ESM default bindings. The
     // synthetic require returns that binding; only computed specifiers need
@@ -890,8 +903,12 @@ fn wrap_form(
     // `import_aliases` below), so a hoisted class reads them too.
     // The target of a static edge evaluates when the body's edge runs, so only
     // the import's own binding, which is live, shows its value: a further
-    // alias of such a spec stays in the body.
+    // alias of such a spec stays in the body. So does every alias of a native
+    // addon: its exports exist once the body's `require` has loaded the file.
     let is_surfaced = |alias: &str, spec: &String| {
+        if resolved_native_addon(source_path, spec, native_addon_paths).is_some() {
+            return false;
+        }
         require_specs
             .iter()
             .position(|s| s == spec)
@@ -1029,12 +1046,7 @@ fn wrap_form(
             // Resolve the require entry while the original call-site context
             // is still known. Keep relative imports spelled as written so
             // their existing cycle/deferred-module handling remains intact.
-            // These registered facade entry points stay native even under an
-            // explicit compilePackages opt-in. Resolving them to watcher.node
-            // creates a compiled-module import whose body is intentionally absent.
-            let watcher_facade = is_watcher_facade(spec, compile_packages);
-            let resolved_require_path = if !watcher_facade
-                && import_spec == spec
+            let resolved_require_path = if import_spec == spec
                 && !spec.starts_with("./")
                 && !spec.starts_with("../")
                 && !std::path::Path::new(spec).is_absolute()
@@ -1439,13 +1451,7 @@ fn wrap_form(
             // A loaded file's identity is its resolved filename, not the
             // original require spelling. Keep builtin and hosted-addon IDs,
             // but never claim that a missing optional file resolved.
-            // The @parcel/watcher facade entry points stay native, so their
-            // identity is the package id, as for their import above: resolving
-            // them to watcher.node names a module whose body is intentionally
-            // absent (#11252).
-            let resolved = if builtin_requires.contains(spec)
-                || is_watcher_facade(spec, compile_packages)
-            {
+            let resolved = if builtin_requires.contains(spec) {
                 Some(spec.clone())
             } else {
                 resolved_native_addon(source_path, spec, native_addon_paths)
@@ -1716,6 +1722,14 @@ fn wrap_form(
         (lines, ranges)
     };
 
+    let reloaded_classes: Vec<(&str, std::ops::Range<usize>)> = if reloads && !flat {
+        (top_level.classes.iter())
+            .filter(|class| hoisted_class_names.contains(&class.name))
+            .map(|class| (&*class.name, class.range.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Start from the source (with hoisted classes already blanked when there
     // are any), then blank the `<kw> alias = require(...)` lines collected in
     // `alias_strip_ranges` so they don't shadow the module-scope import/alias
@@ -1729,12 +1743,7 @@ fn wrap_form(
             source_without_hoists
         };
         for (start, end) in alias_strip_ranges.into_iter().rev() {
-            let original = &source[start..end];
-            let blanked: String = original
-                .chars()
-                .map(|c| if c == '\n' { '\n' } else { ' ' })
-                .collect();
-            s.replace_range(start..end, &blanked);
+            s.replace_range(start..end, &blanked(&source[start..end]));
         }
         s
     };
@@ -1780,12 +1789,35 @@ fn wrap_form(
                 .collect();
             edits.push((at, *end, format!("__perry_require_static_{i}();{newlines}")));
         }
+        for (name, range) in &reloaded_classes {
+            // The `;` that the hoist left stays before it.
+            let class = &source[range.clone()];
+            edits.push((
+                range.start + 1,
+                range.end,
+                format!("let {name} = __perry_cjs_again ? {class} : __perry_cjs_first_{name};"),
+            ));
+        }
         edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
         let mut body = body_for_iife;
         for (start, end, text) in edits {
             body.replace_range(start..end, &text);
         }
         body
+    };
+    // A class outside the factory is the class of the first evaluation only.
+    let (first_classes, count_evaluation) = if reloaded_classes.is_empty() {
+        (String::new(), "")
+    } else {
+        let firsts = (reloaded_classes.iter())
+            .map(|(name, _)| format!("const __perry_cjs_first_{name} = {name};\n"));
+        (
+            format!(
+                "var __perry_cjs_ran = false;\n{}",
+                firsts.collect::<String>()
+            ),
+            "const __perry_cjs_again = __perry_cjs_ran; __perry_cjs_ran = true;",
+        )
     };
     // Rule CJS-END (`end_exports`): the inert statements before the body's
     // top-level `module.exports = E;` and `E` run before the record's birth,
@@ -1800,18 +1832,11 @@ fn wrap_form(
     .filter(|e| body_for_iife.get(..e.stmt.1) == source.get(..e.stmt.1));
     let (body_for_iife, end_prelude) = match &end_exports {
         Some(e) => {
-            let blanked: String = source[e.window.0..e.stmt.1]
-                .chars()
-                .map(|c| {
-                    if c == '\n' {
-                        "\n".to_string()
-                    } else {
-                        " ".repeat(c.len_utf8())
-                    }
-                })
-                .collect();
             let mut body = body_for_iife;
-            body.replace_range(e.window.0..e.stmt.1, &blanked);
+            body.replace_range(
+                e.window.0..e.stmt.1,
+                &blanked(&source[e.window.0..e.stmt.1]),
+            );
             let prelude = format!(
                 "    // Rule CJS-END: the body's inert statements before its\n    // `module.exports = E;`, then E, which the record is born with.\n{}\n    const __perry_cjs_end = ({});\n",
                 &source[e.window.0..e.window.1],
@@ -1834,6 +1859,7 @@ fn wrap_form(
     // call detected above. A JSON file has no names to declare.
     let export_star_decls = export_star_specs
         .iter()
+        .filter(|spec| !dead_specs.contains(*spec))
         .filter(|spec| required_file_an_import_misses(spec, source_path).is_none())
         .map(|spec| format!("export * from '{}';", spec))
         .collect::<Vec<_>>()
@@ -2274,11 +2300,11 @@ const _cjs = __cjs_module.exports;
 {cjs_link_decls}
 {import_aliases}
 {hoisted_class_block}
-const _cjs = (function() {{
+{first_classes}const _cjs = (function() {{
 function __perry_cjs_factory() {{
 {end_prelude}{cjs_preamble}
 
-    {body_open}{body_for_iife}{body_close}
+    {count_evaluation}{body_open}{body_for_iife}{body_close}
 
     {path_register}
     return __cjs_module.exports;

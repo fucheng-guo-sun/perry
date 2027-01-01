@@ -91,10 +91,13 @@ pub(crate) fn registered_class_keys_array(
         .get(&class_id)
         .copied();
     match entry {
-        Some((addr, field_count, key_count, node)) if addr != 0 => Some((
-            crate::object::ObjectKeys::with_node(addr as *mut ArrayHeader, key_count, node),
-            field_count,
-        )),
+        Some((addr, field_count, key_count, node)) if addr != 0 => {
+            crate::object::canonical_keys::weak_list_read(addr);
+            Some((
+                crate::object::ObjectKeys::with_node(addr as *mut ArrayHeader, key_count, node),
+                field_count,
+            ))
+        }
         _ => class_record_keys(class_id).map(|(keys, field_count, _)| (keys, field_count)),
     }
 }
@@ -208,8 +211,8 @@ pub unsafe extern "C" fn js_object_alloc_null_proto_entries(
 /// `entries` are distinct.
 /// Birth a function's bag with the final key entries; no intermediate
 /// attribute transitions or descriptor-table installs are needed.
-pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs(
-    entries: &[(&str, f64)],
+pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs<K: super::key_attrs::BirthKey>(
+    entries: &[(K, f64)],
     attrs: &[u8],
 ) -> *mut ObjectHeader {
     object_alloc_null_proto_with_key_attrs_and_inline(entries, attrs, entries.len() as u32)
@@ -225,7 +228,7 @@ pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_room<const ROOM: u32
     entries: &[(&str, f64)],
     attrs: &[u8],
 ) -> *mut ObjectHeader {
-    object_alloc_with_key_attrs_sized::<ROOM>(entries, attrs, entries.len() as u32, true, true)
+    object_alloc_with_key_attrs_sized::<ROOM, _>(entries, attrs, entries.len() as u32, true, true)
 }
 
 /// The same canonical birth with a bounded inline prefix. Remaining fixed
@@ -234,12 +237,14 @@ pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_room<const ROOM: u32
 ///
 /// # Safety
 /// Same suppression and distinct-key requirements as the full-inline birth.
-pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_and_inline(
-    entries: &[(&str, f64)],
+pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_and_inline<
+    K: super::key_attrs::BirthKey,
+>(
+    entries: &[(K, f64)],
     attrs: &[u8],
     inline: u32,
 ) -> *mut ObjectHeader {
-    object_alloc_with_key_attrs_sized::<0>(entries, attrs, inline, true, true)
+    object_alloc_with_key_attrs_sized::<0, _>(entries, attrs, inline, true, true)
 }
 
 /// The canonical birth with `inline` live inline keys in storage of
@@ -247,8 +252,8 @@ pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_and_inline(
 /// otherwise the object is an ordinary `%Object.prototype%` record. `marked`
 /// is `OBJ_FLAG_PLAIN_ORDINARY`: false only for a record no program value names.
 #[inline(always)]
-unsafe fn object_alloc_with_key_attrs_sized<const ROOM: u32>(
-    entries: &[(&str, f64)],
+unsafe fn object_alloc_with_key_attrs_sized<const ROOM: u32, K: super::key_attrs::BirthKey>(
+    entries: &[(K, f64)],
     attrs: &[u8],
     inline: u32,
     born_null: bool,
@@ -288,8 +293,9 @@ unsafe fn object_alloc_with_key_attrs_sized<const ROOM: u32>(
         let list = super::key_attrs::alloc_key_list(count, true, with_attrs);
         let slots = crate::array::array_elements_ptr(list);
         for (i, (key, _)) in entries.iter().enumerate() {
+            let key = key.as_ref();
             let interned = if key.is_ascii() {
-                crate::string::intern_ascii_literal(key.as_bytes())
+                crate::string::intern_ascii_literal(key)
             } else {
                 let s = crate::string::js_string_from_bytes(key.as_ptr(), key.len() as u32);
                 crate::string::js_string_intern(s, key_content_hash(s))
@@ -349,7 +355,17 @@ unsafe fn object_alloc_with_key_attrs_sized<const ROOM: u32>(
 /// Same suppression and distinct-key requirements as
 /// [`object_alloc_null_proto_with_key_attrs`].
 pub(crate) unsafe fn object_alloc_bag_with_keys(entries: &[(&str, f64)]) -> *mut ObjectHeader {
-    object_alloc_with_key_attrs_sized::<0>(entries, &[], entries.len() as u32, false, false)
+    object_alloc_with_key_attrs_sized::<0, _>(entries, &[], entries.len() as u32, false, false)
+}
+
+/// An object literal born holding `entries` as its data properties, in order.
+///
+/// # Safety
+/// Same suppression and distinct-key requirements as
+/// [`object_alloc_null_proto_with_key_attrs`]; no key is an array index or
+/// `__proto__`.
+pub(crate) unsafe fn object_alloc_literal(entries: &[(&str, f64)]) -> *mut ObjectHeader {
+    object_alloc_with_key_attrs_sized::<0, _>(entries, &[], entries.len() as u32, false, true)
 }
 
 /// R-LIT-ACCESSOR: a fresh object literal whose keys are all static and
@@ -395,7 +411,7 @@ pub unsafe extern "C" fn js_object_alloc_literal_key_attrs(
             }
         })
         .collect();
-    object_alloc_with_key_attrs_sized::<0>(&entries, &attrs, count, false, true)
+    object_alloc_with_key_attrs_sized::<0, _>(&entries, &attrs, count, false, true)
 }
 
 /// Install one half (or both) of a literal accessor in the slot of its key
@@ -954,6 +970,13 @@ pub extern "C" fn js_object_alloc_class_with_keys(
         (*ptr).parent_class_id = parent_class_id;
         // GC_STORE_AUDIT(INIT): fresh object starts with no per-object meta record (#6759 B).
         *crate::meta_slot_of!(crate::meta_obj_runtime_born!(ptr)) = ptr::null_mut();
+        // The caller stores its fields one by one and allocates between them, and a collection
+        // reads every slot the shape counts.
+        let fields_ptr = crate::meta_slots_of!(crate::meta_obj_runtime_born!(ptr)) as *mut JSValue;
+        for i in 0..alloc_field_count {
+            // GC_STORE_AUDIT(INIT): fresh object field initialized to undefined.
+            ptr::write(fields_ptr.add(i), JSValue::undefined());
+        }
         crate::gc::layout_init_pointer_free(ptr as *mut u8);
         set_object_keys_with_live(ptr, keys_arr, field_count);
         // #6759 C3 rung 2, completed: birth-stamp here too. #8009 stamped the
@@ -1494,3 +1517,7 @@ pub(crate) unsafe extern "C" fn js_object_copy_own_fields(dst_i64: i64, src_f64:
         js_object_set_field_by_name(dst, key_ptr, field_f64);
     }
 }
+
+#[cfg(test)]
+#[path = "class_birth_slots_tests.rs"]
+mod class_birth_slots_tests;

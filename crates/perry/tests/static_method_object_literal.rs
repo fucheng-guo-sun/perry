@@ -4,6 +4,9 @@
 //! ordinary final-shape object path instead of a synthetic builder IIFE. The
 //! controls below cover the source-ordered forms that must retain the IIFE.
 
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Once;
@@ -17,8 +20,8 @@ const GC_ENV_OVERRIDES: &[&str] = &[
     "PERRY_GC_SCAVENGE_NURSERY_MB",
     "PERRY_GC_MOVING_SAFEPOINT",
     "PERRY_GC_MOVING_LOOP_POLLS",
-    "PERRY_GC_FORCE_EVACUATE",
-    "PERRY_GC_VERIFY_EVACUATION",
+    "PHEAP_STRESS",
+    "PHEAP_POISON",
     "PERRY_CONSERVATIVE_STACK_SCAN",
     "PERRY_WRITE_BARRIERS",
     "PERRY_GC_INCREMENTAL",
@@ -88,9 +91,7 @@ fn run_fixture(binary: &Path, force_evacuation: bool) -> Output {
     let mut command = Command::new(binary);
     remove_gc_env_overrides(&mut command);
     if force_evacuation {
-        command
-            .env("PERRY_GC_FORCE_EVACUATE", "1")
-            .env("PERRY_GC_VERIFY_EVACUATION", "1");
+        command.envs(gc_stress::ENV);
     }
     command.output().expect("run method-literal fixture")
 }
@@ -133,6 +134,7 @@ const accessor: any = {
 
 const spread: any = { ...{ x: 1 }, method() { return 2; } };
 
+(globalThis as any).gc?.();
 console.log(
   order + ":" + Object.keys(fast).join(",") + ":" + fast.captured(5) + ":" +
   fast.dynamicThis(5) + ":" + fast.captured.name + ":" + fast.dynamicThis.name +
@@ -172,6 +174,9 @@ console.log(
             String::from_utf8_lossy(&run.stdout),
             String::from_utf8_lossy(&run.stderr)
         );
+        if force_evacuation {
+            gc_stress::assert_ran(&String::from_utf8_lossy(&run.stderr), "forced evacuation");
+        }
         assert_eq!(
             String::from_utf8_lossy(&run.stdout),
             "ab:first,captured,dynamicThis,last:12:6:captured:dynamicThis:11:9:11:1:3\n"

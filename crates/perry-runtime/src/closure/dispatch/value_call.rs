@@ -197,6 +197,7 @@ pub(super) unsafe fn dispatch_explicit_this_call(
         // arguments, the receiver and the callee are rooted first, and each
         // argument is read from its root when it is pushed.
         let scope = crate::gc::RuntimeHandleScope::new();
+        let _buffer = unsafe { scope.hold_buffer(args_ptr, args_len) };
         let args = unsafe { scope.root_args_raw(args_ptr, args_len) };
         let callee = scope.root_nanbox_f64(func_value);
         let receiver = scope.root_nanbox_f64(this.as_f64());
@@ -264,8 +265,12 @@ pub(super) unsafe fn dispatch_explicit_this_call(
         if (top != 0 && (top & 0x7FF8) != 0x7FF8) || top == 0x7FFF || top == 0x7FFC {
             throw_not_callable();
         }
-        // Try treating the value directly as a pointer (for i64 representation)
-        func_value.to_bits() as *const ClosureHeader
+        // A subnormal Number has the shape of a raw pointer: the closure probe
+        // proves ownership before anything reads the cell.
+        if bits != 0 && !crate::closure::is_closure_ptr(bits as usize) {
+            throw_not_callable();
+        }
+        bits as *const ClosureHeader
     };
 
     if closure.is_null() {
@@ -630,9 +635,17 @@ unsafe fn apply_through_entry(
                 cell.write(UnsafeCell::new(value));
             }
         });
+        if done == spread {
+            return;
+        }
+        // A hole, or an element that is no plain slot: its `Get` can run code
+        // of the program, and nothing else names what this call still needs.
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let arr = scope.root_raw_const_ptr(arr);
+        let _callee = scope.root_raw_const_ptr(closure);
+        let _this = scope.root_nanbox_f64(this.as_f64());
         for (index, cell) in after.iter_mut().enumerate().skip(done as usize) {
-            // A hole, or an element that is no plain slot.
-            let value = crate::array::js_array_get_f64(arr, index as u32);
+            let value = arr.with_const_ptr(|arr| crate::array::js_array_get_f64(arr, index as u32));
             cell.write(UnsafeCell::new(value));
         }
     })
@@ -681,7 +694,12 @@ unsafe fn apply_with_spread_array(
 ) -> f64 {
     let bits = closure_box.to_bits();
     let closure_ptr = (bits & 0x0000_FFFF_FFFF_FFFF) as *const ClosureHeader;
-    if closure_ptr.is_null() {
+    if closure_ptr.is_null()
+        || !matches!(
+            bits & crate::value::TAG_MASK,
+            crate::value::POINTER_TAG | crate::value::HANDLE_TAG
+        )
+    {
         throw_not_callable();
     }
 
@@ -711,7 +729,8 @@ unsafe fn apply_with_spread_array(
 
     // Small fast path: stack buffer for up to 16 args (matches js_closure_call16).
     let mut stack_buf: [f64; 16] = [0.0; 16];
-    let mut heap_buf: Vec<f64>;
+    // Neither the spread array nor `regular_args` need outlive the copy.
+    let mut heap_buf: crate::gc::HeldValues;
     // Spread slots are read per element via `js_array_get_f64`, not a raw
     // memcpy: a sparse array (length > capacity, far slots in
     // the named properties) legally passes `clean_arr_ptr`, so copying `length`
@@ -729,15 +748,17 @@ unsafe fn apply_with_spread_array(
         }
         stack_buf.as_ptr()
     } else {
-        heap_buf = vec![0.0; total];
+        heap_buf = crate::gc::HeldValues::with_capacity(total);
         if !regular_args.is_null() && reg_n > 0 {
-            // GC_STORE_AUDIT(STACK): regular args copy into a temporary native Vec buffer.
-            std::ptr::copy_nonoverlapping(regular_args, heap_buf.as_mut_ptr(), reg_n);
+            heap_buf.extend(
+                std::slice::from_raw_parts(regular_args, reg_n)
+                    .iter()
+                    .copied(),
+            );
+        } else {
+            heap_buf.extend(std::iter::repeat_n(0.0, reg_n));
         }
-        for i in 0..spread_n {
-            // GC_STORE_AUDIT(STACK): spread args copy into a temporary native Vec buffer.
-            heap_buf[reg_n + i] = crate::array::js_array_get_f64(arr, i as u32);
-        }
+        heap_buf.extend((0..spread_n).map(|i| crate::array::js_array_get_f64(arr, i as u32)));
         heap_buf.as_ptr()
     };
 

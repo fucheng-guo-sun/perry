@@ -4,6 +4,9 @@
 //! the importer could see change, or see before it is initialized, keeps the
 //! checked read, and every program prints what ECMA-262 requires.
 
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,6 +52,9 @@ fn build(dir: &Path, files: &[(&str, &str)], env: &[(&str, &str)]) -> (PathBuf, 
         ran.status,
         String::from_utf8_lossy(&ran.stderr)
     );
+    if env.contains(&gc_stress::STRESS) {
+        gc_stress::assert_ran(&String::from_utf8_lossy(&ran.stderr), "moving GC");
+    }
     let stdout = String::from_utf8_lossy(&ran.stdout).trim().to_string();
     (ll, stdout)
 }
@@ -319,9 +325,8 @@ export const list: number[] = [1, 2, 3];
     let dir = tempfile::tempdir().unwrap();
     let moving = [
         ("PERRY_GC_INSTRUMENTS", "1"),
-        ("PERRY_GC_FORCE_EVACUATE", "1"),
-        ("PERRY_GC_VERIFY_EVACUATION", "1"),
-        ("PERRY_GC_PROTECT_FROMSPACE", "1"),
+        gc_stress::STRESS,
+        gc_stress::POISON,
     ];
     assert_eq!(build(dir.path(), &files, &moving).1, "160000 399 3");
 }

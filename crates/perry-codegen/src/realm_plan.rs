@@ -424,7 +424,6 @@ mod tests {
             "IMMEDIATE",
             "SPAWN_SYNC_RESULT",
             "PARSE_ARGS_RESULT",
-            "SQLITE_COLUMN_METADATA",
             "RECORD_F473_0",
         ] {
             assert!(
@@ -722,6 +721,7 @@ mod tests {
             "Bun.pathToFileURL('/tmp/x');",
             "Bun['pathToFileURL']('/tmp/x');",
             "const { pathToFileURL } = Bun; pathToFileURL('/tmp/x');",
+            "const o = { Bun }; o.Bun.pathToFileURL('/tmp/x');",
             "(await import('bun')).pathToFileURL('/tmp/x');",
         ] {
             assert!(has_url(source), "{source}");
@@ -744,6 +744,10 @@ mod tests {
             "Bun.serve({ port: 0, fetch: () => new Response('ok') });",
             "import { serve } from 'bun'; serve({ port: 0, fetch: () => new Response('ok') });",
             "const B = Bun; B.serve({ port: 0, fetch: () => new Response('ok') });",
+            "const o = { Bun }; o.Bun.serve({ port: 0, fetch: () => new Response('ok') });",
+            "import('bun').then((m) => m.serve({ port: 0, fetch: () => new Response('ok') }));",
+            "export { serve } from 'bun';",
+            "export * from 'bun';",
         ] {
             let reach = reach(source);
             assert!(!reach.is_full(), "{source}");
@@ -793,6 +797,42 @@ mod tests {
         }
         let plan = RealmPlan::from_reach(&reach("console.log('hi');")).unwrap();
         assert!(!plan.runtime_layouts.contains_key("%Layout:MAP_PROTOTYPE%"));
+    }
+
+    #[test]
+    fn servers_and_histograms_reach_the_prototype_of_their_collection() {
+        // `uniqueHeaders` of a server is a Set, `percentiles` a Map.
+        for (source, layout) in [
+            (
+                "import { createServer } from 'node:http'; createServer({});",
+                "SET",
+            ),
+            ("import http from 'http'; new http.Server({});", "SET"),
+            (
+                "import * as https from 'node:https'; https.createServer({});",
+                "SET",
+            ),
+            (
+                "import { Server } from 'node:https'; new Server({});",
+                "SET",
+            ),
+            (
+                "import { createHistogram } from 'node:perf_hooks'; createHistogram();",
+                "MAP",
+            ),
+            (
+                "import * as perf from 'node:perf_hooks'; perf.monitorEventLoopDelay();",
+                "MAP",
+            ),
+        ] {
+            let plan = RealmPlan::from_reach(&reach(source)).unwrap();
+            let layout = format!("%Layout:{layout}_PROTOTYPE%");
+            assert!(plan.runtime_layouts.contains_key(&layout), "{source}");
+        }
+        let plan = RealmPlan::from_reach(&reach("console.log('hi');")).unwrap();
+        for layout in ["%Layout:MAP_PROTOTYPE%", "%Layout:SET_PROTOTYPE%"] {
+            assert!(!plan.runtime_layouts.contains_key(layout));
+        }
     }
 
     #[test]

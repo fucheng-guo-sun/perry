@@ -52,11 +52,17 @@ include!(concat!(env!("OUT_DIR"), "/realm-metadata.rs"));
     target_pointer_width = "64",
     feature = "alloc-mimalloc",
     not(feature = "alloc-census"),
+    not(feature = "pheap-audit"),
     // AddressSanitizer only sees blocks of the system allocator.
     not(sanitize = "address")
 ))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// `pheap-audit` builds list every block (`pheap::audit`).
+#[cfg(feature = "pheap-audit")]
+#[global_allocator]
+static GLOBAL: pheap::audit::AuditAlloc<mimalloc::MiMalloc> =
+    pheap::audit::AuditAlloc(mimalloc::MiMalloc);
 #[cfg(all(
     not(all(target_pointer_width = "64", feature = "alloc-mimalloc")),
     not(wasm_discard),
@@ -205,6 +211,7 @@ pub mod buffer;
 mod build_stamp;
 pub(crate) mod dyn_eval_hooks;
 pub mod feature_hooks;
+pub mod pheap;
 /// The layout facts generated code bakes in (`perry-abi`).
 pub use perry_abi as codegen_abi;
 /// The array-type predicates, defined once in `perry_abi::array_type`.
@@ -722,7 +729,7 @@ pub(crate) mod stdlib_pump {
         }
     }
 
-    #[cfg(any(test, target_os = "wasi"))]
+    #[cfg(any(target_os = "wasi", all(test, not(windows))))]
     pub(crate) fn pump_depth_restore_depth(keep: usize) {
         let emptied = PUMP_DEPTH.with(|depth| {
             let mut depth = depth.borrow_mut();

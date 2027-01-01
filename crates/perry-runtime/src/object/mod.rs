@@ -57,7 +57,7 @@ pub(crate) mod alloc;
 mod alloc_basic;
 pub(crate) mod alloc_plain;
 mod assign;
-mod spread;
+pub(crate) mod spread;
 pub use spread::js_object_spread_fresh;
 pub(crate) use spread::{plain_data_entry, plain_data_len};
 #[cfg(test)]
@@ -165,8 +165,8 @@ mod field_set_by_name;
 pub(crate) mod function_own_put;
 mod gc_slots;
 pub(crate) use gc_slots::{
-    gc_field_slot_range, gc_shape_keys_edge_slot, gc_shape_prototype_edge_slot,
-    rebuild_array_layout_from_slots, rebuild_object_field_layout,
+    gc_field_slot_count, gc_field_slot_range, gc_shape_keys_edge_slot,
+    gc_shape_prototype_edge_slot, rebuild_array_layout_from_slots, rebuild_object_field_layout,
 };
 pub mod blob_options;
 pub(crate) mod fetch_prototypes;
@@ -892,8 +892,9 @@ impl ObjectHotTables {
 /// faster than the hash overhead (memory access, cache footprint).
 const KEYS_INDEX_THRESHOLD: u32 = 32;
 
-/// From this many keys on, a lookup that only consults the index builds it: a
-/// scan per key takes quadratic time.
+/// From this many keys on, a lookup builds the index of an OWNED list too: a
+/// scan per key takes quadratic time. A shared list is indexed from
+/// [`KEYS_INDEX_THRESHOLD`] on (`keys_lookup::key_list_position`).
 const KEYS_INDEX_BUILD_THRESHOLD: u32 = 1024;
 
 pub(crate) mod key_owner;
@@ -904,6 +905,7 @@ pub(crate) mod shaped_symbols;
 pub(crate) use object_keys::ObjectKeys;
 pub(crate) mod define_own_data;
 pub(crate) mod dynamic_key_read;
+pub(crate) mod named_setter;
 pub(crate) mod read_stub;
 pub(crate) use keys_lookup::*;
 
@@ -1316,6 +1318,12 @@ fn transition_key_id(key: *const crate::StringHeader) -> (u64, u32) {
 
 const TRANSITION_SLOT_IDX_MASK: u32 = 0x00FF_FFFF;
 
+/// The longest property name, in bytes, that a cache keeps alive: the
+/// transition cache here, and the key and shape caches of `JSON.parse`. Each
+/// bounds its entries, and this bounds the bytes of one. An edge with a longer
+/// key takes the full path at each add.
+pub(crate) const CACHED_KEY_MAX_BYTES: u32 = 1024;
+
 /// Hash only stable key properties. The namespace changes how identity is
 /// checked, but an interned address must never select a table slot.
 #[inline(always)]
@@ -1698,6 +1706,10 @@ fn transition_cache_insert(
         return;
     }
     if slot_idx > TRANSITION_SLOT_IDX_MASK {
+        return;
+    }
+    // SAFETY: a key is null or a live string, as `transition_key_id` needs.
+    if !interned_key.is_null() && unsafe { (*interned_key).byte_len } > CACHED_KEY_MAX_BYTES {
         return;
     }
     let (kid, len_marker) = transition_key_id(interned_key);
@@ -2156,6 +2168,8 @@ unsafe fn set_object_keys_with_live_rep(
 #[cfg(test)]
 mod builtin_value_tests;
 #[cfg(test)]
+mod key_list_position_tests;
+#[cfg(test)]
 mod keys_front_offset_tests;
 #[cfg(test)]
 mod native_module_namespace_keys_tests;
@@ -2199,19 +2213,19 @@ pub(crate) mod property_ops;
 
 pub(crate) mod url_layout;
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) use class_registry::evaluation_heritage::active_class_evaluations_restore_depth;
 #[cfg(test)]
 pub(crate) use class_registry::evaluation_heritage::{
     active_class_evaluations_depth, push_active_class_evaluation_at,
 };
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) use this_binding::{
     derived_super_binding_restore_depth, static_private_owner_restore_depth,
 };
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) use field_get_set::{
     private_lexical_brand_restore_depth, private_member_access_hints_restore_depth,
 };

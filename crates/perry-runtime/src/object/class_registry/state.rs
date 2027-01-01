@@ -174,6 +174,15 @@ pub(crate) fn class_dynamic_prop_root_store(class_id: u32, name: &str, value: f6
     class_static_alias_sync(class_id, name);
 }
 
+/// DefineField of a static field: it replaces an accessor of the class, where
+/// the value store alone would leave a property that is still one.
+pub(crate) fn class_static_field_define(class_id: u32, name: &str, value: f64) {
+    if crate::object::class_value::class_static_has_own_accessor(class_id, name) {
+        crate::object::class_value::class_static_remove(class_id, name);
+    }
+    class_dynamic_prop_root_store(class_id, name, value);
+}
+
 /// Keep a declared static field's compiled alias (its `@perry_static_*`
 /// global, which statically lowered `C.x` reads and writes) coherent with the
 /// class function object's own property: the global holds the value while
@@ -1457,7 +1466,7 @@ pub(crate) struct ProtoMember {
 }
 
 /// The class's own string-keyed prototype members in ClassBody order. A name
-/// declared as both a method and an accessor is the accessor.
+/// declared as both a method and an accessor is what its last definition says.
 pub(crate) fn class_prototype_member_names(class_id: u32) -> Vec<ProtoMember> {
     let (methods, accessors) = super::declarations::class_declared_members(class_id);
     let members: Vec<ProtoMember> = methods
@@ -1475,7 +1484,15 @@ pub(crate) fn class_prototype_member_names(class_id: u32) -> Vec<ProtoMember> {
         false,
         members,
         |m| m.name.as_slice(),
-        |kept, dup| if dup.accessor { dup } else { kept },
+        |a, b| {
+            let (method, halves) = if a.accessor { (b, a) } else { (a, b) };
+            let at = super::declarations::DeclAt::last_of(method.at, halves.at);
+            ProtoMember {
+                name: method.name,
+                accessor: at.method_index().is_none(),
+                at,
+            }
+        },
     )
     .into_iter()
     // A private `#x` member is never a property of the prototype.

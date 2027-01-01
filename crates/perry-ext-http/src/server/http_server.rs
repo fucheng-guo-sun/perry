@@ -66,10 +66,7 @@ pub struct HttpServer {
     pub handler: i64,
     /// Server-level event listeners (`'request'`, `'connection'`,
     /// `'close'`, `'listening'`, `'error'`, `'upgrade'`).
-    pub listeners: HashMap<String, Vec<i64>>,
-    /// One-shot server listeners. Drained before their first matching emit so
-    /// re-entrant emission cannot invoke them twice.
-    pub once_listeners: HashMap<String, Vec<i64>>,
+    pub listeners: HashMap<String, Vec<Listener>>,
     /// Bound port — populated after `.listen()` resolves.
     pub bound_port: u16,
     /// Bound host (e.g. `"0.0.0.0"`).
@@ -101,7 +98,9 @@ pub struct HttpServer {
     /// `close()` is asynchronous in Node. Keep the event pending until the
     /// next pump tick so `await once(server, 'close')` registered immediately
     /// after `close()` observes it.
-    pub pending_close_emit: bool,
+    /// How many `'close'` events are owed: each `close()` of a server without a
+    /// listener brings its own.
+    pub pending_close_emit: u32,
     pub deferred_close_cbs: Vec<i64>,
     /// A failed `listen()` waiting for its `'error'` emit on the pump's tick.
     pub pending_error_emit: Option<ListenError>,
@@ -127,6 +126,8 @@ pub struct HttpServer {
     pub idle_timeout: f64,
     pub max_headers_count: f64,
     pub max_requests_per_socket: f64,
+    /// `setMaxListeners()` of an `http2` server.
+    pub(crate) max_listeners: f64,
     pub no_delay: bool,
     pub keep_alive: bool,
     pub keep_alive_initial_delay: f64,
@@ -219,7 +220,6 @@ impl HttpServer {
             transport_listener: f64::from_bits(TAG_UNDEFINED),
             handler,
             listeners: HashMap::new(),
-            once_listeners: HashMap::new(),
             bound_port: 0,
             bound_host: String::new(),
             on_path: false,
@@ -228,7 +228,7 @@ impl HttpServer {
             deferred_listen_cbs: Vec::new(),
             listen_failed: false,
             closes: 0,
-            pending_close_emit: false,
+            pending_close_emit: 0,
             deferred_close_cbs: Vec::new(),
             pending_error_emit: None,
             headers_timeout: 60_000.0,
@@ -238,6 +238,7 @@ impl HttpServer {
             idle_timeout: 0.0,
             max_headers_count: f64::from_bits(TAG_NULL),
             max_requests_per_socket: 0.0,
+            max_listeners: 10.0,
             no_delay: true,
             keep_alive: false,
             keep_alive_initial_delay: 0.0,
@@ -265,26 +266,62 @@ impl HttpServer {
     }
 }
 
+/// One registration of a callback for an event of a server.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Listener {
+    pub callback: i64,
+    /// Detached before the emit that runs it, so that a re-entrant one cannot
+    /// run it twice.
+    pub once: bool,
+    /// What `rawListeners()` gave for a `once` one, or 0.
+    pub raw: i64,
+}
+
+impl HttpServer {
+    pub(crate) fn add_listener(&mut self, event: &str, callback: i64, once: bool, first: bool) {
+        let listeners = self.listeners.entry(event.to_string()).or_default();
+        let at = if first { 0 } else { listeners.len() };
+        listeners.insert(
+            at,
+            Listener {
+                callback,
+                once,
+                raw: 0,
+            },
+        );
+    }
+
+    /// Remove the last registration of `callback`, if there is one.
+    pub(crate) fn remove_listener(&mut self, event: &str, callback: i64) -> Option<Listener> {
+        let listeners = self.listeners.get_mut(event)?;
+        let is_it = |it: &Listener| it.callback == callback || it.raw == callback;
+        let position = listeners.iter().rposition(is_it);
+        position.map(|at| listeners.remove(at))
+    }
+
+    /// The callbacks of `event`, in the order in which they run.
+    pub(crate) fn callbacks(&self, event: &str) -> Vec<i64> {
+        let listeners = self.listeners.get(event).into_iter().flatten();
+        listeners.map(|it| it.callback).collect()
+    }
+}
+
 pub(crate) fn server_has_event_listener(server: &HttpServer, event: &str) -> bool {
     server
         .listeners
         .get(event)
         .is_some_and(|listeners| !listeners.is_empty())
-        || server
-            .once_listeners
-            .get(event)
-            .is_some_and(|listeners| !listeners.is_empty())
 }
 
 /// Snapshot persistent listeners and detach one-shot listeners before JS runs.
 /// This follows EventEmitter's re-entrancy rule: a once listener is already
 /// absent if its callback emits the same event recursively.
 pub(crate) fn take_server_event_listeners(server: &mut HttpServer, event: &str) -> Vec<i64> {
-    let mut listeners = server.listeners.get(event).cloned().unwrap_or_default();
-    if let Some(once) = server.once_listeners.remove(event) {
-        listeners.extend(once);
+    let callbacks = server.callbacks(event);
+    if let Some(listeners) = server.listeners.get_mut(event) {
+        listeners.retain(|it| !it.once);
     }
-    listeners
+    callbacks
 }
 
 /// A decoded request queued for the main-thread pump.
@@ -850,10 +887,7 @@ pub extern "C" fn js_node_http_server_set_timeout_method(
     if let Some(s) = get_handle_mut::<HttpServer>(handle) {
         s.idle_timeout = msecs;
         if callback != 0 {
-            s.listeners
-                .entry("timeout".to_string())
-                .or_default()
-                .push(callback);
+            s.add_listener("timeout", callback, false, false);
         }
     }
     handle
@@ -1260,7 +1294,7 @@ pub unsafe extern "C" fn js_node_http_server_on(
 ) -> f64 {
     let event = read_string_header(event_name_ptr as *mut _).unwrap_or_default();
     if let Some(s) = get_handle_mut::<HttpServer>(handle) {
-        s.listeners.entry(event).or_default().push(callback);
+        s.add_listener(&event, callback, false, false);
     }
     handle_to_pointer_f64(handle)
 }
@@ -1280,11 +1314,9 @@ pub unsafe extern "C" fn js_node_http_server_remove_all_listeners(
     if let Some(s) = get_handle_mut::<HttpServer>(handle) {
         if event_name_ptr.is_null() {
             s.listeners.clear();
-            s.once_listeners.clear();
             s.handler = 0;
         } else if let Some(event) = read_string_header(event_name_ptr as *mut _) {
             s.listeners.remove(&event);
-            s.once_listeners.remove(&event);
             if event == "request" {
                 s.handler = 0;
             }
@@ -1305,29 +1337,12 @@ pub unsafe extern "C" fn js_node_http_server_remove_listener(
     callback: i64,
 ) -> f64 {
     let event = read_string_header(event_name_ptr as *mut _).unwrap_or_default();
-    if let Some(s) = get_handle_mut::<HttpServer>(handle) {
-        let removed = if let Some(callbacks) = s.listeners.get_mut(&event) {
-            if let Some(position) = callbacks.iter().rposition(|entry| *entry == callback) {
-                callbacks.remove(position);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if !removed {
-            let mut removed_once = false;
-            if let Some(callbacks) = s.once_listeners.get_mut(&event)
-                && let Some(position) = callbacks.iter().rposition(|entry| *entry == callback)
-            {
-                callbacks.remove(position);
-                removed_once = true;
-            }
-            if !removed_once && event == "request" && s.handler == callback {
-                s.handler = 0;
-            }
-        }
+    if let Some(s) = get_handle_mut::<HttpServer>(handle)
+        && s.remove_listener(&event, callback).is_none()
+        && event == "request"
+        && s.handler == callback
+    {
+        s.handler = 0;
     }
     handle_to_pointer_f64(handle)
 }

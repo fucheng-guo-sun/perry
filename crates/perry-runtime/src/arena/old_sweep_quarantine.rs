@@ -26,7 +26,6 @@
 //! records without protecting pages. Freed memory stays mapped for the life of
 //! the process, so use it on bounded runs.
 
-use super::quarantine::{FromSpaceProtection, mprotect_range, page_interior};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SPANS_RETIRED: AtomicU64 = AtomicU64::new(0);
@@ -51,30 +50,28 @@ pub(crate) fn old_sweep_protection_mode() -> FromSpaceProtection {
     use std::sync::OnceLock;
     static CACHED: OnceLock<FromSpaceProtection> = OnceLock::new();
     *crate::once_init::get_or_init(&CACHED, || {
-        super::quarantine::parse_protection_mode(
-            std::env::var("PERRY_GC_PROTECT_OLD_SWEEP").ok().as_deref(),
-        )
+        parse_protection_mode(std::env::var("PERRY_GC_PROTECT_OLD_SWEEP").ok().as_deref())
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, perry_gc_instruments))]
 thread_local! {
     static MODE_OVERRIDE: std::cell::Cell<Option<FromSpaceProtection>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// RAII test override for the mode, thread-local like the from-space one.
-#[cfg(test)]
+#[cfg(all(test, perry_gc_instruments))]
 pub(crate) struct OldSweepProtectionGuard(Option<FromSpaceProtection>);
 
-#[cfg(test)]
+#[cfg(all(test, perry_gc_instruments))]
 impl OldSweepProtectionGuard {
     pub(crate) fn set(mode: FromSpaceProtection) -> Self {
         Self(MODE_OVERRIDE.with(|cell| cell.replace(Some(mode))))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, perry_gc_instruments))]
 impl Drop for OldSweepProtectionGuard {
     fn drop(&mut self) {
         MODE_OVERRIDE.with(|cell| cell.set(self.0));
@@ -99,6 +96,14 @@ pub(crate) enum RetiredKind {
 #[derive(Clone, Copy)]
 struct RetiredSpan {
     header: usize,
+    #[cfg(unix)]
+    freed: Freed,
+}
+
+/// What the fault reporter says of a retired object.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Freed {
     total_size: usize,
     obj_type: u8,
     kind: RetiredKind,
@@ -144,11 +149,14 @@ pub(crate) unsafe fn retire_swept_object(header: usize, total_size: usize, kind:
     }
     let span = RetiredSpan {
         header,
-        total_size,
-        obj_type: (*(header as *const crate::gc::GcHeader)).obj_type,
-        kind,
-        sweep_seq: SWEEP_SEQ.load(Ordering::Relaxed),
-        budgeted: SWEEP_BUDGETED.load(Ordering::Relaxed),
+        #[cfg(unix)]
+        freed: Freed {
+            total_size,
+            obj_type: (*(header as *const crate::gc::GcHeader)).obj_type,
+            kind,
+            sweep_seq: SWEEP_SEQ.load(Ordering::Relaxed),
+            budgeted: SWEEP_BUDGETED.load(Ordering::Relaxed),
+        },
     };
     static THREAD_EXIT_HOOK: std::sync::Once = std::sync::Once::new();
     THREAD_EXIT_HOOK.call_once(|| {
@@ -212,25 +220,27 @@ fn install_fault_reporter() {
     }
 }
 
+#[cfg(unix)]
 fn find_span(spans: &[RetiredSpan], addr: usize) -> Option<RetiredSpan> {
     spans
         .iter()
         .rev()
-        .find(|span| addr >= span.header && addr < span.header + span.total_size)
+        .find(|span| addr >= span.header && addr < span.header + span.freed.total_size)
         .copied()
 }
 
+#[cfg(unix)]
 fn describe(what: &str, value: usize, span: RetiredSpan) {
     eprintln!(
         "  {what}={value:#x} is inside a freed object: header={:#x} +{} obj_type={} size={} \
          {:?} freed_by_sweep={} budgeted={} (sweeps so far: {})",
         span.header,
         value - span.header,
-        span.obj_type,
-        span.total_size,
-        span.kind,
-        span.sweep_seq,
-        span.budgeted,
+        span.freed.obj_type,
+        span.freed.total_size,
+        span.freed.kind,
+        span.freed.sweep_seq,
+        span.freed.budgeted,
         SWEEP_SEQ.load(Ordering::Relaxed),
     );
 }
@@ -268,7 +278,7 @@ extern "C" fn sweep_fault_handler(
                 describe(what, value, span);
             }
             eprintln!("  backtrace:");
-            super::quarantine::emit_native_backtrace();
+            emit_native_backtrace();
         }
     }
     // Hand the fault back to whoever handled it before: the instruction faults
@@ -312,7 +322,7 @@ fn registers(_ctx: *mut libc::c_void) -> Vec<(&'static str, usize)> {
 }
 
 /// `(objects retired, bytes protected)` since process start.
-#[cfg(test)]
+#[cfg(all(test, perry_gc_instruments))]
 pub(crate) fn old_sweep_quarantine_stats() -> (u64, u64) {
     (
         SPANS_RETIRED.load(Ordering::Relaxed),
@@ -327,12 +337,47 @@ mod tests {
     fn span_at(header: usize) -> RetiredSpan {
         RetiredSpan {
             header,
-            total_size: 64,
-            obj_type: 0,
-            kind: RetiredKind::Old,
-            sweep_seq: 1,
-            budgeted: false,
+            #[cfg(unix)]
+            freed: Freed {
+                total_size: 64,
+                obj_type: 0,
+                kind: RetiredKind::Old,
+                sweep_seq: 1,
+                budgeted: false,
+            },
         }
+    }
+
+    #[test]
+    fn protection_knob_parses_off_poison_and_protect() {
+        // OFF is the default and every unrecognised spelling: a typo must not
+        // silently enable an instrument that never reuses swept memory.
+        for raw in [
+            None,
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("yes"),
+            Some(""),
+        ] {
+            assert_eq!(
+                parse_protection_mode(raw),
+                FromSpaceProtection::Off,
+                "{raw:?} must leave the protection off"
+            );
+        }
+        for raw in ["1", "on", "true"] {
+            assert_eq!(
+                parse_protection_mode(Some(raw)),
+                FromSpaceProtection::ProtectPages,
+                "{raw} must select mprotect + poison"
+            );
+        }
+        assert_eq!(
+            parse_protection_mode(Some("poison")),
+            FromSpaceProtection::PoisonOnly,
+            "`poison` must select the no-mprotect fallback"
+        );
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -360,3 +405,100 @@ mod tests {
         assert_eq!(left, vec![kept_header]);
     }
 }
+
+// ---- From the deleted `arena/quarantine.rs` (the from-space quarantine): the
+// protection mode and the page helpers the sweep quarantine shares.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FromSpaceProtection {
+    /// Knob unset or explicitly off — the ordinary reset path runs.
+    Off,
+    /// Poison the retired bytes, do not change page protection.
+    #[cfg(any(test, perry_gc_instruments))]
+    PoisonOnly,
+    /// Poison, then `mprotect(PROT_NONE)` the page-aligned interior.
+    ProtectPages,
+}
+
+/// Pure knob parse, so the mapping is testable without mutating process
+/// environment (the live reader caches in a `OnceLock`, as every other GC knob
+/// does, and a cached knob cannot be re-read by a later test).
+#[cfg(any(test, perry_gc_instruments))]
+pub(crate) fn parse_protection_mode(raw: Option<&str>) -> FromSpaceProtection {
+    match raw {
+        Some("1") | Some("on") | Some("true") => FromSpaceProtection::ProtectPages,
+        Some("poison") => FromSpaceProtection::PoisonOnly,
+        _ => FromSpaceProtection::Off,
+    }
+}
+
+#[cfg(unix)]
+fn page_size() -> usize {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    *crate::once_init::get_or_init(&CACHED, || {
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if raw > 0 { raw as usize } else { 4096 }
+    })
+}
+
+/// Non-Unix: no `sysconf`. Only used to size the would-be protected interior,
+/// which `mprotect_range` then declines to protect, so the value is inert.
+#[cfg(not(unix))]
+fn page_size() -> usize {
+    4096
+}
+
+/// The page-aligned interior of `[base, base + size)`, or `None` when the block
+/// is too small / too badly aligned to contain a whole page.
+fn page_interior(base: usize, size: usize) -> Option<(usize, usize)> {
+    let page = page_size();
+    let start = base.checked_add(page - 1)? & !(page - 1);
+    let end = (base.checked_add(size)?) & !(page - 1);
+    if end > start {
+        Some((start, end - start))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn mprotect_range(base: usize, len: usize, prot: libc::c_int) -> bool {
+    // SAFETY: `base`/`len` are page-aligned and describe memory this process
+    // owns (an arena block detached from the arena and held by the quarantine).
+    unsafe { libc::mprotect(base as *mut libc::c_void, len, prot) == 0 }
+}
+
+/// Non-Unix: there is no `mprotect`. Reporting failure is what makes the
+/// degradation to poison-only visible in `bytes_protected` rather than silent.
+#[cfg(not(unix))]
+fn mprotect_range(_base: usize, _len: usize, _prot: i32) -> bool {
+    false
+}
+
+// `libc::backtrace`/`backtrace_symbols_fd` are a glibc extension: they do not
+// exist in musl, so `target_os = "linux"` alone selected a body that cannot
+// compile for `x86_64-unknown-linux-musl` (#9245-era release leg, E0425). The
+// musl build takes the empty arm below.
+#[cfg(all(
+    unix,
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
+fn emit_native_backtrace() {
+    const MAX_FRAMES: usize = 64;
+    let mut frames = [std::ptr::null_mut::<libc::c_void>(); MAX_FRAMES];
+    // SAFETY: `backtrace`/`backtrace_symbols_fd` are the async-signal-safe pair
+    // (`_fd` writes directly and does not call `malloc`).
+    unsafe {
+        let n = libc::backtrace(frames.as_mut_ptr(), MAX_FRAMES as libc::c_int);
+        if n > 0 {
+            libc::backtrace_symbols_fd(frames.as_ptr(), n, 2);
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))
+))]
+fn emit_native_backtrace() {}

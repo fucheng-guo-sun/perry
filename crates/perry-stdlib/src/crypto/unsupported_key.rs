@@ -52,14 +52,14 @@ pub(crate) fn next<'a>(input: &mut &'a [u8]) -> Option<Value<'a>> {
 }
 
 /// The content of the first value of `input`, taken off, when it has `tag`.
-fn take<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
+pub(crate) fn take<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
     next(input)
         .filter(|value| value.tag == tag)
         .map(|value| value.content)
 }
 
 /// The content of the only value of `input`, when it has `tag`.
-fn only(mut input: &[u8], tag: u8) -> Option<&[u8]> {
+pub(crate) fn only(mut input: &[u8], tag: u8) -> Option<&[u8]> {
     take(&mut input, tag).filter(|_| input.is_empty())
 }
 
@@ -68,7 +68,7 @@ fn starts_with(mut content: &[u8], tags: &[u8]) -> bool {
     tags.iter().all(|&tag| take(&mut content, tag).is_some())
 }
 
-fn encode(tag: u8, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+pub(crate) fn encode(tag: u8, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
     let length: usize = parts.iter().map(|part| part.len()).sum();
     let mut out = Zeroizing::new(Vec::with_capacity(length + 10));
     out.push(tag);
@@ -88,23 +88,28 @@ fn encode(tag: u8, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
 
 /// PKCS#8 with the encoded algorithm `oid`, its encoded parameters and the
 /// content of its private key.
-fn pkcs8(oid: &[u8], params: &[u8], key: &[u8]) -> Zeroizing<Vec<u8>> {
+pub(crate) fn pkcs8(oid: &[u8], params: &[u8], key: &[u8]) -> Zeroizing<Vec<u8>> {
     let algorithm = encode(SEQUENCE, &[oid, params]);
     let key = encode(OCTET_STRING, &[key]);
     encode(SEQUENCE, &[&[INTEGER, 1, 0], &algorithm, &key])
 }
 
 /// `ECPrivateKey ::= SEQUENCE { 1, privateKey, [0] parameters, [1] publicKey }`.
-/// The version can be any number, as in OpenSSL.
-struct EcKey<'a> {
+/// The version can be any number of up to four bytes without padding, as in
+/// OpenSSL.
+pub(crate) struct EcKey<'a> {
     version: &'a [u8],
-    secret: &'a [u8],
-    params: Option<Value<'a>>,
-    public: &'a [u8],
+    pub(crate) secret: &'a [u8],
+    pub(crate) params: Option<Value<'a>>,
+    pub(crate) public: &'a [u8],
 }
 
-fn ec_key(mut fields: &[u8]) -> Option<EcKey<'_>> {
-    let version = next(&mut fields).filter(|value| value.tag == INTEGER)?;
+pub(crate) fn ec_key(mut fields: &[u8]) -> Option<EcKey<'_>> {
+    let is_version = |value: &Value| {
+        let padded = matches!(value.content, [0, 0..=0x7f, ..] | [0xff, 0x80..=0xff, ..]);
+        value.tag == INTEGER && value.content.len() <= 4 && !padded
+    };
+    let version = next(&mut fields).filter(is_version)?;
     let secret = next(&mut fields).filter(|value| value.tag == OCTET_STRING)?;
     let mut key = EcKey {
         version: version.encoded,
@@ -113,8 +118,8 @@ fn ec_key(mut fields: &[u8]) -> Option<EcKey<'_>> {
         public: &[],
     };
     if fields.first() == Some(&0xa0) {
-        key.params = next(&mut take(&mut fields, 0xa0)?);
-        key.params.as_ref()?;
+        let mut params = take(&mut fields, 0xa0)?;
+        key.params = Some(next(&mut params).filter(|_| params.is_empty())?);
     }
     if !fields.is_empty() {
         key.public = fields;
@@ -125,7 +130,7 @@ fn ec_key(mut fields: &[u8]) -> Option<EcKey<'_>> {
 
 /// The `asymmetricKeyType` of a key on a curve that OpenSSL knows, or whose
 /// parameters are given in full.
-fn ec_type(params: &Value) -> Option<&'static str> {
+pub(crate) fn ec_type(params: &Value) -> Option<&'static str> {
     // The coefficient b of SM2.
     const SM2_B: &[u8] = &[
         0x28, 0xe9, 0xfa, 0x9e, 0x9d, 0x9f, 0x5e, 0x34, 0x4d, 0x5a, 0x9e, 0x4b, 0xcf, 0x65, 0x09,
@@ -180,7 +185,7 @@ fn is_ml_key(length: usize, seed: usize, expanded: usize, public: usize) -> bool
 
 /// The `asymmetricKeyType` of the PKCS#8 key `der`, empty when Node gives it no
 /// name. `None` when it is no key of a type that Node reads.
-fn pkcs8_type(mut der: &[u8]) -> Option<&'static str> {
+pub(crate) fn pkcs8_type(mut der: &[u8]) -> Option<&'static str> {
     let mut info = take(&mut der, SEQUENCE)?;
     take(&mut info, INTEGER).filter(|version| matches!(version, [0 | 1]))?;
     let mut algorithm = take(&mut info, SEQUENCE)?;
@@ -271,7 +276,12 @@ pub(super) fn unsupported_private_key(pem: &str) -> Option<Zeroizing<String>> {
             number()?;
             let params = [number()?, number()?, number()?].map(|value| value.encoded);
             number()?;
-            pkcs8(DSA, &encode(SEQUENCE, &params), number()?.encoded)
+            let secret = number()?.encoded;
+            // The numbers of another kind of key are more.
+            if !fields.is_empty() {
+                return None;
+            }
+            pkcs8(DSA, &encode(SEQUENCE, &params), secret)
         }
         _ => return None,
     };
@@ -281,18 +291,22 @@ pub(super) fn unsupported_private_key(pem: &str) -> Option<Zeroizing<String>> {
 }
 
 const RSA_ENCRYPTION: &[u8] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
+const TRUSTED_CERTIFICATE: &str = "TRUSTED CERTIFICATE";
 const PUBLIC_LABELS: [&str; 5] = [
     "PUBLIC KEY",
     "RSA PUBLIC KEY",
     "CERTIFICATE",
     "X509 CERTIFICATE",
-    "TRUSTED CERTIFICATE",
+    TRUSTED_CERTIFICATE,
 ];
 
 /// The first public key of `text`, or else the key of its first certificate, as
 /// SPKI PEM. OpenSSL reads a block between other blocks and text; the parsers
 /// want one clean block.
 pub(super) fn public_key_block(text: &str) -> Option<String> {
+    if damaged_block(text, "PUBLIC KEY").is_some() {
+        return None;
+    }
     let der = PUBLIC_LABELS.iter().find_map(|label| {
         let der = pem_block(text, label)?;
         let content = only(&der, SEQUENCE);
@@ -333,15 +347,59 @@ fn certificate_spki(mut der: &[u8]) -> Option<&[u8]> {
         .map(|value| value.encoded)
 }
 
+/// What OpenSSL says of the first block of `text` with this `label`, when its
+/// bytes are no structure of an SPKI or a certificate. Both start with a
+/// SEQUENCE in a SEQUENCE.
+fn damaged_block(text: &str, label: &str) -> Option<KeyRefusal> {
+    const WRONG_TAG: KeyRefusal = (
+        "error:068000A8:asn1 encoding routines::wrong tag",
+        "ERR_OSSL_ASN1_WRONG_TAG",
+    );
+    const FIELD_MISSING: KeyRefusal = (
+        "error:06800079:asn1 encoding routines::field missing",
+        "ERR_OSSL_ASN1_FIELD_MISSING",
+    );
+    const TOO_LONG: KeyRefusal = (
+        "error:0680009B:asn1 encoding routines::too long",
+        "ERR_OSSL_ASN1_TOO_LONG",
+    );
+    const HEADER_TOO_LONG: KeyRefusal = (
+        "error:0680007B:asn1 encoding routines::header too long",
+        "ERR_OSSL_ASN1_HEADER_TOO_LONG",
+    );
+    let der = pem_block(text, label)?;
+    let header = match der.get(1) {
+        Some(&length) if length > 0x80 => 2 + usize::from(length & 0x7f),
+        _ => 2,
+    };
+    if der.len() < header {
+        return Some(HEADER_TOO_LONG);
+    }
+    if der[0] != SEQUENCE {
+        return Some(WRONG_TAG);
+    }
+    let Some(Value { mut content, .. }) = next(&mut der.as_slice()) else {
+        return Some(TOO_LONG);
+    };
+    match next(&mut content) {
+        None if content.is_empty() => Some(FIELD_MISSING),
+        Some(first) if first.tag == SEQUENCE && first.content.is_empty() => Some(FIELD_MISSING),
+        Some(first) if first.tag != SEQUENCE => Some(WRONG_TAG),
+        _ => None,
+    }
+}
+
 /// Whether `text` has the first line of a public key or a certificate,
-/// readable or not.
+/// readable or not. OpenSSL passes over a trusted certificate that it cannot
+/// read.
 pub(super) fn names_public_key(text: &str) -> bool {
     text.match_indices("-----BEGIN ").any(|(at, begin)| {
         let label = &text[at + begin.len()..];
         PUBLIC_LABELS.iter().any(|name| {
-            label
-                .strip_prefix(name)
-                .is_some_and(|rest| rest.starts_with("-----"))
+            *name != TRUSTED_CERTIFICATE
+                && label
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with("-----"))
         })
     })
 }
@@ -384,6 +442,14 @@ pub(crate) fn unsupported_key_type(pem: &str) -> Option<&'static str> {
         _ => pkcs8_type(&der),
     };
     name.filter(|name| !name.is_empty())
+}
+
+/// Why no public key could be read from `pem`.
+pub(super) fn public_key_refusal(pem: &str) -> KeyRefusal {
+    ["PUBLIC KEY", "CERTIFICATE", "X509 CERTIFICATE"]
+        .iter()
+        .find_map(|label| damaged_block(pem, label))
+        .unwrap_or_else(|| key_refusal(pem))
 }
 
 /// Why no key could be read from `pem`.

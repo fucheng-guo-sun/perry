@@ -37,6 +37,15 @@ impl Target {
             Self::Session(_) => self.socket().is_some(),
         }
     }
+    /// What the socket has not taken yet.
+    pub(super) fn queued_bytes(self) -> usize {
+        match self {
+            Self::Client(id) => tl::queued_bytes(id),
+            Self::Session(_) => self
+                .socket()
+                .map_or(0, |socket| net::queued_bytes(socket.value())),
+        }
+    }
     pub(super) fn cancel_timer(self) {
         match self {
             Self::Client(id) => {
@@ -71,11 +80,42 @@ impl Target {
             }
         }
     }
+    /// Destroy the socket with the error of its session, which a program that
+    /// does not listen for it hears from the session alone. A session that ends
+    /// its socket closes after it, and one whose socket failed (`broken`)
+    /// before it.
+    pub(super) fn fail(self, broken: bool) {
+        let Some(socket) = self.socket() else {
+            return self.destroy();
+        };
+        let Self::Session(session) = self else { return };
+        if !broken {
+            super::native_server::close_after_socket(session, &socket);
+        }
+        if crate::server::http2_server::error_of_session(session).is_none() {
+            return net::destroy(socket.value());
+        }
+        let quiet = perry_ffi::alloc_closure(
+            perry_ffi::js_function_info!(heard, 0; with_flags(perry_ffi::FN_BUILTIN)),
+            0,
+        );
+        let quiet = f64::from_bits(perry_ffi::JsValue::from_object_ptr(quiet as *mut u8).bits());
+        net::once(socket.value(), "error", quiet);
+        // Read again: `once` can collect.
+        match crate::server::http2_server::error_of_session(session) {
+            Some(error) => net::destroy_with(socket.value(), error),
+            None => net::destroy(socket.value()),
+        }
+    }
     pub(super) fn shutdown(self) {
         if let Some(socket) = self.socket()
             && net::shutdown(socket.value(), 0).is_err()
         {
-            net::destroy(socket.value());
+            self.fail(false);
         }
     }
+}
+
+unsafe extern "C" fn heard(_: *const perry_ffi::RawClosureHeader, _: perry_ffi::JsThis) -> f64 {
+    f64::from_bits(perry_ffi::JsValue::UNDEFINED.bits())
 }

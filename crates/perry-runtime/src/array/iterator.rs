@@ -328,8 +328,7 @@ extern "C" fn async_from_sync_rejected_value(
 }
 
 fn async_from_sync_continue(iter: f64, step_result: f64, close_on_rejection: bool) -> f64 {
-    let ptr = crate::value::js_nanbox_get_pointer(step_result);
-    if ptr == 0 {
+    if !crate::builtins::arithmetic::js_value_is_object(step_result) {
         iter_bt_dump("async_from_sync_continue", step_result);
         return async_from_sync_rejected(b"Iterator result is not an object");
     }
@@ -1389,10 +1388,6 @@ pub(crate) fn is_builtin_iterator_class_id(raw_ptr: usize) -> bool {
 }
 
 fn is_object_like_value(value: f64) -> bool {
-    let bits = value.to_bits();
-    if bits != 0 && bits <= 0x0000_FFFF_FFFF_FFFF {
-        return bits > 0x10000 && crate::closure::is_closure_ptr(bits as usize);
-    }
     crate::builtins::arithmetic::js_value_is_object(value)
 }
 

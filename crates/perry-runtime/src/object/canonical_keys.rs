@@ -1031,10 +1031,11 @@ impl Appended {
             Appended::Slot(value) if value.is_string() => value.as_string_ptr(),
             _ => return,
         };
-        if !key.is_null() && crate::arena::pointer_in_nursery(key as usize) {
-            let header = crate::gc::header_from_trusted_user_ptr(key.cast()).cast_mut();
-            (*header).gc_flags |= crate::gc::GC_FLAG_TENURED;
-        }
+        // No request. Nothing is evacuated, so there is
+        // no "first evacuation" to tenure at, and `GC_FLAG_TENURED` on a
+        // page-heap cell means exactly "old" (the store gate and the verifier
+        // read it so). The key ages in place like every other cell.
+        let _ = key;
     }
 
     /// The same slot, spelled with its text's ATOM when one exists — the one
@@ -1131,10 +1132,18 @@ use perry_abi::facts::{edge_entry, edge_hash_with_entry};
 /// its node. Outside a cycle this is one predictable branch.
 #[inline(always)]
 fn weak_hit(addr: usize, len: u32, node: u32) -> CanonicalKeys {
-    if !crate::gc::incremental_mark_barrier_globally_idle() {
+    weak_list_read(addr);
+    CanonicalKeys::new(addr as *mut ArrayHeader, len, node)
+}
+
+/// A key list leaves a table that holds it weakly (the trie, the class memo).
+/// Between the young collections of a full marking cycle no collection's
+/// barrier is up, so the log's byte is asked too.
+#[inline(always)]
+pub(crate) fn weak_list_read(addr: usize) {
+    if !crate::gc::incremental_mark_barrier_globally_idle() || crate::gc::satb_marking() {
         shade_weak_hit(addr);
     }
-    CanonicalKeys::new(addr as *mut ArrayHeader, len, node)
 }
 
 /// [`weak_hit`]'s barrier once a cycle may be marking. An image list is not
@@ -1281,17 +1290,19 @@ unsafe fn probe(
 #[inline(always)]
 pub(crate) unsafe fn probe_born_layout(
     _proof: &SharedLayout,
-    entries: &[(&str, f64)],
+    entries: &[(impl crate::object::key_attrs::BirthKey, f64)],
     attrs: &[u8],
 ) -> Option<CanonicalKeys> {
-    if entries.is_empty() || entries.iter().any(|(key, _)| !key.is_ascii()) {
+    let known =
+        |key: &[u8]| key.is_ascii() || key.first() == Some(&crate::buffer::store::ENGINE_KEY_LEAD);
+    if entries.is_empty() || !entries.iter().all(|(key, _)| known(key.as_ref())) {
         return None;
     }
     debug_assert!(crate::gc::gc_is_suppressed());
     with_table_or(None, |t| {
         let mut parent = ROOT_NODE;
         for (i, (key, _)) in entries.iter().enumerate() {
-            let bytes = key.as_bytes();
+            let bytes = key.as_ref();
             let entry = attrs.get(i).copied().unwrap_or(0) as u64;
             let h = crate::object::key_bytes_hash(bytes.as_ptr(), bytes.len());
             let h = edge_hash_with_entry(h, entry);
@@ -2191,7 +2202,7 @@ pub(crate) use stats::{
     node_publishes_for_test, published_lists_for_test, reset_for_test, sizes_for_test,
 };
 pub(crate) use views::{
-    for_each_list_shapes, node_publishes, note_latched_away, published_node_of,
+    for_each_list_shapes, node_publishes, note_latched_away, published_node_of, with_backing_index,
     with_backing_shapes, with_list_shapes,
 };
 

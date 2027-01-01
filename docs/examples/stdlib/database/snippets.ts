@@ -2,9 +2,6 @@
 //   docs/src/stdlib/database.md
 // docs: docs/src/stdlib/database.md
 // platforms: macos, linux
-// Windows excluded: this complete-file example uses try/catch, which the
-// default Windows RS4GC pipeline intentionally refuses until WinEH funclet
-// statepoints are supported (#7354).
 // run: false
 
 // Each ANCHOR block below is the exact code that the database docs page
@@ -57,10 +54,10 @@ async function postgresExample(): Promise<void> {
 // ANCHOR_END: postgres
 
 // ANCHOR: sqlite
-import Database from "better-sqlite3"
+import { DatabaseSync } from "node:sqlite"
 
 function sqliteExample(): void {
-    const db = new Database("mydb.sqlite")
+    const db = new DatabaseSync("mydb.sqlite")
 
     db.exec(`
       CREATE TABLE IF NOT EXISTS users (

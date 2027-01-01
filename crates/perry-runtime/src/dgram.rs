@@ -57,11 +57,11 @@ pub(crate) use listeners::{
 // Networking helpers + `dgram_emit_message` (the latter is called from
 // `crate::dgram_reactor`).
 pub(crate) use net::{
-    bind_socket, build_address_info, build_rinfo, complete_send, deterministic, dgram_emit_message,
-    emit_error_deferred, emit_socket_error, ensure_bound, finish_send, live_udp,
-    lookup_bound_socket, make_buffer, message_bytes, parse_multicast_v4, parse_multicast_v6,
-    reactor_id, real_bind, real_send_bytes, ref_impl, remove_bound_socket, socket_error_value,
-    with_udp,
+    SendTarget, bind_socket, build_address_info, build_rinfo, complete_send, deterministic,
+    dgram_emit_message, emit_error_deferred, emit_socket_error, ensure_bound, finish_send,
+    live_udp, lookup_bound_socket, make_buffer, message_bytes, parse_multicast_v4,
+    parse_multicast_v6, reactor_id, real_bind, real_send_bytes, ref_impl, remove_bound_socket,
+    socket_error_value, with_udp,
 };
 
 // Socket operation implementations (used by thunks + FFI siblings).
@@ -434,7 +434,9 @@ pub(crate) fn string_to_rust(value: f64) -> Option<String> {
     unsafe {
         let len = (*ptr).byte_len as usize;
         let data = (ptr as *const u8).add(std::mem::size_of::<crate::StringHeader>());
-        Some(String::from_utf8_lossy(std::slice::from_raw_parts(data, len)).to_string())
+        Some(crate::string::to_owned_utf8(std::slice::from_raw_parts(
+            data, len,
+        )))
     }
 }
 
@@ -449,22 +451,22 @@ pub(crate) fn is_callable_value(value: f64) -> bool {
     !crate::closure::extract_closure_ptr(value).is_null()
 }
 
-pub(crate) fn collect_args(args: *const ArrayHeader) -> Vec<f64> {
+pub(crate) fn collect_args(args: *const ArrayHeader) -> crate::gc::HeldValues {
     if args.is_null() {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     }
     let len = crate::array::js_array_length(args);
-    let mut out = Vec::with_capacity(len as usize);
+    let mut out = crate::gc::HeldValues::with_capacity(len as usize);
     for i in 0..len {
         out.push(crate::array::js_array_get_f64(args, i));
     }
     out
 }
 
-pub(crate) fn collect_rest_args(rest: f64) -> Vec<f64> {
+pub(crate) fn collect_rest_args(rest: f64) -> crate::gc::HeldValues {
     let raw = raw_ptr_from_value(rest);
     if raw < 0x10000 {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     }
     collect_args(raw as *const ArrayHeader)
 }

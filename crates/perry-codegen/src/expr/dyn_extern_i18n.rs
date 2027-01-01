@@ -143,7 +143,7 @@ fn import_names(
     } else {
         let spec = spec(ctx);
         let blk = ctx.block();
-        let spec = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &spec)]);
+        let spec = super::helpers::unbox_str_handle_or_null(blk, &spec);
         let key = blk.load(DOUBLE, &key_global);
         let key = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &key)]);
         blk.call(I32, "js_string_equals", &[(I64, &spec), (I64, &key)])
@@ -197,9 +197,7 @@ fn lower_dynamic_require(ctx: &mut FnCtx<'_>, paths: &[String], arg: &Expr) -> R
     // every loop iteration.
     let result_slot = ctx.func.alloca_entry(DOUBLE);
     let join_block_idx = ctx.new_block("dynamic_require_join");
-    let path_handle =
-        ctx.block()
-            .call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &spec_val)]);
+    let path_handle = super::helpers::unbox_str_handle_or_null(ctx.block(), &spec_val);
 
     let resolved: Vec<(String, String)> = paths
         .iter()
@@ -212,15 +210,14 @@ fn lower_dynamic_require(ctx: &mut FnCtx<'_>, paths: &[String], arg: &Expr) -> R
         .collect();
 
     for (i, (path_str, target_prefix)) in resolved.iter().enumerate() {
-        let key_idx = ctx
-            .strings
-            .intern(&perry_hir::source_remap::baked_path(path_str));
+        let baked = perry_hir::source_remap::baked_path(path_str);
+        let key_idx = ctx.strings.intern(&baked);
         let key_entry = ctx.strings.entry(key_idx);
         let key_handle_global = format!("@{}", key_entry.handle_global);
 
         let blk = ctx.block();
         let mut key_box = blk.load(DOUBLE, &key_handle_global);
-        if perry_hir::source_remap::is_install_relative(path_str) {
+        if perry_hir::source_remap::is_install_relative(&baked) {
             key_box = blk.call(DOUBLE, "js_install_path_literal", &[(DOUBLE, &key_box)]);
         }
         let key_handle = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &key_box)]);
@@ -887,6 +884,22 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "js_create_native_module_namespace",
                             &[(PTR, &mod_label), (I64, &mod_len.to_string())],
                         )
+                    } else if *deferred && ctx.program_has_tla {
+                        // The record's accessor can collect, so the namespace
+                        // is read after it.
+                        let accessor = format!("{target_prefix}__async_record");
+                        let record = ctx.block().call(I64, &accessor, &[]);
+                        let ns = deferred_namespace_value_for_prefix(ctx, target_prefix);
+                        let blk = ctx.block();
+                        let promise = blk.call(
+                            DOUBLE,
+                            "js_async_module_import_defer",
+                            &[(I64, &record), (DOUBLE, &ns)],
+                        );
+                        blk.store(DOUBLE, &promise, &result_slot);
+                        blk.br(&join_label);
+                        ctx.current_block = next_label;
+                        continue;
                     } else if *deferred {
                         deferred_namespace_value_for_prefix(ctx, target_prefix)
                     } else if ctx.program_has_tla {

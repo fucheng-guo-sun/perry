@@ -2,7 +2,7 @@
 
 How a compiled program runs a prebuilt `.node` addon: handles, finalizers, threads, loading and
 shipping. Read this before you change `crates/perry-runtime/src/node_api_host/`. How a user turns it
-on is in [Native addons](../packages/porting.md#native-addons).
+on is in [Native addons](../packages/native-addons.md).
 
 The host implements the stable functions of Node-API up to version 10, without Node.js or another
 JavaScript engine. It is linked only into a program that has an approved addon:
@@ -16,7 +16,7 @@ An addon never sees a heap address. A `napi_value` is a slot number and a genera
 one pointer word.
 
 - The slots form a stack. Opening a scope records its height, and closing it goes back there. The
-  live part is a set of GC roots, so a moving collection rewrites the slots.
+  live part is a set of GC roots, so every collection reads the current value of each slot.
 - Every write takes a new generation. A handle that is used after its scope closed gives
   `napi_invalid_arg` and never another value.
 - The initializer and every callback run in a scope of their own.
@@ -29,7 +29,7 @@ There is one environment for each JavaScript thread. Two threads share neither a
 value.
 
 **References.** With a count above zero, `napi_ref` roots its value. At zero, an object or symbol is
-held weakly: a collection rewrites the reference when the target moves and clears it when the target
+held weakly: a collection clears the reference when the target
 dies, and `napi_get_reference_value` then returns a null pointer. Other values stay strong at zero,
 as in Node.js.
 
@@ -107,6 +107,11 @@ touches no JavaScript state.
 
 `crates/perry-runtime-manifest/src/node_api_host_symbols.txt` lists the exported functions. The
 linker's export list comes from the same file: only an addon build exports them, by name.
+
+A program contains only the functions that its addons import. An addon that can reach any JavaScript
+value, or that looks symbols up at run time with `dlsym`, gets all of them. Nearly every Windows library
+imports `GetProcAddress`, so there Perry counts the names that it finds in the text of the addon instead.
+The other names lead to a function that ends the program with a message.
 
 ## Loading an addon
 

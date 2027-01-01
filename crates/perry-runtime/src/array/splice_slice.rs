@@ -145,7 +145,7 @@ pub extern "C" fn js_array_splice(
         // inside it, so root every value before species creation can allocate
         // or invoke user code.
         let item_handles = if items.is_null() {
-            Vec::new()
+            crate::gc::RootedSlice::new()
         } else {
             scope.root_nanbox_f64_slice(std::slice::from_raw_parts(items, items_count as usize))
         };
@@ -493,7 +493,7 @@ unsafe fn densify_sparse_receiver(
 ) -> (*mut ArrayHeader, Vec<f64>) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let item_handles = if items.is_null() || items_count == 0 {
-        Vec::new()
+        crate::gc::RootedSlice::new()
     } else {
         scope.root_nanbox_f64_slice(std::slice::from_raw_parts(items, items_count as usize))
     };
@@ -566,7 +566,9 @@ pub extern "C" fn js_array_splice_values(
     let scope = crate::gc::RuntimeHandleScope::new();
     let receiver = scope.root_nanbox_f64(recv);
     let receiver_word = || receiver.get_nanbox_f64().to_bits() as usize as *mut ArrayHeader;
-    let operands = scope.root_args(&[start, delete_count]);
+    let operands_buf = [start, delete_count];
+    let operands = scope.root_args(&operands_buf);
+    let _buffer = unsafe { scope.hold_buffer(items, items_count as usize) };
     let items = unsafe { scope.root_args_raw(items, items_count as usize) };
     // 23.1.3.31 step 2: an Array's length is read before an object operand's
     // `valueOf` can change it. Resolving a lazy array can collect: the receiver
@@ -709,6 +711,26 @@ fn operand_is_object(value: f64) -> bool {
     crate::value::JSValue::from_bits(value.to_bits()).is_pointer()
 }
 
+/// `slice` of an `ArrayBuffer`, `SharedArrayBuffer`, `Buffer` or `DataView`: the
+/// receiver's own method, or its TypeError. `None` for any other receiver.
+#[cold]
+#[inline(never)]
+fn byte_cell_slice(addr: usize, start: i32, end: i32) -> Option<*mut ArrayHeader> {
+    if !crate::buffer::is_registered_buffer(addr) {
+        return None;
+    }
+    let end = if end == i32::MAX {
+        f64::from_bits(crate::value::TAG_UNDEFINED)
+    } else {
+        f64::from(end)
+    };
+    let args = [f64::from(start), end];
+    // SAFETY: `addr` is a live byte cell and `args` holds two values.
+    let result =
+        unsafe { crate::object::dispatch_buffer_method(addr, "slice", args.as_ptr(), args.len()) };
+    Some(crate::array::dispatch_result_as_array(result))
+}
+
 /// Slice an array, returning a new array with elements from start to end (exclusive).
 /// Handles negative indices (from end of array).
 /// If end is i32::MAX, slices to end of array.
@@ -718,6 +740,11 @@ pub extern "C" fn js_array_slice(
     start: i32,
     end: i32,
 ) -> *mut ArrayHeader {
+    if let Some(addr) = super::header::non_array_receiver_addr(arr)
+        && let Some(result) = byte_cell_slice(addr, start, end)
+    {
+        return result;
+    }
     let arr = normalize_array_receiver(arr);
     if arr.is_null() {
         return js_array_alloc(0);

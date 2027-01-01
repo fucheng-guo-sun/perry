@@ -66,9 +66,13 @@ pub(crate) use shapes_own_data::{own_data_shape, plain_receiver_miss_is_final};
 
 #[path = "shapes_carrier_notes.rs"]
 mod shapes_carrier_notes;
+#[cfg(test)]
+pub(crate) use shapes_carrier_notes::FUNCTION_ROWS_DROPPED;
 pub(crate) use shapes_carrier_notes::{
-    note_cache_carrier, note_cache_carrier_record, note_external_carrier_of_word,
+    clear_carried_notes_after_abort, closure_shape_record, note_cache_carrier,
+    note_cache_carrier_record, note_closure_stamped, note_external_carrier_of_word,
     note_external_shape_carrier, note_full_trace_carrier, release_external_carrier_of_word,
+    rotate_old_carrier_epoch_after_full_trace,
 };
 
 #[path = "shapes_branded_birth.rs"]
@@ -98,8 +102,14 @@ pub(crate) use shapes_last_key_rollback::{
     note_last_key_parent, publish_object_shape_last_key_rollback,
 };
 pub(crate) use shapes_runtime_base::{payload_slot_of_word, runtime_base_of_word};
+#[path = "shapes_cmark.rs"]
+mod shapes_cmark;
 #[path = "shapes_linked_birth.rs"]
 mod shapes_linked_birth;
+use shapes_cmark::log_stamped_shape_keys_marking;
+pub(crate) use shapes_cmark::{
+    cmark_object_row, cmark_row_fault, cmark_row_word_kind, cmark_row_words, cmark_young_row_due,
+};
 #[path = "shapes_prototype.rs"]
 mod shapes_prototype;
 #[cfg(test)]
@@ -472,21 +482,18 @@ impl ShapeDescriptor {
 pub(crate) struct ShapeRecordRef(std::ptr::NonNull<ShapeRecord>);
 
 impl ShapeRecordRef {
-    /// See [`ShapeRecord::holds_no_minor_edge`] (R-LEAF-NO-SCAN).
+    /// See [`ShapeRecord::lanes_to_read`].
     #[inline(always)]
-    pub(crate) fn holds_no_minor_edge(self, copy_young: bool) -> bool {
+    pub(crate) fn lanes_to_read(self) -> Option<u64> {
         // SAFETY: a live slab record (type docs).
-        unsafe { (*self.0.as_ptr()).holds_no_minor_edge(copy_young) }
+        unsafe { (*self.0.as_ptr()).lanes_to_read() }
     }
 
-    /// Does a minor's shape-table root visit this record's keys word
-    /// (`family_has_root_carrier`'s gate: an old carrier or a cache or
-    /// external owner)?
-    #[cfg(any(test, debug_assertions))]
-    pub(crate) fn keys_rooted_by_minor_table(self) -> bool {
+    /// Did the full trace now running reach a carrier of this record?
+    #[inline(always)]
+    pub(crate) fn carried_in_full_trace(self) -> bool {
         // SAFETY: a live slab record (type docs).
-        let record = unsafe { &*self.0.as_ptr() };
-        record.has(RECORD_FLAG_OLD_CARRIER) || record.cache_carrier()
+        unsafe { (*self.0.as_ptr()).has(RECORD_FLAG_CARRIED_SEEN) }
     }
 
     /// See [`ShapeRecord::proves_no_function_method_keys`].
@@ -887,13 +894,24 @@ impl ShapeRecordRef {
         if slots.is_null() || len < count {
             return None;
         }
-        // SSO is canonical (length and bytes in the bits), so an SSO entry
-        // names the key exactly when its bits are the key's SSO form.
-        let sso = crate::JSValue::try_short_string(key_bytes).map(|value| value.bits());
-        let pos = (0..count).find(|&i| {
-            let bits = (*slots.add(i)).to_bits();
-            bits == key_bits || stored_bits_name(key_bytes, sso, bits)
-        });
+        let pos = if r.logical_key_count >= super::KEYS_INDEX_THRESHOLD {
+            super::keys_lookup::key_list_position(
+                self.keys_view(),
+                r.logical_key_count,
+                key_bits,
+                key_bytes,
+                super::key_bytes_hash(key_bytes.as_ptr(), key_bytes.len()),
+            )
+            .map(|i| i as usize)
+        } else {
+            // SSO is canonical (length and bytes in the bits), so an SSO entry
+            // names the key exactly when its bits are the key's SSO form.
+            let sso = crate::JSValue::try_short_string(key_bytes).map(|value| value.bits());
+            (0..count).find(|&i| {
+                let bits = (*slots.add(i)).to_bits();
+                bits == key_bits || stored_bits_name(key_bytes, sso, bits)
+            })
+        };
         match pos {
             None => Some(None),
             // An accessor key's slot holds its pair, not a value.
@@ -1002,7 +1020,7 @@ mod shapes_ordinary_dir;
 pub(crate) use shapes_ordinary_dir::slot_guess_confirmed;
 pub(crate) use shapes_ordinary_dir::{
     coloured_intrinsic_member, dir_atoms, function_receiver_record_in, ordinary_dir_addr,
-    plain_positional_key_words, publish_agent_atoms, retract_agent_atoms,
+    plain_positional_key_words, plain_positional_keys, publish_agent_atoms, retract_agent_atoms,
 };
 
 /// Byte equality without a libc call for the short keys property names are.
@@ -1123,15 +1141,6 @@ fn note_shape_carrier_candidate(keys: u64) {
         return;
     }
     SHAPE_CARRIER_YOUNG_KEYS.with(|log| log.borrow_mut().note(keys));
-}
-
-/// Re-export of the id-list operation counters' report, so the collector does
-/// not have to name a private sibling module. One `[gc-idlist]` line per
-/// copying minor under `PERRY_GC_DIAG=1`; `elems_moved` is the falsifier for
-/// the swap-remove change.
-#[inline]
-pub(crate) fn id_list_report() {
-    shapes_store::id_list_report();
 }
 
 impl ShapeTableInner {
@@ -3260,14 +3269,6 @@ pub(crate) unsafe fn log_stamped_shape_keys(id: u32) {
     }
 }
 
-#[cold]
-#[inline(never)]
-unsafe fn log_stamped_shape_keys_marking(id: u32) {
-    if let Some(record) = shape_record_of_receiver(id) {
-        crate::gc::satb_pre_store(record.keys_slot());
-    }
-}
-
 /// A raw birth stamp that logs nothing because its record has no keys array:
 /// the site's own keyless predicate decided it, checked here in debug builds.
 #[inline(always)]
@@ -3276,6 +3277,16 @@ pub(crate) fn debug_assert_keyless_stamp(id: u32) {
         shape_record_of_receiver(id).is_none_or(|record| record.keys() == 0),
         "a raw stamp that does not log names a keyed record: {id:#x}"
     );
+}
+
+/// A cell no young collection reads names row `id` from its birth on: it was born old, or
+/// it is a prototype's birth word. The row's old carrier, and while a cycle marks its words
+/// go to the marker, for that cell is never scanned (`pheap::cmark`).
+pub(crate) unsafe fn note_carrier_born_old(id: LayoutWord) {
+    note_old_generation_carrier(shape_record_for_word(id));
+    if !crate::pheap::cmark::sabotaged2(crate::pheap::cmark::S2_OLDUNNOTED) {
+        log_stamped_shape_keys(id.0);
+    }
 }
 
 /// How a stamp publishes the layout word's shadow bit.
@@ -3368,30 +3379,6 @@ pub(crate) fn clear_all_cache_carriers() {
         .for_each_handle(|_, record| {
             // SAFETY: live slab record, single-threaded agent.
             unsafe { (*record).set(RECORD_FLAG_CACHE_CARRIER, false) };
-        });
-}
-
-/// Recompute the old-carrier gate from the trace that just finished.
-///
-/// A FULL trace enumerates every live object, so the notes it accumulated are
-/// exactly the shapes old objects still carry; adopt them and clear both the
-/// old-carrier accumulator and the all-generation carried note. The latter is
-/// consumed by synchronous-full descriptor retirement immediately before this
-/// rotation. Budgeted full cycles clear it without retiring because their
-/// sliced trace is not a complete carrier census.
-pub(crate) fn rotate_old_carrier_epoch_after_full_trace() {
-    crate::state::state()
-        .shapes
-        .slab()
-        .for_each_handle(|_, record| {
-            // SAFETY: live slab record, single-threaded agent.
-            unsafe {
-                let seen = (*record).has(RECORD_FLAG_OLD_CARRIER_SEEN);
-                (*record).set(RECORD_FLAG_OLD_CARRIER, seen);
-                (*record).set(RECORD_FLAG_OLD_CARRIER_SEEN, false);
-                (*record).set(RECORD_FLAG_CARRIED_SEEN, false);
-                (*record).set(RECORD_FLAG_BIRTH_OWNER, false);
-            }
         });
 }
 
@@ -4107,7 +4094,7 @@ pub(crate) unsafe fn try_birth_stamp_preinstalled_shape(
     (*obj).parent_class_id =
         super::layout_desc::carry_shadow((*obj).parent_class_id, runtime_shape_id).0;
     if !crate::arena::pointer_in_nursery(obj as usize) {
-        note_old_generation_carrier(descriptor.record_ref());
+        note_carrier_born_old(runtime_shape_id);
     }
     debug_assert_object_shape_parity(obj);
     store_kind::check_store_facts(obj);
@@ -4458,6 +4445,8 @@ fn retire_owned_shape_siblings(keys: u64, keep: LayoutWord) {
             id != keep
                 && table.slab().get_handle(id).is_some_and(|record| {
                     !record.has(RECORD_FLAG_CACHE_CARRIER | RECORD_FLAG_EXTERNAL_CARRIER)
+                        // The list is a function's bag's: the function still names this row.
+                        && !record.object_kind().is_function_layout()
                 })
         })
         .collect();
@@ -5852,7 +5841,10 @@ unsafe fn index_range(shape: &mut ShapeIndex, keys: *const ArrayHeader, key_coun
 /// `build` gates first-time index construction (callers keep their
 /// historical thresholds: write path ≥ `KEYS_INDEX_THRESHOLD`, read path
 /// ≥ `WIDE_KEY_INDEX_MIN_KEYS`) — but an entry that already exists is
-/// consulted regardless, so a read may reuse the index a write built.
+/// consulted regardless, so a read may reuse the index a write built. It is
+/// asked for OWNED lists only: a delete drops an owned list's index, while a
+/// canonical list's prefix never changes, so its index is built on the first
+/// lookup and stays complete.
 /// A key-index consultation's answer, distinguishing "this COMPLETE index
 /// proves the key absent" from "the index cannot answer".
 pub(crate) enum KeysIndexVerdict {
@@ -5897,16 +5889,8 @@ pub(crate) unsafe fn shape_slot_lookup_verdict(
     let node = shape_keys.node_for(key_count);
     if node != NO_NODE {
         let verdict =
-            crate::object::canonical_keys::with_backing_shapes(keys, key_count, node, |list| {
-                let shape = match &mut list.index {
-                    Some(shape) => shape,
-                    None if !build => return KeysIndexVerdict::Unindexed,
-                    index @ None => index.insert(Box::new(ShapeIndex {
-                        indexed_len: 0,
-                        slots: SlotIndex::new(),
-                    })),
-                };
-                consult_shape_index(shape, keys, key_bytes, key_hash, key_count)
+            crate::object::canonical_keys::with_backing_index(keys, key_count, node, |index| {
+                consult_shape_index(index, keys, key_bytes, key_hash, key_count)
             });
         if let Some(verdict) = verdict {
             return verdict;
@@ -5939,10 +5923,10 @@ pub(crate) unsafe fn shape_slot_lookup_verdict(
                 return KeysIndexVerdict::Unindexed;
             }
             inner.note_young_keys(keys_id as u64);
-            inner.owned_indices.entry(keys_id).or_insert(ShapeIndex {
-                indexed_len: 0,
-                slots: SlotIndex::new(),
-            })
+            inner
+                .owned_indices
+                .entry(keys_id)
+                .or_insert_with(ShapeIndex::new)
         }
     };
     consult_shape_index(shape, keys, key_bytes, key_hash, key_count)
@@ -6378,11 +6362,10 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     let mut inner = table.inner.borrow_mut();
     let carrier_notes = SHAPE_CARRIER_YOUNG_KEYS.with(|log| log.borrow_mut().take_sorted());
     inner.young_keys.extend(carrier_notes);
-    let rewrite_phase = visitor.is_metadata_rewrite_phase();
     // #9754: a minor-scoped pass visits only the young-logged keys addresses;
     // the full walk below retains and updates the writer-maintained log.
     if visitor.young_scope() {
-        scan_shape_table_young(visitor, table, &mut inner, rewrite_phase);
+        scan_shape_table_young(visitor, table, &mut inner);
         return;
     }
     // Writers already name every minor candidate. Keep that log through a
@@ -6400,7 +6383,6 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     }
     let table_len = (inner.owned_families.len() + inner.owned_indices.len()) as u64;
     let mut moved_families: Vec<(u64, u64)> = Vec::new();
-    let mut dead_descriptor_ids: Vec<(LayoutWord, u64)> = Vec::new();
     // The shared slab view is scoped to the probe loop: retirement below
     // takes the slab mutably, and nothing after the loop may still hold it.
     let slab = table.slab();
@@ -6444,13 +6426,6 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
         } else {
             visitor.visit_metadata_usize_slot(&mut addr)
         };
-        // Validate the POST-visit address. A stale shape key can follow the
-        // forwarding record of the non-array tenant that recycled its address;
-        // checking only an unmoved old address misses that case.
-        if rewrite_phase && shape_keys_address_is_recycled(addr) {
-            dead_descriptor_ids.extend(ids.as_slice().iter().map(|&id| (id, indexed)));
-            continue;
-        }
         if moved {
             for &id in ids.as_slice() {
                 if let Some(record) = slab.handle_record_ptr(id) {
@@ -6465,48 +6440,11 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
             moved_families.push((indexed, addr as u64));
         }
     }
-    for (id, indexed) in dead_descriptor_ids {
-        remove_descriptor_indexed_under(&mut inner, id, indexed);
-    }
     scan_list_families_full(visitor, table);
     for (old, new) in moved_families {
         move_shape_family(table, &mut inner, old, new);
         if new != 0 {
             relogged.push(new);
-        }
-    }
-
-    if rewrite_phase && !inner.owned_indices.is_empty() {
-        let moved: Vec<(usize, usize)> = inner
-            .owned_indices
-            .keys()
-            .filter_map(|&keys_id| {
-                let mut addr = keys_id;
-                visitor.visit_metadata_usize_slot(&mut addr);
-                (addr != keys_id).then_some((keys_id, addr))
-            })
-            .collect();
-        for (old, new) in moved {
-            if let Some(shape) = inner.owned_indices.remove(&old) {
-                inner.owned_indices.insert(new, shape);
-                relogged.push(new as u64);
-            }
-        }
-        // Drop indices entries whose keys-array address was recycled: the
-        // forwarding record at the old address points to a DIFFERENT object
-        // (not a keys array), so `visit_metadata_usize_slot` either rekeyed
-        // it to the wrong address (caught above by the type mismatch on the
-        // new address) or returned false because the forwarding walk could
-        // not classify the address. Either way the keys array is dead; remove
-        // the stale entry so property lookups don't resolve the wrong shape.
-        let recycled: Vec<usize> = inner
-            .owned_indices
-            .keys()
-            .filter(|&&keys_id| shape_keys_address_is_recycled(keys_id))
-            .copied()
-            .collect();
-        for old in recycled {
-            inner.owned_indices.remove(&old);
         }
     }
 
@@ -6632,7 +6570,7 @@ fn shape_keys_entry_is_minor_relevant(
         return false;
     }
     let addr = keys as usize;
-    match crate::arena::classify_heap_space(addr) {
+    match crate::gc::young_log::minor_space(addr) {
         crate::arena::HeapSpace::NurseryEden
         | crate::arena::HeapSpace::Survivor0
         | crate::arena::HeapSpace::Survivor1
@@ -6643,7 +6581,7 @@ fn shape_keys_entry_is_minor_relevant(
         // `relog_or_retire_shape_keys` retires its entries. Dropping it while
         // it is still collectible would leave its entries for good once the
         // sweep frees it (#12098).
-        crate::arena::HeapSpace::Unknown => {
+        crate::arena::HeapSpace::Unknown | crate::arena::HeapSpace::Paged => {
             return crate::gc::young_log::addr_is_minor_collectible(addr);
         }
         crate::arena::HeapSpace::Longlived => {}
@@ -6684,7 +6622,6 @@ fn scan_shape_table_young(
     visitor: &mut crate::gc::RuntimeRootVisitor<'_>,
     table: &ShapeTable,
     inner: &mut ShapeTableInner,
-    rewrite_phase: bool,
 ) {
     let table_len = (inner.owned_families.len() + inner.owned_indices.len()) as u64;
     #[cfg(any(debug_assertions, test))]
@@ -6708,7 +6645,7 @@ fn scan_shape_table_young(
                 continue;
             }
             visited += 1;
-            let post = scan_shape_keys_address(visitor, table, inner, rewrite_phase, keys);
+            let post = scan_shape_keys_address(visitor, table, inner, keys);
             relog_or_retire_shape_keys(table, inner, &mut kept, post);
             // The family moves in the MARK pass (a carrier's `visit_usize_slot`
             // copies the keys array) while the slot index is re-keyed only in
@@ -6741,7 +6678,6 @@ fn scan_shape_keys_address(
     visitor: &mut crate::gc::RuntimeRootVisitor<'_>,
     table: &ShapeTable,
     inner: &mut ShapeTableInner,
-    rewrite_phase: bool,
     indexed: u64,
 ) -> u64 {
     if shape_keys_address_left_heap(indexed) {
@@ -6777,39 +6713,20 @@ fn scan_shape_keys_address(
                 } else {
                     visitor.visit_metadata_usize_slot(&mut addr)
                 };
-                if rewrite_phase && shape_keys_address_is_recycled(addr) {
-                    for id in ids {
-                        remove_descriptor_indexed_under(inner, id, indexed);
-                    }
-                } else {
-                    if moved {
-                        for &id in &ids {
-                            if let Some(record) = slab.handle_record_ptr(id) {
-                                // SAFETY: live slab record, single-threaded agent;
-                                // the store is idempotent (see the full walk).
-                                unsafe { (*record).keys = addr as u64 };
-                            }
+                if moved {
+                    for &id in &ids {
+                        if let Some(record) = slab.handle_record_ptr(id) {
+                            // SAFETY: live slab record, single-threaded agent;
+                            // the store is idempotent (see the full walk).
+                            unsafe { (*record).keys = addr as u64 };
                         }
                     }
-                    if addr as u64 != indexed {
-                        move_shape_family(table, inner, indexed, addr as u64);
-                        post = addr as u64;
-                    }
+                }
+                if addr as u64 != indexed {
+                    move_shape_family(table, inner, indexed, addr as u64);
+                    post = addr as u64;
                 }
             }
-        }
-    }
-    if rewrite_phase && inner.owned_indices.contains_key(&(indexed as usize)) {
-        let mut addr = indexed as usize;
-        visitor.visit_metadata_usize_slot(&mut addr);
-        if addr != indexed as usize {
-            if let Some(shape) = inner.owned_indices.remove(&(indexed as usize)) {
-                inner.owned_indices.insert(addr, shape);
-            }
-            post = addr as u64;
-        }
-        if shape_keys_address_is_recycled(addr) {
-            inner.owned_indices.remove(&addr);
         }
     }
     post

@@ -380,6 +380,7 @@ fn lower_module(
     // VR-3a: the facts' record bindings are their fields by
     // value (`value_records`); every lowering below sees the rewritten body.
     let mut opts = opts;
+    entry::ns_populate::defer_classes(&mut opts);
     let records_hir = crate::value_records::rewrite_module(hir, &mut opts.program_facts.elision);
     let hir = records_hir.as_ref().unwrap_or(hir);
     // The driver supplies whole-program ownership in opts. Direct callers
@@ -433,7 +434,7 @@ fn lower_module(
     helpers::set_js_text_section_for_target(&triple);
     // Native roots are the default lowering wherever the runtime can walk the
     // frames, and the shadow stack elsewhere. Same per-module discipline.
-    helpers::set_native_roots_for_target(&triple);
+    helpers::set_scan_target(&triple);
     // CALLLOC1: whether --debug-symbols reads .stack lines from return addresses.
     helpers::set_error_frames_for_target(&triple);
     helpers::set_debug_frames_kept(opts.debug_locations && helpers::error_frames_walked());
@@ -1093,11 +1094,13 @@ fn lower_module(
             &[I64, I64, I64, I64, I64],
         );
         llmod.declare_function(
-            "js_async_module_visit",
+            "js_async_module_request",
             crate::types::VOID,
-            &[I64, I64, I64],
+            &[I64, I64, I32],
         );
         llmod.declare_function("js_async_module_import", DOUBLE, &[I64]);
+        llmod.declare_function("js_async_module_import_defer", DOUBLE, &[I64, DOUBLE]);
+        llmod.declare_function("js_async_module_deferred_evaluate", DOUBLE, &[I64]);
         llmod.declare_function("js_async_module_require", crate::types::VOID, &[I64]);
         llmod.declare_function("js_async_module_entry", crate::types::VOID, &[I64]);
         llmod.declare_function(
@@ -1383,7 +1386,7 @@ fn lower_module(
         // `lower_builtin_new` consults this to gate ambiguously-named
         // built-in arms (Client / Pool / Database /
         // Decimal) on the import source — `import Client from
-        // "better-sqlite3"` should not dispatch through pg's Client arm.
+        // "bun:sqlite"` should not dispatch through pg's Client arm.
         // See issue #602.
         imported_class_sources: {
             let mut map: std::collections::HashMap<String, String> =
@@ -1401,8 +1404,7 @@ fn lower_module(
             }
             map
         },
-        // Preserve the export identity of aliased constructors. The default
-        // SQLite constructor has no named export to recover from its local name.
+        // Preserve the export identity of aliased constructors.
         imported_class_original_names: {
             let mut map = HashMap::new();
             for import in &hir.imports {
@@ -1412,12 +1414,6 @@ fn lower_module(
                             if local != imported =>
                         {
                             map.insert(local.clone(), imported.clone());
-                        }
-                        perry_hir::ImportSpecifier::Default { local }
-                            if import.has_native_value_bindings()
-                                && import.source == "better-sqlite3" =>
-                        {
-                            map.insert(local.clone(), "default".to_string());
                         }
                         _ => {}
                     }
@@ -1436,7 +1432,7 @@ fn lower_module(
         lazy_path_init_modules: opts.lazy_path_init_modules.clone(),
         deferred_module_prefixes: opts.deferred_module_prefixes.clone(),
         module_init_deps: opts.module_init_deps.clone(),
-        module_deferred_init_deps: opts.module_deferred_init_deps.clone(),
+        module_requests: opts.module_requests.clone(),
         module_deferred_readiness: opts.module_deferred_readiness.clone(),
         program_has_tla: opts.program_has_tla,
         program_may_register_loader_hooks: opts.program_may_register_loader_hooks,

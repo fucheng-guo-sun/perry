@@ -45,6 +45,7 @@ NEGATIVES = {
     "without_json": ["global_json", "json_tape"],
     "bun_file_without_json": ["global_json", "json_tape"],
     "without_turnloop_net": ["turnloop_net"],
+    "net_without_tls_server": [],
     "without_turnloop": ["turnloop"],
     "without_bigint": ["bigint"],
     "without_proxy": ["proxy"],
@@ -347,7 +348,8 @@ def compile_witness(args, name, env, extra=""):
     if name == "dyn_eval_without_intl":
         (work / "package.json").write_text(json.dumps({"private": True, "perry": {"dynamicCode": {"exclude": [
             "intl", "temporal", "diagnostics", "ipc", "http2", "node-test"]}}}))
-    compile_env = {**env, "PERRY_KEEP_SYMBOLS": "1"}
+    # A second question about the same program is linked again: the log names its objects.
+    compile_env = {**env, "PERRY_KEEP_SYMBOLS": "1", "PERRY_NO_LINK_CACHE": "1"}
     if extra:
         compile_env["PERRY_EXTRA_LINK_ARGS"] = extra
     result = run([args.perry, "compile", work/"main.ts", "--no-cache",

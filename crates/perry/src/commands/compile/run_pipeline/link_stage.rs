@@ -16,6 +16,7 @@ mod static_seeds;
 pub(crate) use static_seeds::AtomCensuses;
 mod staticlib;
 mod symbol_stubs;
+pub(crate) use symbol_stubs::KeptSymbols;
 #[cfg(feature = "target-wasi")]
 mod wasi;
 
@@ -60,7 +61,6 @@ pub(super) struct LinkInputs {
     pub(super) reach_report: Option<super::super::reach_report::Session>,
     pub(super) cteval: Option<super::super::cteval::Session>,
     pub(super) source_need: Option<super::super::source_need::Session>,
-    pub(super) statepoint_report_format: Option<StatepointReportFormat>,
     pub(super) target: Option<String>,
     pub(super) typed_feedback: Option<perry_codegen::typed_feedback_profile::Session>,
     pub(super) use_color: bool,
@@ -139,7 +139,6 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
         reach_report,
         cteval,
         source_need,
-        statepoint_report_format,
         target,
         typed_feedback,
         use_color,
@@ -197,7 +196,6 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
         &explain_lowering,
         format,
         opt_report_format,
-        statepoint_report_format,
         &typed_feedback,
         &ctx,
     )?;
@@ -542,6 +540,19 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
     } else {
         stdlib_lib_resolved.clone()
     };
+    if let Some(stdlib) = &stdlib_lib {
+        ensure_runtime_library_compatible(stdlib)?;
+    }
+    // Where the UI library brings the runtime, that copy links instead.
+    if super::super::link::ui_lib_provides_runtime(ctx.needs_ui, target.as_deref()) {
+        let ui_lib = match &geisterhand_libs {
+            Some(libs) => Some(libs.ui.clone()),
+            None => find_ui_library(target.as_deref()),
+        };
+        if let Some(ui_lib) = &ui_lib {
+            super::super::runtime_compat::ensure_ui_library_compatible(ui_lib)?;
+        }
+    }
 
     // Issue #76 — locate the wasmi-based host library when WebAssembly runtime
     // support is requested. Absence is
@@ -575,6 +586,7 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
         report.check()?;
     }
 
+    let kept_symbols = kept_symbol_table(&ctx, target.as_deref(), is_dylib);
     let program_link = LinkInvocation {
         args_input: &args.input,
         ctx: &ctx,
@@ -591,6 +603,8 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
         exe_path: &exe_path,
         format,
         debug_symbols: args.debug_symbols,
+        kept_symbols,
+        symbols_are_read: true,
         verbose,
         lazy_import_candidates: &lazy_import_candidates,
     };
@@ -613,11 +627,17 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
         None => (runtime_lib.clone(), stdlib_lib.clone()),
     };
     let first_link = std::time::Instant::now();
+    let symbols_are_read = reach_report.is_some()
+        || source_need.is_some()
+        || image_prep.is_some()
+        || cteval.is_some()
+        || super::super::post_link::symbols_are_read();
     let link_cache_status = build_and_run_link(LinkInvocation {
         obj_paths: &image_objs,
         obj_fingerprints: &image_fps,
         runtime_lib: &first_runtime_lib,
         stdlib_lib: &first_stdlib_lib,
+        symbols_are_read,
         ..program_link
     })?;
     drop(cteval_wrap);
@@ -680,7 +700,8 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
     // Finish editing the executable before copying/sealing an app bundle.
     // The link-cache fingerprint is written below, after bundle signing.
     if link_cache_status.stats().linked {
-        strip_final_binary(&ctx, &exe_path, target.as_deref(), is_dylib)?;
+        let stripped = link_cache_status.stripped;
+        strip_final_binary(&exe_path, target.as_deref(), kept_symbols, stripped)?;
     }
 
     let (result_bundle_id, result_app_dir) = bundle::finish(
@@ -712,7 +733,8 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
 
     if link_cache_status.stats().linked {
         link_cache_status.check_relinked(&exe_path)?;
-        write_link_cache_manifest(&link_cache_status, &exe_path);
+        let session = ctx.pass_results.as_deref().map(|kept| &kept.link);
+        keep_link(&link_cache_status, &exe_path, session);
     }
 
     let mut build_cache_runtime_inputs = Vec::new();
@@ -763,11 +785,7 @@ pub(super) fn finish(inputs: LinkInputs) -> Result<CompileResult> {
             compiled_features: &compiled_features,
             object_fingerprints: &build_cache_object_fingerprints,
             runtime_inputs: &build_cache_runtime_inputs,
-            keeps_debug_data: super::super::post_link::keeps_debug_data(
-                &ctx,
-                target.as_deref(),
-                is_dylib,
-            ),
+            keeps_debug_data: kept_symbols.keeps_debug_data(target.as_deref()),
             failed_modules: failed_modules.len(),
         },
     );

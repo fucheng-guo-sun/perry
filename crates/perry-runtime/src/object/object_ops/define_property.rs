@@ -161,10 +161,8 @@ pub extern "C" fn js_object_define_property(obj: f64, key: f64, bag: f64) -> f64
             throw_object_type_error(b"Object.defineProperty called on non-object");
         }
         let scope = crate::gc::RuntimeHandleScope::new();
-        // This entry also admits legacy module raw object operands. Normalize
-        // before any collecting key conversion, then keep JSValue roots only.
-        let receiver = scope.root_nanbox_f64(normalize_descriptor_operand(obj));
-        let bag = scope.root_nanbox_f64(normalize_descriptor_operand(bag));
+        let receiver = scope.root_nanbox_f64(obj);
+        let bag = scope.root_nanbox_f64(bag);
         // A string key is already its own property key; only other values
         // run the (possibly user-observable, collecting) ToPropertyKey.
         let key = scope.root_nanbox_f64(if super::super::property_key_coercion_is_inert(key) {
@@ -181,6 +179,11 @@ pub extern "C" fn js_object_define_property(obj: f64, key: f64, bag: f64) -> f64
         }
         f64::from_bits(receiver.get_nanbox_u64())
     }
+}
+
+fn is_string_key_of_namespace(receiver: f64, key: f64) -> bool {
+    super::super::is_es_module_namespace(receiver)
+        && unsafe { crate::symbol::js_is_symbol(key) } == 0
 }
 
 /// Object's rejection is thrown only after all temporary formatting buffers
@@ -205,13 +208,17 @@ pub(crate) unsafe fn throw_definition_rejected(
         key.get_nanbox_f64(),
     ));
     let no_extend = current.get_nanbox_u64() == crate::value::TAG_UNDEFINED
+        && !is_string_key_of_namespace(
+            f64::from_bits(receiver.get_nanbox_u64()),
+            key.get_nanbox_f64(),
+        )
         && crate::value::js_is_truthy(js_object_is_extensible(f64::from_bits(
             receiver.get_nanbox_u64(),
         ))) == 0;
     let name = describe_value_for_type_error(key.get_nanbox_f64());
     let is_view = crate::typedarray_props::typed_array_addr_from_value(obj);
     let message = if is_view.is_some_and(|owner| {
-        crate::typedarray_props::typed_array_canonical_index_validity(owner, &name).is_some()
+        crate::typedarray_props::typed_array_canonical_index_validity(owner, &name) == Some(false)
     }) {
         "Invalid typed array index".to_string()
     } else if no_extend {
@@ -257,6 +264,9 @@ pub(crate) unsafe fn define_own_property_decoded(
         },
     ) {
         return result;
+    }
+    if let Some(defined) = super::super::named_setter::try_define(receiver, key, descriptor) {
+        return defined;
     }
     define_own_property_decoded_ordinary(scope, receiver, key, descriptor)
 }
@@ -336,6 +346,11 @@ unsafe fn define_own_property_decoded_ordinary(
     if super::super::define_own_data::define_fresh_own_from_shape(scope, receiver, key, descriptor)
     {
         return true;
+    }
+    if is_string_key_of_namespace(receiver.get_nanbox_f64(), key.get_nanbox_f64()) {
+        return super::super::namespace_create::define_namespace_property(
+            scope, receiver, key, descriptor,
+        );
     }
     super::super::reflect_support::reflect_define_property_decoded(scope, receiver, key, descriptor)
 }

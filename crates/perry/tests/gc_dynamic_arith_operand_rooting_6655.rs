@@ -16,14 +16,15 @@
 //! `a` when it is a BigInt pointer and the *second* operand is the allocating
 //! one — hence every operator below is exercised in BOTH operand orders.
 //!
-//! The programs run with `PERRY_GC_FORCE_EVACUATE=1` (stress-copies every
-//! marked non-pinned nursery object, so a stale pointer becomes a deterministic
-//! wrong answer / crash instead of a rare one) and `PERRY_GC_VERIFY_EVACUATION=1`
-//! (panics if any mutable live slot still points at a forwarded object).
+//! The programs run under GC stress (`support/gc_stress.rs`): an operand the
+//! collector does not find is freed and poisoned at the next birth.
 //!
 //! Coverage: `js_dynamic_{mul,sub,div,mod,pow,shr,shl,bitand,bitor,bitxor,ushr}`,
 //! `js_numeric_step`, `abstract_relational` behind `js_rel_{lt,gt,le,ge}`, and
 //! `js_string_concat_value` / `js_value_concat_string`.
+
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -70,8 +71,7 @@ fn compile_and_run_forced_evacuation(dir: &std::path::Path, source: &str) -> Str
 
     let run = Command::new(&output)
         .current_dir(dir)
-        .env("PERRY_GC_FORCE_EVACUATE", "1")
-        .env("PERRY_GC_VERIFY_EVACUATION", "1")
+        .envs(gc_stress::ENV)
         .output()
         .expect("run compiled binary");
     assert!(
@@ -81,6 +81,7 @@ fn compile_and_run_forced_evacuation(dir: &std::path::Path, source: &str) -> Str
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+    gc_stress::assert_ran(&String::from_utf8_lossy(&run.stderr), "forced evacuation");
     String::from_utf8_lossy(&run.stdout).into_owned()
 }
 

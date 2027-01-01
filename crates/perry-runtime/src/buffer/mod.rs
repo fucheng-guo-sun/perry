@@ -38,9 +38,13 @@ pub(crate) mod header;
 #[cfg(test)]
 mod header_brand_tests;
 mod iter;
+mod member_direct;
 mod mutate;
+pub(crate) use member_direct::js_buffer_view_direct;
+pub(crate) mod named_key;
 mod numeric;
 mod numeric_direct;
+pub(crate) use numeric_direct::js_buffer_numeric_plain;
 mod numeric_offset;
 mod numeric_read;
 mod numeric_write;
@@ -72,7 +76,6 @@ pub(crate) use view::resolve_data_ptr as resolve_span_data_ptr;
 // ---- Re-exports: types & constants ----
 #[cfg(test)]
 pub(crate) use header::buffer_alloc_foreign;
-pub(crate) use header::buffer_payload_size;
 pub use header::{BUFFER_TYPE_ID, BufferHeader, NODE_BUFFER_CLASS_ID, SMALL_BUF_THRESHOLD};
 
 // ---- Re-exports: allocation / registry helpers ----

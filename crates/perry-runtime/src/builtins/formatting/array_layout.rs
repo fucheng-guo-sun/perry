@@ -12,6 +12,8 @@
 
 use super::colors::{styled, uncoloured};
 use super::settings::is_too_wide;
+use crate::object_value_doors::object_door;
+use std::borrow::Cow;
 
 /// node `inspectDefaultOptions.breakLength`.
 pub(crate) const BREAK_LENGTH: f64 = 80.0;
@@ -345,11 +347,64 @@ fn quote_inspect(bytes: &[u8], codes: impl Iterator<Item = u32>) -> String {
 /// a string longer than 16 that does not fit the line is printed as one
 /// quoted piece per source line, joined with ` +`.
 pub(crate) fn inspect_wtf8_value(bytes: &[u8], depth: usize) -> String {
-    inspect_wtf8_pieces(bytes, depth, super::settings::break_length())
-        .into_iter()
-        .map(|piece| styled(piece, "string"))
-        .collect::<Vec<_>>()
-        .join(STRING_PIECE_SEPARATOR)
+    inspect_wtf8_with(bytes, depth, super::settings::break_length(), |piece| {
+        styled(piece, "string")
+    })
+}
+
+/// [`inspect_wtf8_value`] with the settings of its caller.
+pub(super) fn inspect_wtf8_with(
+    bytes: &[u8],
+    depth: usize,
+    break_length: f64,
+    style: impl Fn(String) -> String,
+) -> String {
+    let (bytes, more) = shown_text(bytes);
+    let pieces = inspect_wtf8_pieces(&bytes, depth, break_length);
+    let styled: Vec<String> = pieces.into_iter().map(style).collect();
+    styled.join(STRING_PIECE_SEPARATOR) + &more
+}
+
+/// `util.inspect(text)`.
+pub(crate) fn inspect_text(bytes: &[u8]) -> String {
+    // The defaults are an object of the program: without objects nothing made it.
+    let _defaults = object_door!(
+        BEGIN_DEFAULT_LENGTHS,
+        super::settings::begin_default_lengths
+    )
+    .and_then(|begin| begin());
+    inspect_wtf8_value(bytes, 0)
+}
+
+/// The part of a string that `maxStringLength` lets through, and Node's words
+/// for the rest. The limit counts UTF-16 units and may split a pair.
+pub(super) fn shown_text(bytes: &[u8]) -> (Cow<'_, [u8]>, String) {
+    let limit = super::settings::max_string_length();
+    // Never more units than bytes; no length is above NaN.
+    if limit.is_nan() || bytes.len() as f64 <= limit {
+        return (Cow::Borrowed(bytes), String::new());
+    }
+    let units = crate::punycode::decode_wtf8_to_utf16_units(bytes);
+    let len = units.len() as f64;
+    if len <= limit {
+        return (Cow::Borrowed(bytes), String::new());
+    }
+    // As `slice(0, limit)`: a negative limit counts from the end.
+    let end = if limit < 0.0 {
+        len + limit.trunc()
+    } else {
+        limit
+    };
+    let mut shown = Vec::new();
+    crate::string::wtf8::push_wtf8(&mut shown, &units[..end.max(0.0) as usize]);
+    let rest = len - limit;
+    let characters = if rest > 1.0 {
+        "characters"
+    } else {
+        "character"
+    };
+    let rest = super::value_repr::count_text(rest);
+    (Cow::Owned(shown), format!("... {rest} more {characters}"))
 }
 
 pub(super) const STRING_PIECE_SEPARATOR: &str = " +\n  ";
@@ -437,6 +492,24 @@ mod tests {
             reduce_array_entries(entries, 0, true, false),
             "[\n  1,\n  2\n]"
         );
+    }
+
+    /// The limit counts UTF-16 units, not bytes, and may split a pair.
+    #[test]
+    fn a_string_shows_as_much_as_the_limit_lets_through() {
+        use crate::builtins::formatting::{InspectSettings, InspectSettingsGuard};
+        let shown = |text: &str, limit| {
+            let _settings = InspectSettingsGuard::new(InspectSettings {
+                max_string_length: Some(limit),
+                ..InspectSettings::DEFAULT
+            });
+            inspect_wtf8_value(text.as_bytes(), 0)
+        };
+        assert_eq!(shown("éé", 2.0), "'éé'");
+        assert_eq!(shown("ééé", 2.0), "'éé'... 1 more character");
+        assert_eq!(shown("a😀b", 2.0), "'a\\ud83d'... 2 more characters");
+        assert_eq!(shown("abcd", -1.0), "'abc'... 5 more characters");
+        assert_eq!(shown("abcd", f64::NAN), "'abcd'");
     }
 
     #[test]

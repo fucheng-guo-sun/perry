@@ -105,7 +105,7 @@ pub use derive::native_calls::{
 };
 pub use derive::{
     Access, ClassTarget, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts,
-    KindFact, ReceiverValue, SiteFacts, TemplateFacts, Verdict,
+    KindFact, KnownRead, ReceiverValue, SiteFacts, TemplateFacts, Verdict, known_reads_of,
 };
 pub use family_reach::{FamilyReach, FamilyVerdict, NativeDispatch};
 pub use field_read_calls::{FieldReadCall, FieldReadDefault};
@@ -835,6 +835,7 @@ fn generate<'a>(
     g.m.born_iter_sabotage = cfg.sabotage.as_deref() == Some("borniter");
     g.m.iter_own_sabotage = cfg.sabotage.as_deref() == Some("iterown");
     g.m.numkey_sabotage = cfg.sabotage.as_deref() == Some("numkey");
+    g.m.passed_this_sabotage = cfg.sabotage.as_deref() == Some("passedthis");
     g.m.fnproto_noenum_sabotage = match cfg.sabotage.as_deref() {
         Some("fnprotoarrow") => 1,
         Some("fnprotorecv") => 2,
@@ -847,6 +848,8 @@ fn generate<'a>(
     g.m.stopown_sabotage = cfg.sabotage.as_deref() == Some("stopown");
     g.m.stopvisit_sabotage = cfg.sabotage.as_deref() == Some("stopvisit");
     g.m.forininst_sabotage = cfg.sabotage.as_deref() == Some("forininst");
+    g.m.enum_member_sabotage = cfg.sabotage.as_deref() == Some("forinmember");
+    g.m.enum_keys_sabotage = cfg.sabotage.as_deref() == Some("forinkeys");
     g.m.enumdefine_sabotage = cfg.sabotage.as_deref() == Some("enumdefine");
     g.m.namesdefine_sabotage = cfg.sabotage.as_deref() == Some("namesdefine");
     g.m.nsinherit_sabotage = cfg.sabotage.as_deref() == Some("nsinherit");
@@ -996,6 +999,11 @@ fn generate<'a>(
     g.m.view_species_sabotage = cfg.sabotage.as_deref() == Some("viewspecies");
     g.m.ns_tag_sabotage = sabotage_names(cfg, "nstag");
     g.m.null_end_sabotage = sabotage_names(cfg, "nullend");
+    g.m.plain_proto_sabotage = cfg
+        .sabotage
+        .as_deref()
+        .and_then(|s| s.strip_prefix("protoeq:"))
+        .map(str::to_string);
     g.m.ta_len_chain_sabotage = sabotage_names(cfg, "talenchain");
     g.m.reflect_define_sabotage = sabotage_names(cfg, "reflectdefine");
     g.m.desc_class_proto_sabotage = sabotage_names(cfg, "descclassproto");
@@ -1005,6 +1013,7 @@ fn generate<'a>(
     g.m.holder_written_sabotage = sabotage_names(cfg, "holderwritten");
     g.m.held_arrival_sabotage = sabotage_names(cfg, "heldarrival");
     g.m.species_realm_sabotage = sabotage_names(cfg, "speciesrealm");
+    g.m.ta_source_off = cfg.sabotage.as_deref() == Some("tasource");
     g.m.ta_from_sabotage = cfg.sabotage.as_deref() == Some("tafrom");
     g.m.bytes_operand_off = !perry_hir::fact_flags::switch_on("PERRY_FACTS_BYTES_OPERAND");
     g.m.bytes_operand_sabotage = cfg.sabotage.as_deref() == Some("bytesoperand");

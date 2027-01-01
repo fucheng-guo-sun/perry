@@ -731,7 +731,8 @@ pub(crate) unsafe fn call_buffer_method(
     // The entry's roots: a conversion in a body can collect, the caller's buffer
     // is not rewritten, and a temporary receiver has no other root.
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_nanbox_f64(f64::from_bits(JSValue::pointer(addr as *mut u8).bits()));
+    let _kept = scope.root_nanbox_f64(f64::from_bits(JSValue::pointer(addr as *mut u8).bits()));
+    let _buffer = unsafe { scope.hold_buffer(args_ptr, args_len) };
     let args = unsafe { scope.root_args_raw(args_ptr, args_len) };
     crate::typedarray_hook_slots::buffer_dispatch()(addr, method_name, args)
         .unwrap_or_else(|| throw_member_not_a_function(key, "", method_name))
@@ -816,12 +817,15 @@ pub(crate) unsafe fn byte_view_copy_within(view: f64, target: f64, start: f64, e
     // The entry's roots: converting one index can collect, which moves the
     // others and leaves a temporary receiver without a root.
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_nanbox_f64(view);
+    let _kept = scope.root_nanbox_f64(view);
     unsafe { byte_view_copy_within_rooted(view, scope.root_args(&[target, start, end])) }
 }
 
 /// [`byte_view_copy_within`] on rooted operands; the caller roots `view`.
 unsafe fn byte_view_copy_within_rooted(view: f64, args: crate::gc::RootedArgs<'_>) -> f64 {
+    // Converting an argument runs its `valueOf`.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let _view = scope.root_nanbox_f64(view);
     let addr = (view.to_bits() & crate::value::POINTER_MASK) as usize;
     let len = crate::buffer::store::validated_length(addr) as i64;
     let rel = |v: f64| -> i64 {
@@ -898,7 +902,7 @@ pub(crate) unsafe fn dispatch_builtin_buffer_body(
         [
             method_name.as_bytes(),
             b"constructor",
-            crate::buffer::store::PROTOTYPE_KEY.as_bytes(),
+            crate::buffer::store::PROTOTYPE_KEY,
         ],
     );
     if own_method && own_lookup {
@@ -1081,13 +1085,9 @@ pub(crate) unsafe fn dispatch_builtin_buffer_body(
             }
             validate_buffer_target(args.at(0), "target", true);
             let dst_bits = args.at(0).to_bits();
-            let dst_addr = if (dst_bits >> 48) >= 0x7FF8 {
-                dst_bits & 0x0000_FFFF_FFFF_FFFF
-            } else {
-                dst_bits
-            };
+            let dst_addr = crate::value::addr_class::word_payload_addr(dst_bits);
             let dst_ptr = dst_addr as *mut crate::buffer::BufferHeader;
-            if crate::buffer::is_out_of_bounds_data_view(dst_addr as usize) {
+            if crate::buffer::is_out_of_bounds_data_view(dst_addr) {
                 crate::collection_iter::throw_type_error(
                     "Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer",
                 );
@@ -1221,11 +1221,7 @@ pub(crate) unsafe fn dispatch_builtin_buffer_body(
                 false,
             );
             let other_bits = args.at(0).to_bits();
-            let other_addr = if (other_bits >> 48) >= 0x7FF8 {
-                other_bits & 0x0000_FFFF_FFFF_FFFF
-            } else {
-                other_bits
-            };
+            let other_addr = crate::value::addr_class::word_payload_addr(other_bits);
             let other = other_addr as *const crate::buffer::BufferHeader;
             i32_bool(crate::buffer::js_buffer_equals(buf_ptr, other))
         }
@@ -1237,11 +1233,7 @@ pub(crate) unsafe fn dispatch_builtin_buffer_body(
                 false,
             );
             let other_bits = args.at(0).to_bits();
-            let other_addr = if (other_bits >> 48) >= 0x7FF8 {
-                other_bits & 0x0000_FFFF_FFFF_FFFF
-            } else {
-                other_bits
-            };
+            let other_addr = crate::value::addr_class::word_payload_addr(other_bits);
             let other = other_addr as *const crate::buffer::BufferHeader;
             if args.len() >= 2 {
                 let target_len = if other.is_null() {

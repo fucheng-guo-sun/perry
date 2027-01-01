@@ -105,7 +105,7 @@ pub(crate) fn entry_opts() -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
@@ -205,7 +205,7 @@ fn main_ir_with(name: &str, init: Vec<Stmt>, opts: CompileOptions) -> String {
 /// divergence #7493 spent a week diagnosing.
 pub(crate) fn under_both_lowerings(mut body: impl FnMut(&str)) {
     {
-        let _pin = NativeRootsPin::native();
+        let _pin = NativeRootsPin::scan();
         body("native roots");
     }
     {

@@ -140,9 +140,9 @@ pub use then::{
 
 #[cfg(test)]
 pub(crate) use scanners::{
-    test_async_step_thunk_cache, test_clear_promise_scanner_roots, test_current_microtask_value,
-    test_promise_scanner_snapshot, test_seed_async_step_thunk_cache, test_seed_promise_context,
-    test_seed_promise_scanner_roots, test_store_with_resolvers_result_fields,
+    test_clear_promise_scanner_roots, test_current_microtask_value,
+    test_seed_async_step_thunk_cache, test_seed_promise_context, test_seed_promise_scanner_roots,
+    test_store_with_resolvers_result_fields,
 };
 
 // Cached `PERRY_MT_PROFILE` flag, populated once at process start.
@@ -751,8 +751,8 @@ pub(crate) enum Task {
         u64,
     ),
     /// NewPromiseResolveThenableJob(outer, inner, %Promise.prototype.then%)
-    /// for a native `inner` whose `then` is the intrinsic (27.2.2.2): the
-    /// resolving functions are unobservable, so the job names both promises.
+    /// for a native `inner`, or a subclass instance, whose `then` is the
+    /// intrinsic (27.2.2.2): the job names both promises.
     /// `inner` is the boxed promise; the ids are the job's async resource.
     Adopt {
         inner: f64,
@@ -922,9 +922,8 @@ pub(crate) fn enqueue_queue_microtask(callback: i64) {
         crate::async_hook_slots::init_scheduled_resource("Microtask", resource, None)
     });
     // The queue entry owns the job's state; keep it reachable until queued.
-    if let Some(state) = crate::async_hook_slots::resource_state::get(ids.async_id) {
-        scope.root_raw_mut_ptr(state);
-    }
+    let _state = crate::async_hook_slots::resource_state::get(ids.async_id)
+        .map(|state| scope.root_raw_mut_ptr(state));
     crate::async_context::refresh_snapshot_from_roots(&mut context, &context_roots);
     TASK_QUEUE.with(|q| {
         q.borrow_mut().enqueue_promise_job(Task::Microtask {

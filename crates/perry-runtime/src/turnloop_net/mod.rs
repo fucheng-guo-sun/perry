@@ -77,7 +77,9 @@ mod write_queue;
 #[path = "tests.rs"]
 pub(crate) mod tests;
 
-pub(crate) use closing::{pending as close_queued, ready as close_ready, run as close_phase};
+pub(crate) use closing::{
+    is_queued_close, pending as close_queued, ready as close_ready, run as close_phase,
+};
 #[cfg(unix)]
 pub(crate) use defer_eof::deliver_parked_eof;
 pub(crate) use defer_eof::{
@@ -528,7 +530,7 @@ fn open_listener(
     // on Unix, for IPv6 alone on Windows and WASI.
     #[cfg(windows)]
     if addr.is_ipv6() && !options.ipv6_only && !options.reuse_port {
-        return dual_stack_socket(addr, backlog, nodelay)
+        return listening_socket(addr, backlog, false, nodelay)
             .map_err(Error::from)
             .and_then(turnloop::Detached::from_socket)
             .and_then(|listener| driver.attach(listener, transport::LINK_NULL))
@@ -571,21 +573,24 @@ fn ipv6_only_listener(
 }
 
 #[cfg(windows)]
-fn dual_stack_socket(
+pub(crate) fn listening_socket(
     addr: SocketAddr,
     backlog: u32,
+    ipv6_only: bool,
     nodelay: bool,
 ) -> std::io::Result<AdoptedSocket> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
     let socket = socket2::Socket::new(
-        socket2::Domain::IPV6,
+        socket2::Domain::for_address(addr),
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )?;
-    // Fails only on a host without IPv4, where there is nothing to share.
-    let _ = socket.set_only_v6(false);
+    if addr.is_ipv6() {
+        // Fails only on a host without IPv4, where there is nothing to share.
+        let _ = socket.set_only_v6(ipv6_only);
+    }
     let exclusive = 1i32;
     // SAFETY: a live socket and an initialized integer option.
     let set = unsafe {
@@ -629,13 +634,41 @@ pub fn tcp_listen(
     .unwrap_or_else(|| Err(no_loop()))
 }
 
-/// libuv answers a missing directory of a local endpoint with EACCES.
+/// libuv answers a missing directory of a local endpoint with EACCES, and on
+/// Windows also a name that is no pipe. A pipe with an owner denies access there.
 fn pipe_listen_error(error: Error) -> NodeError {
     let error = map_error(error, "listen");
     #[cfg(unix)]
     if error.code == "ENOENT" {
         return errors::from_os(libc::EACCES, "listen");
     }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{WSAEACCES, WSAEADDRINUSE};
+        match error.code {
+            "EINVAL" | "ENOENT" => return errors::from_os(WSAEACCES, "listen"),
+            "EACCES" => return errors::from_os(WSAEADDRINUSE, "listen"),
+            _ => {}
+        }
+    }
+    error
+}
+
+/// The loop refuses a name that is no pipe before it asks Windows, where such a
+/// file is no socket or is not there.
+fn pipe_connect_error(error: Error, path: &Path) -> NodeError {
+    let error = map_error(error, "connect");
+    #[cfg(windows)]
+    if error.code == "EINVAL" {
+        use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+        use windows_sys::Win32::Networking::WinSock::WSAENOTSOCK;
+        let os = match path.exists() {
+            true => WSAENOTSOCK,
+            false => ERROR_FILE_NOT_FOUND.cast_signed(),
+        };
+        return errors::from_os(os, "connect");
+    }
+    let _ = path;
     error
 }
 
@@ -760,7 +793,7 @@ pub fn pipe_connect(id: i64, subsystem: u8, path: &Path) -> NetResult<()> {
         let name = PipeName(path.to_path_buf());
         let handle = driver
             .pipe_connect(&name, token(OP_CONNECT, id))
-            .map_err(|e| map_error(e, "connect"))?;
+            .map_err(|e| pipe_connect_error(e, path))?;
         let mut entry = Entry::new(handle, subsystem, false);
         entry.path = Some(path.into());
         entry.connecting = true;

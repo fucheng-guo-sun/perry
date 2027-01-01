@@ -299,9 +299,21 @@ pub(crate) extern "C" fn sink(completion: *const tl::NetCompletion) {
                                 && !fields.shutdown_done
                         })
                 };
+            // The reset of a peer that closed first overtakes the shutdown on
+            // Windows. Both sides are done, and the shutdown's end closes.
+            // SAFETY: as above.
+            let reset_after_end = cfg!(windows)
+                && unsafe {
+                    event.code() == Some("ECONNRESET")
+                        && event.syscall() == Some("read")
+                        && p::socket_ptr(link).is_ok_and(|payload| {
+                            let fields = &(*payload).ext;
+                            fields.read_end_emitted && fields.write_ended && !fields.shutdown_done
+                        })
+                };
             if ended_peer {
                 shutdown(owner.get(), event.user);
-            } else {
+            } else if !reset_after_end {
                 let target = connect_target(link, event);
                 let error = scope.root_nanbox(socket_error_value(
                     // SAFETY: The runtime keeps the completion and its spans valid until this sink
@@ -343,7 +355,7 @@ pub(crate) extern "C" fn sink(completion: *const tl::NetCompletion) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn deliver_for_test(completion: &tl::NetCompletion) {
     sink(completion);
 }
@@ -357,9 +369,23 @@ fn connect_target(link: OwnerLink, event: &tl::NetCompletion) -> Option<tl::Endp
     }
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle,
     // and the address read is callback-free.
-    unsafe {
+    let peer = unsafe {
         let core = p::socket_core(link).ok()?;
         tl::link_peer_address(&mut *core, link).filter(|peer| !peer.address.is_empty())
+    };
+    peer.or_else(|| pipe_target(link))
+}
+
+/// The path of a socket that connects to a pipe. It has no port and no family.
+pub(crate) fn pipe_target(link: OwnerLink) -> Option<tl::Endpoint> {
+    // SAFETY: The projection checks family and lifecycle; the read ends before any JS.
+    unsafe {
+        let fields = &(*p::socket_ptr(link).ok()?).ext;
+        fields.pipe.then(|| tl::Endpoint {
+            address: fields.host.clone(),
+            port: 0,
+            family: 0,
+        })
     }
 }
 
@@ -376,9 +402,11 @@ fn error_message(event: &tl::NetCompletion, target: Option<&tl::Endpoint>) -> St
 }
 
 /// Node's message for a socket failure: `"<syscall> <CODE>"`, followed by the
-/// peer for a failed connect (`connect ECONNREFUSED 127.0.0.1:1`).
+/// peer for a failed connect (`connect ECONNREFUSED 127.0.0.1:1`), whose port
+/// is left out when it is 0, as it is for a pipe.
 pub fn socket_error_message(syscall: &str, code: &str, target: Option<&tl::Endpoint>) -> String {
     match target {
+        Some(target) if target.port == 0 => format!("{syscall} {code} {}", target.address),
         Some(target) => format!("{syscall} {code} {}:{}", target.address, target.port),
         None => format!("{syscall} {code}"),
     }
@@ -397,7 +425,9 @@ pub fn socket_error_value(syscall: &str, code: &str, target: Option<&tl::Endpoin
     ));
     if let Some(target) = target {
         p::own_set(error.get(), "address", events::string(&target.address));
-        p::own_set(error.get(), "port", f64::from(target.port));
+        if target.port != 0 {
+            p::own_set(error.get(), "port", f64::from(target.port));
+        }
     }
     error.get()
 }

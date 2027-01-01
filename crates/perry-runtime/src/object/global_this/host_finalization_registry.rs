@@ -144,7 +144,7 @@ fn storage_append(owner: f64, key: f64, index: f64) {
             (owner.get_nanbox_u64() & POINTER_MASK) as *mut ObjectHeader,
         );
         if storage.is_null() || (*storage).full() {
-            storage = crate::weakref::storage::grow(owner);
+            storage = crate::weakref::storage::grow(&owner);
         }
         let bits = list.with_mut_ptr(array_value).to_bits();
         crate::weakref::read_barrier::weak_read_barrier(bits);
@@ -217,7 +217,7 @@ fn require_registry(this: f64, method: &str) {
 
 /// FinalizationRegistry.prototype.register(target, heldValue, unregisterToken).
 /// Named apart from the other runtime `register` functions: the identity audit
-/// (perry-runtime-manifest realm_identity_audit) follows calls by name, and a bare
+/// (perry-realm-gen realm_identity_audit) follows calls by name, and a bare
 /// `register` made every `X::new -> .register(..)` path look like it reached this
 /// SameValue check.
 fn finalization_registry_register(this: f64, target: f64, held: f64, token: f64) -> f64 {

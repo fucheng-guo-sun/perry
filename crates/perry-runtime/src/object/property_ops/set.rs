@@ -589,9 +589,12 @@ pub(crate) fn own_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescript
     let Some(key_name) = key_name else {
         return surrogate_name_set_descriptor(target, key_handle.get_nanbox_f64());
     };
-    // Class constructors have an immutable own prototype even though their
-    // ClassRef representation has no heap address or descriptor side table.
-    if key_name == "prototype" && crate::object::class_ref_id(target).is_some() {
+    // Class constructors have an immutable own prototype, which no descriptor
+    // side table holds.
+    if key_name == "prototype"
+        && (crate::object::class_ref_id(target).is_some()
+            || crate::object::class_registry::is_class_object_value(target))
+    {
         return Some(OwnSetDescriptor::Data { writable: false });
     }
     let obj_ptr = extract_pointer(target.to_bits()) as usize;
@@ -657,6 +660,9 @@ pub(crate) fn own_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescript
     // Its own data properties live in the same object; anything else is not
     // own, and the walk continues at the class's [[Prototype]].
     if let Some(class_id) = crate::object::class_value::class_closure_id(obj_ptr) {
+        if key_name == "prototype" {
+            return Some(OwnSetDescriptor::Data { writable: false });
+        }
         if let Some((acc, _, _)) =
             crate::object::class_value::class_static_own_accessor(class_id, &key_name)
         {
@@ -831,11 +837,7 @@ pub(crate) fn prototype_of_for_set(value: f64) -> Option<f64> {
         // Proxy id from a DIFFERENT realm/registry) reaches here instead.
         // The old floor (`GC_HEADER_SIZE + 0x1000`) sits below every handle
         // band, and the local name `raw` made it invisible to
-        // `scripts/check/addr_class_inventory.py`'s `handle-floor` regex. Below,
-        // a rejected `object_static_prototype` lookup falls through to
-        // `is_valid_obj_ptr(obj)` -- a magnitude-only check whose own floor
-        // is 0x1000 -- followed by an unconditional `(*obj).class_id` read,
-        // so an admitted handle id reached that deref.
+        // `scripts/check/addr_class_inventory.py`'s `handle-floor` regex.
         // A class function object is a closure, not an ObjectHeader: its
         // [[Prototype]] is the class's (the parent class for `extends`).
         if let Some(class_id) = crate::object::class_value::class_closure_id(raw) {
@@ -850,20 +852,12 @@ pub(crate) fn prototype_of_for_set(value: f64) -> Option<f64> {
                 }
                 return Some(f64::from_bits(proto_bits));
             }
-            let obj = raw as *const crate::ObjectHeader;
-            if crate::value::addr_class::is_plausible_heap_addr(raw) {
-                unsafe {
-                    let class_id = crate::object::class_registry::member_class_id((*obj).class_id);
-                    if class_id != 0 {
-                        let proto = crate::object::class_prototype_object(class_id);
-                        if !proto.is_null() && proto as usize != raw {
-                            return Some(crate::value::js_nanbox_pointer(proto as i64));
-                        }
-                    }
-                }
-            }
         }
     }
+    // The class-id table is not asked here: a declared class's entry is its
+    // run-time parent CLASS (`class_prototype_object`), not the prototype of
+    // its instances, and a walk that stepped there passed every accessor and
+    // read-only property of the real chain.
     let proto = crate::object::js_object_get_prototype_of(value);
     let bits = proto.to_bits();
     if bits == TAG_NULL || bits == TAG_UNDEFINED || bits == value.to_bits() {
@@ -1027,9 +1021,7 @@ pub(crate) fn create_data_property(receiver: f64, key: f64, value: f64) -> bool 
             reflect_non_object_typeerror("defineProperty");
         }
         let scope = crate::gc::RuntimeHandleScope::new();
-        let receiver = scope.root_nanbox_f64(
-            crate::object::object_ops::normalize_descriptor_operand(receiver),
-        );
+        let receiver = scope.root_nanbox_f64(receiver);
         let value = scope.root_nanbox_f64(value);
         let key = scope.root_nanbox_f64(crate::object::js_to_property_key(key));
         let descriptor =
@@ -1512,6 +1504,12 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
         }
     }
 
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let target_h = scope.root_nanbox_f64(target);
+    let key_h = scope.root_nanbox_f64(key);
+    let value_h = scope.root_nanbox_f64(value);
+    let receiver_h = scope.root_nanbox_f64(receiver);
+
     // CommonJS native-module namespaces are MUTABLE in Node — monkey-patching
     // like Next.js's `require('node:timers').setImmediate = patched` must
     // store the override (read back through the namespace vtable's
@@ -1532,9 +1530,15 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
                 if let (false, Some(prop)) =
                     (module_name.is_empty(), property_key_to_rust_string(key))
                     && prop != "__module__"
+                    // The key's conversion can collect: read the target again.
+                    && let obj = extract_pointer(target_h.get_nanbox_u64())
+                        as *const crate::object::ObjectHeader
+                    && !unsafe {
+                        crate::object::nm_namespace_hooks::nm_defined_unassignable(obj, &prop)
+                    }
                 {
                     if module_name == "buffer.Buffer" && prop == "poolSize" {
-                        crate::object::set_buffer_pool_size(value);
+                        crate::object::set_buffer_pool_size(value_h.get_nanbox_f64());
                     } else {
                         crate::object::nm_namespace_hooks::interp_refuse_nm_member(
                             obj as usize,
@@ -1545,8 +1549,16 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
                         crate::object::native_namespace_prop_override_store(
                             &module_name,
                             &prop,
-                            value,
+                            value_h.get_nanbox_f64(),
                         );
+                        unsafe {
+                            crate::object::nm_namespace_hooks::nm_store_defined_slot(
+                                extract_pointer(target_h.get_nanbox_u64())
+                                    as *mut crate::object::ObjectHeader,
+                                &prop,
+                                value_h.get_nanbox_f64(),
+                            )
+                        };
                     }
                     return true;
                 }
@@ -1554,11 +1566,13 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
         }
     }
 
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let key_h = scope.root_nanbox_f64(key);
-    let value_h = scope.root_nanbox_f64(value);
-    let receiver_h = scope.root_nanbox_f64(receiver);
-    set_interceptor(target, key, value, receiver).unwrap_or_else(|| {
+    set_interceptor(
+        target_h.get_nanbox_f64(),
+        key_h.get_nanbox_f64(),
+        value_h.get_nanbox_f64(),
+        receiver_h.get_nanbox_f64(),
+    )
+    .unwrap_or_else(|| {
         create_or_update_receiver_property(
             receiver_h.get_nanbox_f64(),
             key_h.get_nanbox_f64(),

@@ -112,7 +112,7 @@ unsafe fn unpin_promise_after_native_resolution(promise_ptr: usize) {
 /// settle it later. perry-ffi's `JsPromise::resolve_with` / `reject_with` and
 /// the legacy `resolve_*` shims do not go through the token API — they queue
 /// straight into the stdlib pump and settle the promise here — so nothing ever
-/// removed the token. Every native call (each mysql2 query, every bcrypt hash,
+/// removed the token. Every native call (each mysql2 query, every zlib job,
 /// …) leaked one registry entry: the settled promise stayed rooted and was
 /// rewritten on every minor collection, and `js_native_async_has_active`
 /// reported work forever. Dropping the token here mirrors the cleanup
@@ -141,15 +141,14 @@ pub unsafe fn js_promise_new_for_native_resolution() -> *mut perry_runtime::Prom
 }
 
 /// Count of in-flight `perry_ffi_spawn_blocking` tasks
-/// dispatched by external native bindings (perry-ext-argon2 /
-/// -bcrypt / etc. via perry-ffi). Each spawn `fetch_add(1)`s before
+/// dispatched by external native bindings via perry-ffi. Each spawn `fetch_add(1)`s before
 /// the closure runs; the closure-trampoline `fetch_sub(1)`s after it
 /// returns. `js_stdlib_has_active_handles` returns 1 while this
 /// counter is nonzero so the runtime's event loop keeps draining
 /// PENDING_RESOLUTIONS / PENDING_DEFERRED until the closure has
 /// queued its result.
 ///
-/// Issue #591: without this counter, `await argon2.hash(pw)` returns
+/// Issue #591: without this counter, an awaited call returns
 /// a Promise whose resolution is queued from a worker thread AFTER
 /// `main()` returns. The runtime saw zero active handles (no WS,
 /// net, readline) and exited before the resolution drained, so the
@@ -389,7 +388,7 @@ pub(crate) fn queue_promise_resolution_with_abort(
     // instant we enqueue, instead of waiting up to ~10 ms for the next
     // poll. Drop the queue lock first so the consumer doesn't briefly
     // block re-acquiring it. Covers all queue_promise_resolution callers
-    // — fetch, ioredis, bcrypt, zlib, spawn_for_promise, etc.
+    // — fetch, ioredis, zlib, spawn_for_promise, etc.
     perry_runtime::event_pump::js_notify_main_thread();
 }
 
@@ -547,7 +546,7 @@ pub extern "C" fn js_stdlib_process_pending() -> i32 {
     // Converters allocate and settling runs JS, so root every promise of the
     // batch before the first one: none is in the scanned queue any more.
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    let promises: Vec<_> = deferred_resolutions
+    let promises: perry_runtime::gc::RootedSlice<'_> = deferred_resolutions
         .iter()
         .map(|resolution| {
             scope.root_raw_mut_ptr(perry_runtime::promise::native_promise_from_raw(
@@ -649,7 +648,7 @@ pub extern "C" fn js_stdlib_has_active_handles() -> i32 {
     if crate::turnloop_client::web::has_pending() {
         return 1;
     }
-    // External wrapper crates (perry-ext-argon2, -bcrypt, …) dispatch
+    // External wrapper crates dispatch
     // their CPU-bound work through `perry_ffi_spawn_blocking`. Until
     // the closure has run + queued its result, the awaiter's Promise
     // is pending but invisible to the rest of the gate (no entry in
@@ -1105,12 +1104,12 @@ mod tests {
         ON_FIRST_SETTLE.set(Some(run));
     }
 
-    fn force_moving_collections() {
-        perry_runtime::gc::js_gc_force_evacuation_test_override(1);
+    fn collections_poison() {
+        perry_runtime::gc::testing::poison();
         perry_runtime::gc::js_gc_write_barriers_emitted(1);
     }
 
-    /// A waiting result follows its object through a moving collection, and is
+    /// A waiting result survives a collection, and is
     /// still in the scanned queue while the pump settles an earlier one. No
     /// collection runs inside a hook, so the hook looks at the queue instead.
     #[test]
@@ -1128,11 +1127,11 @@ mod tests {
                 Ordering::Release,
             );
         });
-        force_moving_collections();
-        let promises: Vec<_> = (0..3)
+        collections_poison();
+        let promises: perry_runtime::gc::RootedSlice<'_> = (0..3)
             .map(|_| scope.root_raw_mut_ptr(perry_runtime::js_promise_new_cross_thread()))
             .collect();
-        let results: Vec<_> = (0..3)
+        let results: perry_runtime::gc::RootedSlice<'_> = (0..3)
             .map(|_| scope.root_raw_mut_ptr(perry_runtime::object::js_object_alloc(0, 0)))
             .collect();
         let address = |i: usize| results[i].get_raw_mut_ptr::<perry_runtime::ObjectHeader>() as i64;
@@ -1144,12 +1143,12 @@ mod tests {
             );
         }
         let before = [address(1), address(2)];
-        perry_runtime::gc::gc_collect_minor();
+        perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
         let boxed = [address(1), address(2)]
             .map(|ptr| perry_runtime::value::js_nanbox_pointer(ptr).to_bits());
         assert!(
-            before[0] != address(1) && before[1] != address(2),
-            "the results must move, or this test proves nothing"
+            perry_runtime::gc::testing::kept([address(1), address(2)], before),
+            "the collection must reach the waiting results"
         );
         assert_eq!(js_stdlib_process_pending(), 3);
         assert!(ON_FIRST_SETTLE.get().is_none(), "the hook must have run");
@@ -1177,8 +1176,8 @@ mod tests {
         }
         let _queues = own_pending_queues();
         let scope = perry_runtime::gc::RuntimeHandleScope::new();
-        force_moving_collections();
-        // Unpinned, so that it can move.
+        collections_poison();
+        // Unpinned: only the queue holds it.
         let second = scope.root_raw_mut_ptr(perry_runtime::js_promise_new());
         let first = scope.root_raw_mut_ptr(perry_runtime::js_promise_new_cross_thread());
         let address =
@@ -1186,13 +1185,16 @@ mod tests {
                 promise.get_raw_mut_ptr()
             };
         queue_deferred_resolution(address(&first) as usize, true, || {
-            perry_runtime::gc::gc_collect_minor();
+            perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
             1.0f64.to_bits()
         });
         queue_deferred_resolution(address(&second) as usize, true, || 2.0f64.to_bits());
         let before = address(&second);
         assert_eq!(js_stdlib_process_pending(), 2);
-        assert_ne!(before, address(&second), "the promise must move");
+        assert!(
+            perry_runtime::gc::testing::kept(address(&second), before),
+            "the converter's collection must reach the waiting promise"
+        );
         assert_eq!(
             perry_runtime::promise::js_promise_value(address(&second)),
             2.0
@@ -1212,7 +1214,7 @@ mod tests {
         arm_promise_resolve_hook(&scope, || {
             abort_pending_resolutions(SIGNAL, 50.0f64.to_bits())
         });
-        let promises: Vec<_> = (0..2)
+        let promises: perry_runtime::gc::RootedSlice<'_> = (0..2)
             .map(|_| scope.root_raw_mut_ptr(perry_runtime::js_promise_new_cross_thread()))
             .collect();
         let promise = |i: usize| promises[i].get_raw_mut_ptr::<perry_runtime::Promise>();

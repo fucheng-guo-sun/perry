@@ -114,6 +114,8 @@ pub extern "C" fn js_worker_threads_worker_new_with_source(
         );
         super::worker_new_prepared(init, options.get_nanbox_f64(), state, Some(source), is_eval)
     });
+    drop(filename);
+    drop(options);
     drop(scope);
     match outcome {
         Ok(value) => value,
@@ -208,7 +210,9 @@ fn lookup(path: &Path) -> Option<usize> {
     // The compiler registers canonical paths too, so a symlinked spelling
     // still finds its entry.
     let real = std::fs::canonicalize(path).ok()?;
-    entries.get(&real).copied()
+    let real = real.to_string_lossy();
+    let real = perry_runtime::codegen_abi::source_path::without_verbatim_prefix(&real);
+    entries.get(Path::new(&*real)).copied()
 }
 
 /// Remove `.` and resolve `..` without touching the file system.

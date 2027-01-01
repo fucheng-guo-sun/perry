@@ -25,6 +25,9 @@ piece by piece, use `http.request`.
 {{#include ../../examples/stdlib/http/snippets.ts:node-http2-server}}
 ```
 
+A stream of a `node:http2` server sends a file with `stream.respondWithFile(path, headers, options)`, or
+with `respondWithFD()` for one that is open. It reads the file as fast as the client takes it.
+
 Own authorities, client certificates and algorithms are in [TLS and certificates](tls.md).
 
 ## WebSocket
@@ -87,6 +90,18 @@ Fastify:
   handle of another server.
 - `http2`: an `'error'` of a session that nobody listens to does not end the program, and
   `setMaxListeners()` keeps no limit.
+- A connection of an `http2` server holds at most 10,000 streams at once, also with a larger
+  `maxConcurrentStreams`; the next one is refused. `maxSessionMemory` bounds them, and the responses
+  that wait for a client, as in Node.js. Request bodies that nobody reads stop the whole connection
+  at that size, or at 100 full stream windows where that is more.
+- `emit('connection', socket)` of an `http2` server serves a `net.Socket` that the program accepted
+  itself, also after `unshift()` put its first bytes back. A TLS socket, another `Duplex` and a server
+  of `createSecureServer` are not served: the call returns `false` when no listener of the program
+  heard it, where Node.js returns `true`.
+- The headers of an `http2` server and client have no `http2.sensitiveHeaders`, and those that a program
+  marks with it are sent as ordinary ones.
+- An invalid entry of the `origins` option of an `http2` server throws when the server
+  is made, not when the first client connects.
 - An `http2` server also takes its address from `listen({ port, hostname })`, where Node.js listens
   on every address.
 
@@ -95,6 +110,9 @@ Fastify:
 - A response has no `setTimeout` and no `wrap`. Use `request.setTimeout`.
 - There is no `MaxListenersExceededWarning` for a response, and no `'newListener'` or
   `'removeListener'` event.
+- `maxHeaderSize`, `insecureHTTPParser` and `joinDuplicateHeaders` of a request are checked and shown
+  on `request`, but do not change how its response is read.
+- The `readableHighWaterMark` of `new net.Socket()` is checked, but has no effect.
 - The `timeout` option of `globalAgent` does not make a request emit `'timeout'`.
 - `agent._sessionCache` holds only what your program puts there.
 - A socket that your own `createConnection` returns must be a `net.Socket` or `tls.TLSSocket`.

@@ -46,9 +46,13 @@ pub use native_object::{
 };
 mod hook_arguments;
 mod key_object;
+#[cfg(target_family = "wasm")]
+pub(crate) use hook_arguments::stylize_text;
 pub(crate) use hook_arguments::{primitive_options, settled_options};
 pub use key_object::install_key_printer;
 pub(crate) use key_object::{is_key, key_as_text};
+#[cfg(target_family = "wasm")]
+pub(crate) use settings::begin_default_lengths;
 mod primitive_format;
 pub(crate) use primitive_format::{format as format_primitives, json as format_primitive_json};
 mod settings;
@@ -56,7 +60,7 @@ use settings::past_depth;
 mod sorting;
 pub(crate) use settings::{
     Getters, InspectSettings, InspectSettingsGuard, Sorted, break_length_option, inspect_settings,
-    is_compact_true, max_array_length_option, retire_inspect_settings,
+    is_compact_true, max_array_length_option, max_string_length_option, retire_inspect_settings,
 };
 mod strip_vt;
 mod tag;
@@ -803,30 +807,6 @@ pub(crate) fn format_jsvalue(value: f64, depth: usize) -> String {
             // `NaN` the raw-double tail below would produce (#9415).
             styled("undefined", "undefined")
         } else {
-            // Regular number — but first check for raw (non-NaN-boxed) heap
-            // pointers. The codegen sometimes returns a raw
-            // i64 buffer pointer bitcast directly to f64 (no POINTER_TAG), so
-            // `jsval.is_pointer()` is false yet the bit pattern is a valid
-            // buffer address. Detect this case by looking up the raw bits
-            // in the thread-local BUFFER_REGISTRY.
-            let raw_bits = value.to_bits();
-            // #10694: a raw word must be allocator-owned before a brand probe
-            // reads its header (a subnormal number has this shape too).
-            if raw_bits > 0x1000
-                && (raw_bits >> 48) == 0
-                && crate::buffer::header_is_owned(raw_bits as usize)
-            {
-                if crate::typedarray_hook_slots::lookup_typed_array_kind(raw_bits as usize)
-                    .is_some()
-                {
-                    let ta = raw_bits as *const crate::typedarray_hook_slots::TypedArrayHeader;
-                    return crate::typedarray_hook_slots::format_typed_array(ta, depth);
-                }
-                if crate::buffer::is_registered_buffer(raw_bits as usize) {
-                    let buf_ptr = raw_bits as *const crate::buffer::BufferHeader;
-                    return format_buffer_value(buf_ptr, depth);
-                }
-            }
             styled(format_util_number(value), "number")
         }
     }
@@ -1246,10 +1226,16 @@ fn format_weak_wrapper(
     use crate::weakref::WeakWrapperKind;
 
     let scope = crate::gc::RuntimeHandleScope::new();
-    let weak_entries = || -> Vec<_> {
+    let mut weak_keep = crate::gc::RootedSlice::new();
+    let mut weak_entries = || -> Vec<_> {
         crate::weakref::weak_collection_entries(obj_ptr)
             .into_iter()
-            .map(|(key, value)| (scope.root_nanbox_f64(key), scope.root_nanbox_f64(value)))
+            .map(|(key, value)| {
+                (
+                    scope.root_nanbox_f64(key).held(&mut weak_keep),
+                    scope.root_nanbox_f64(value).held(&mut weak_keep),
+                )
+            })
             .collect()
     };
     match crate::weakref::weak_wrapper_kind(obj_ptr)? {
@@ -1507,7 +1493,13 @@ unsafe fn format_object_as_json(
         match class_name_ref {
             Some(name) => Some(name.to_string()),
             None if boxed_base.is_none() && is_null_proto => {
-                Some("[Object: null prototype]".to_string())
+                let object = crate::value::js_nanbox_pointer(obj_ptr as i64);
+                let kind = if crate::object::is_es_module_namespace(object) {
+                    "Module"
+                } else {
+                    "Object"
+                };
+                Some(format!("[{kind}: null prototype]"))
             }
             None => None,
         }
@@ -1832,6 +1824,7 @@ unsafe fn class_prototype_accessor_parts(
         }
     }
     let scope = crate::gc::RuntimeHandleScope::new();
+    let mut accessors = crate::gc::RootedSlice::new();
     let mut found = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     {
@@ -1861,8 +1854,8 @@ unsafe fn class_prototype_accessor_parts(
                     }
                     if let Some(acc) = crate::object::get_accessor_descriptor(proto_addr, &name) {
                         // One getter can move the closures of the next.
-                        let get = scope.root_nanbox_u64(acc.get);
-                        let set = scope.root_nanbox_u64(acc.set);
+                        let get = scope.root_nanbox_u64(acc.get).held(&mut accessors);
+                        let set = scope.root_nanbox_u64(acc.set).held(&mut accessors);
                         found.push((name.clone(), get, set));
                     }
                     level.push(name);
@@ -1955,6 +1948,19 @@ fn format_accessor_property(
     receiver: f64,
     depth: usize,
 ) -> String {
+    if crate::object::is_es_module_namespace(receiver) {
+        // The accessor of an export is internal: the program sees a value.
+        let value = crate::exception::catch_js_throw(|| {
+            let _own_settings = InspectSettingsGuard::for_program_code();
+            f64::from_bits(
+                unsafe { crate::object::invoke_accessor_getter(acc.get, receiver) }.bits(),
+            )
+        });
+        return value.map_or_else(
+            |_| special("<uninitialized>"),
+            |value| format_jsvalue_for_json(value, depth + 1),
+        );
+    }
     let has_getter = acc.get != 0;
     let has_setter = acc.set != 0;
     let label = match (has_getter, has_setter) {

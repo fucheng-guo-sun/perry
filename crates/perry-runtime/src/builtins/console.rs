@@ -74,22 +74,7 @@ pub extern "C" fn js_console_log_dynamic(value: f64) {
     } else if is_array_hole(value) {
         println!("{}undefined", p);
     } else {
-        // Must be a regular number — but first check for a raw (non-NaN-boxed)
-        // heap pointer. The codegen returns Buffer pointers as
-        // raw `i64` bitcast to `f64` (no POINTER_TAG), so `is_pointer()` is
-        // false yet the bit pattern is a valid buffer address. Detect by
-        // looking up the raw bits in the thread-local BUFFER_REGISTRY.
-        let raw_bits = value.to_bits();
-        if raw_bits > 0x1000
-            && (raw_bits >> 48) == 0
-            // #10694: allocator-owned before the brand probes read the header.
-            && crate::buffer::header_is_owned(raw_bits as usize)
-            && (crate::typedarray_hook_slots::lookup_typed_array_kind(raw_bits as usize).is_some()
-                || crate::buffer::is_registered_buffer(raw_bits as usize))
-        {
-            println!("{}{}", p, format_jsvalue(value, 0));
-            return;
-        }
+        // A regular number.
         let n = value;
         if n.is_nan() {
             println!("{}NaN", p);
@@ -1058,11 +1043,11 @@ pub extern "C" fn js_console_new(options: f64) -> f64 {
             (
                 stdout_prop,
                 scope.root_nanbox_f64(object_property(options.get_nanbox_f64(), b"stderr")),
-                options,
+                options.dup(),
             )
         } else if has_write_method(options.get_nanbox_f64()) {
             (
-                options,
+                options.dup(),
                 scope.root_nanbox_f64(undefined_value()),
                 scope.root_nanbox_f64(undefined_value()),
             )
@@ -1070,7 +1055,7 @@ pub extern "C" fn js_console_new(options: f64) -> f64 {
             (
                 stdout_prop,
                 scope.root_nanbox_f64(object_property(options.get_nanbox_f64(), b"stderr")),
-                options,
+                options.dup(),
             )
         };
     let ignore_errors =
@@ -1131,6 +1116,16 @@ fn js_console_new_resolved(
             ignore_errors,
         );
     }
+    let _no_move = crate::gc::GcSuppressScope::new();
+    for (name, stream) in [("_stdout", &stdout), ("_stderr", &stderr)] {
+        crate::object::define_builtin_data_property(
+            obj,
+            crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32),
+            stream.get_nanbox_f64(),
+            name.to_string(),
+            crate::object::PropertyAttrs::new(true, false, true),
+        );
+    }
     crate::value::js_nanbox_pointer(obj as i64)
 }
 
@@ -1145,12 +1140,12 @@ enum ConsoleInstanceAction<'scope> {
 
 fn format_console_instance_args(args: &[f64]) -> String {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let args: Vec<_> = args
+    let args: crate::gc::RootedSlice<'_> = args
         .iter()
         .map(|&value| scope.root_nanbox_f64(value))
         .collect();
     let arr = scope.root_raw_mut_ptr(crate::array::js_array_alloc(args.len() as u32));
-    for arg in args {
+    for arg in args.iter() {
         let next = arr.with_mut_ptr(|a| crate::array::js_array_push_f64(a, arg.get_nanbox_f64()));
         arr.set_raw_mut_ptr(next);
     }
@@ -1207,7 +1202,7 @@ pub(crate) unsafe fn try_console_instance_method_dispatch(
     };
 
     let scope = crate::gc::RuntimeHandleScope::new();
-    let args: Vec<_> = args
+    let args: crate::gc::RootedSlice<'_> = args
         .iter()
         .map(|&value| scope.root_nanbox_f64(value))
         .collect();
@@ -1778,6 +1773,7 @@ pub unsafe extern "C" fn js_console_dir_with_options(value: f64, options_value: 
     let default = InspectSettings::DEFAULT;
     let settings = InspectSettings {
         max_array_length: super::formatting::max_array_length_option(options_value),
+        max_string_length: super::formatting::max_string_length_option(options_value),
         break_length: super::formatting::break_length_option(options_value),
         depth: max_depth,
         colors,

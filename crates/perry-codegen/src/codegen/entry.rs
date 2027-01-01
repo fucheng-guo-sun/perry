@@ -27,7 +27,7 @@ mod async_module;
 mod folded_owners;
 mod module_frame;
 mod module_init;
-mod ns_populate;
+pub(super) mod ns_populate;
 mod shims;
 use shims::{collect_entry_env_literals, emit_plugin_abi_shim};
 
@@ -843,6 +843,8 @@ pub(super) fn compile_module_entry(
             }
             if write_barriers_enabled() {
                 blk.call_void("js_gc_write_barriers_emitted", &[(I32, "1")]);
+            } else {
+                blk.call_void("js_gc_write_barriers_omitted", &[]);
             }
             // macOS `.app` assets live in `Contents/Resources/`, but a Finder
             // launch starts at CWD=`/`. chdir there before any user code or
@@ -1302,7 +1304,7 @@ pub(super) fn compile_module_entry(
             inline_ctor_return: Vec::new(),
             recv_run: None,
             recv_run_store_member: false,
-            fn_ctor_run: None,
+            this_run: Default::default(),
             new_target_stack: Vec::new(),
             class_stack: Vec::new(),
             in_static_member: false,
@@ -1561,6 +1563,7 @@ pub(super) fn compile_module_entry(
             nonnegative_index_methods: &cross_module.nonnegative_index_methods,
             trusted_array_param_handles: HashMap::new(),
             versioned_indexed_loop_facts: Vec::new(),
+            in_rare_loop_copy: false,
             stable_packed_loop_facts: Vec::new(),
             pshape_tower_routable: &cross_module.pshape_tower_routable,
             proven_this: None,

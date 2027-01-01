@@ -147,9 +147,28 @@ fn apply_numeric_open_flags(opts: &mut fs::OpenOptions, flags: i32) -> bool {
     append_mode
 }
 
+/// The bits of `fs.constants` that `OpenOptions` models.
+#[cfg(not(unix))]
+pub(crate) mod open_bits {
+    pub(crate) const O_APPEND: i32 = 0x8;
+    #[cfg(windows)]
+    pub(crate) const O_CREAT: i32 = 0x100;
+    #[cfg(windows)]
+    pub(crate) const O_TRUNC: i32 = 0x200;
+    #[cfg(windows)]
+    pub(crate) const O_EXCL: i32 = 0x400;
+    #[cfg(not(windows))]
+    pub(crate) const O_CREAT: i32 = 0x200;
+    #[cfg(not(windows))]
+    pub(crate) const O_TRUNC: i32 = 0x400;
+    #[cfg(not(windows))]
+    pub(crate) const O_EXCL: i32 = 0x800;
+}
+
 #[cfg(not(unix))]
 fn apply_numeric_open_flags(opts: &mut fs::OpenOptions, flags: i32) -> bool {
-    let append_mode = flags & 0x8 != 0;
+    use open_bits::*;
+    let append_mode = flags & O_APPEND != 0;
     let access = flags & 0x3;
     match access {
         1 => {
@@ -162,12 +181,12 @@ fn apply_numeric_open_flags(opts: &mut fs::OpenOptions, flags: i32) -> bool {
             opts.read(true);
         }
     }
-    if flags & 0x200 != 0 && flags & 0x800 != 0 {
+    if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         opts.create_new(true);
-    } else if flags & 0x200 != 0 {
+    } else if flags & O_CREAT != 0 {
         opts.create(true);
     }
-    if flags & 0x400 != 0 {
+    if flags & O_TRUNC != 0 {
         opts.truncate(true);
     }
     if append_mode {
@@ -180,7 +199,7 @@ pub(crate) unsafe fn fs_open_sync_result(
     path_value: f64,
     flags_value: f64,
 ) -> Result<i32, (std::io::Error, String)> {
-    fs_open_sync_mode_result(
+    open_unchecked_flags(
         path_value,
         flags_value,
         f64::from_bits(crate::value::TAG_UNDEFINED),
@@ -207,6 +226,21 @@ pub(crate) unsafe fn fs_open_sync_mode_result(
     mode_value: f64,
 ) -> Result<i32, (std::io::Error, String)> {
     crate::fs::validate::validate_path("path", path_value);
+    let flags = crate::value::JSValue::from_bits(flags_value.to_bits());
+    if !flags.is_undefined() && !flags.is_null() {
+        super::require_open_flag(flags_value);
+    }
+    open_unchecked_flags(path_value, flags_value, mode_value)
+}
+
+/// The open of [`fs_open_sync_mode_result`] and of the streams, which report a
+/// failure as an event: a flag `open` does not know reads.
+unsafe fn open_unchecked_flags(
+    path_value: f64,
+    flags_value: f64,
+    mode_value: f64,
+) -> Result<i32, (std::io::Error, String)> {
+    crate::fs::validate::validate_path("path", path_value);
     let path_str = match decode_path_value(path_value) {
         Some(s) => s,
         None => {
@@ -228,7 +262,7 @@ pub(crate) unsafe fn fs_open_sync_mode_result(
     }
     let (mut opts, append_mode) = open_options_from_flags(flags_value);
     apply_open_mode(&mut opts, mode);
-    match opts.open(crate::agent_state::os_path(path_str.as_path())) {
+    match fs::open_with(&mut opts, path_str.as_path()) {
         Ok(file) => Ok(register_opened_file(file, &path_str, append_mode)),
         Err(err) => Err((err, path_str.into_text())),
     }
@@ -240,7 +274,8 @@ pub(crate) unsafe fn fs_open_sync_mode_result(
 const WRITE_INTENT_FLAGS: i32 =
     libc::O_ACCMODE | libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_APPEND;
 #[cfg(not(unix))]
-const WRITE_INTENT_FLAGS: i32 = 0x3 | 0x8 | 0x200 | 0x400 | 0x800;
+const WRITE_INTENT_FLAGS: i32 =
+    0x3 | open_bits::O_APPEND | open_bits::O_CREAT | open_bits::O_TRUNC | open_bits::O_EXCL;
 
 /// Whether an open with these flags can be served by the embedded registry.
 fn opens_read_only(flags_value: f64) -> bool {
@@ -251,7 +286,11 @@ fn opens_read_only(flags_value: f64) -> bool {
 }
 
 /// Register an opened file under a fresh synthetic fd.
-fn register_opened_file(file: impl Into<FdEntry>, path_str: &str, append_mode: bool) -> i32 {
+pub(super) fn register_opened_file(
+    file: impl Into<FdEntry>,
+    path_str: &str,
+    append_mode: bool,
+) -> i32 {
     crate::fs_hook_slots::install_fd();
     let fd = allocate_synthetic_fd();
     FD_REGISTRY.with(|r| {
@@ -279,7 +318,7 @@ pub(crate) fn fs_open_path_str_mode_result(
 ) -> Result<i32, std::io::Error> {
     let (mut opts, append_mode) = open_options_from_flag_str(flags);
     apply_open_mode(&mut opts, mode);
-    let file = opts.open(crate::agent_state::os_path_str(path_str))?;
+    let file = fs::open_with(&mut opts, path_str)?;
     Ok(register_opened_file(file, path_str, append_mode))
 }
 
@@ -688,7 +727,7 @@ pub(crate) fn readv_result(
 ) -> std::io::Result<f64> {
     // libuv refuses a vector of no buffers.
     if is_empty_vector(buffers_value) {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(einval_os_error());
     }
     let position = write_position(position_value);
     let buffers = array_ptr_from_value(buffers_value);
@@ -829,40 +868,57 @@ pub(crate) fn writev_result(
 }
 
 #[derive(Default, Clone, Copy)]
-struct StatFsFields {
+pub(super) struct StatFsFields {
     fs_type: u64,
-    bsize: u64,
-    frsize: u64,
-    blocks: u64,
-    bfree: u64,
-    bavail: u64,
+    pub(super) bsize: u64,
+    pub(super) frsize: u64,
+    pub(super) blocks: u64,
+    pub(super) bfree: u64,
+    pub(super) bavail: u64,
     files: u64,
     ffree: u64,
 }
 
+const STATFS_CLASS_ID: u32 = 0xFFFF_0098;
+const STATFS_KEYS: &[u8] = b"type\0bsize\0frsize\0blocks\0bfree\0bavail\0files\0ffree\0";
+
+/// An instance of Node's internal class `StatFs`, which `fs` does not export.
 unsafe fn build_statfs_object(fields: StatFsFields, bigint: bool) -> f64 {
-    let obj = crate::object::js_object_alloc(0, 8);
-    let set = |name: &str, v: f64| {
-        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-        crate::object::js_object_set_field_by_name(obj, key, v);
-    };
-    for (name, value) in [
-        ("type", fields.fs_type),
-        ("bsize", fields.bsize),
-        ("frsize", fields.frsize),
-        ("blocks", fields.blocks),
-        ("bfree", fields.bfree),
-        ("bavail", fields.bavail),
-        ("files", fields.files),
-        ("ffree", fields.ffree),
-    ] {
-        if bigint {
-            set(name, bigint_u64_value(value));
+    static NAME: std::sync::Once = std::sync::Once::new();
+    NAME.call_once(|| {
+        let name = "StatFs";
+        crate::object::js_register_class_name(STATFS_CLASS_ID, name.as_ptr(), name.len() as u32);
+    });
+    // In the order of `STATFS_KEYS`.
+    let values = [
+        fields.fs_type,
+        fields.bsize,
+        fields.frsize,
+        fields.blocks,
+        fields.bfree,
+        fields.bavail,
+        fields.files,
+        fields.ffree,
+    ];
+    let obj = crate::object::js_object_alloc_class_with_keys(
+        STATFS_CLASS_ID,
+        0,
+        values.len() as u32,
+        STATFS_KEYS.as_ptr(),
+        (STATFS_KEYS.len() - 1) as u32,
+    );
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let obj = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(obj as i64));
+    for (index, value) in values.into_iter().enumerate() {
+        let value = if bigint {
+            bigint_u64_value(value)
         } else {
-            set(name, value as f64);
-        }
+            value as f64
+        };
+        let record = crate::value::js_nanbox_get_pointer(obj.get_nanbox_f64());
+        crate::object::js_object_set_field_f64(record as *mut _, index as u32, value);
     }
-    f64::from_bits(crate::value::JSValue::pointer(obj as *const u8).bits())
+    obj.get_nanbox_f64()
 }
 
 #[cfg(any(
@@ -892,10 +948,106 @@ unsafe fn statfs_type(c_path: *const libc::c_char) -> u64 {
     target_os = "linux",
     target_os = "macos",
     target_os = "tvos",
-    target_os = "watchos"
+    target_os = "watchos",
+    windows
 )))]
 unsafe fn statfs_type(_c_path: *const libc::c_char) -> u64 {
     0
+}
+
+/// What the volume or the device of `file` tells under `class`.
+///
+/// # Safety
+/// `T` is the `repr(C)` record of `class`, and any bytes are a valid one.
+#[cfg(windows)]
+unsafe fn volume_information<T: Default>(file: &fs::File, class: i32) -> std::io::Result<T> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, RtlNtStatusToDosError};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryVolumeInformationFile(
+            file: HANDLE,
+            io_status: *mut IO_STATUS_BLOCK,
+            information: *mut std::ffi::c_void,
+            length: u32,
+            class: i32,
+        ) -> NTSTATUS;
+    }
+    let mut information = T::default();
+    // SAFETY: the handle is open for the whole call, and both out pointers are
+    // writable for the lengths that the call is given.
+    let status = unsafe {
+        let mut io_status: IO_STATUS_BLOCK = std::mem::zeroed();
+        NtQueryVolumeInformationFile(
+            file.as_raw_handle(),
+            &mut io_status,
+            (&raw mut information).cast(),
+            std::mem::size_of::<T>() as u32,
+            class,
+        )
+    };
+    if status < 0 {
+        // SAFETY: takes a number and gives a number.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(std::io::Error::from_raw_os_error(code as i32));
+    }
+    Ok(information)
+}
+
+/// Is `file` the null device? It has no metadata.
+#[cfg(windows)]
+pub(super) fn is_null_device(file: &fs::File) -> bool {
+    /// `FILE_FS_DEVICE_INFORMATION`
+    #[repr(C)]
+    #[derive(Default)]
+    struct Device {
+        kind: u32,
+        characteristics: u32,
+    }
+    const FILE_FS_DEVICE_INFORMATION_CLASS: i32 = 4;
+    // SAFETY: `Device` is the record of its class, integers only.
+    unsafe { volume_information::<Device>(file, FILE_FS_DEVICE_INFORMATION_CLASS) }
+        .is_ok_and(|device| device.kind == super::stats::FILE_DEVICE_NULL)
+}
+
+/// The volume that holds `path`, a file or a directory. Windows has no file
+/// system type number and no count of file nodes, so those fields stay 0.
+#[cfg(windows)]
+pub(super) fn windows_statfs(path: &std::path::Path) -> std::io::Result<StatFsFields> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+
+    /// `FILE_FS_FULL_SIZE_INFORMATION`
+    #[repr(C)]
+    #[derive(Default)]
+    struct FullSize {
+        total_units: i64,
+        caller_available_units: i64,
+        actual_available_units: i64,
+        sectors_per_unit: u32,
+        bytes_per_sector: u32,
+    }
+    const FILE_FS_FULL_SIZE_INFORMATION_CLASS: i32 = 7;
+
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    // SAFETY: `FullSize` is the record of its class, integers only.
+    let size: FullSize = unsafe { volume_information(&file, FILE_FS_FULL_SIZE_INFORMATION_CLASS) }?;
+    let unit = u64::from(size.sectors_per_unit) * u64::from(size.bytes_per_sector);
+    Ok(StatFsFields {
+        bsize: unit,
+        frsize: unit,
+        blocks: size.total_units as u64,
+        bfree: size.actual_available_units as u64,
+        bavail: size.caller_available_units as u64,
+        ..StatFsFields::default()
+    })
 }
 
 // node statfsSync: getValidatedPath, options.bigint, the StatFs record.
@@ -908,6 +1060,12 @@ pub extern "C" fn js_fs_statfs_sync_options(path_value: f64, options_value: f64)
     // OS error (`ENOENT`, …) with syscall `statfs`.
     crate::fs::validate::validate_path("path", path_value);
     let bigint = unsafe { options_bool_field(options_value, b"bigint") };
+    statfs_record(path_value, bigint)
+}
+
+/// `path_value` has passed `validate_path`: every throw is the error of the
+/// file system, which the callback form hands to its callback.
+pub(super) fn statfs_record(path_value: f64, bigint: bool) -> f64 {
     unsafe {
         let path = match decode_path_value(path_value) {
             Some(s) => s,
@@ -955,7 +1113,12 @@ pub extern "C" fn js_fs_statfs_sync_options(path_value: f64, options_value: f64)
             let err = std::io::Error::last_os_error();
             crate::exception::throw_core(fs_error(&err, "statfs", &path))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        match windows_statfs(&crate::agent_state::os_path(path.as_path())) {
+            Ok(fields) => build_statfs_object(fields, bigint),
+            Err(err) => crate::exception::throw_core(fs_error(&err, "statfs", &path)),
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             build_statfs_object(StatFsFields::default(), bigint)
@@ -1024,76 +1187,89 @@ pub(crate) fn dir_mark_closed(id: usize) {
     });
 }
 
+/// Why a directory refuses an operation. The error object is made after the
+/// borrow of `DIR_REGISTRY` ends: its allocation can collect, and the root
+/// scanner borrows the registry.
+type DirError = fn() -> crate::error::CoreError;
+
 pub(crate) fn dir_close_result(id: usize) -> Result<(), crate::error::CoreError> {
-    DIR_REGISTRY.with(|r| {
-        let mut reg = r.borrow_mut();
-        let Some(state) = reg.get_mut(&id) else {
-            return Err(dir_closed_error_value());
-        };
-        if state.closed {
-            return Err(dir_closed_error_value());
-        }
-        state.closed = true;
-        state.entries.clear();
-        Ok(())
-    })
+    DIR_REGISTRY
+        .with(|r| {
+            let mut reg = r.borrow_mut();
+            let Some(state) = reg.get_mut(&id) else {
+                return Err(dir_closed_error_value as DirError);
+            };
+            if state.closed {
+                return Err(dir_closed_error_value as DirError);
+            }
+            state.closed = true;
+            state.entries.clear();
+            Ok(())
+        })
+        .map_err(|error| error())
 }
 
 fn dir_close_sync_result(id: usize) -> Result<(), crate::error::CoreError> {
-    DIR_REGISTRY.with(|r| {
-        let mut reg = r.borrow_mut();
-        let Some(state) = reg.get_mut(&id) else {
-            return Err(dir_closed_error_value());
-        };
-        if state.closed {
-            return Err(dir_closed_error_value());
-        }
-        if state.operation_pending {
-            return Err(dir_concurrent_operation_error_value());
-        }
-        state.closed = true;
-        state.entries.clear();
-        Ok(())
-    })
+    DIR_REGISTRY
+        .with(|r| {
+            let mut reg = r.borrow_mut();
+            let Some(state) = reg.get_mut(&id) else {
+                return Err(dir_closed_error_value as DirError);
+            };
+            if state.closed {
+                return Err(dir_closed_error_value as DirError);
+            }
+            if state.operation_pending {
+                return Err(dir_concurrent_operation_error_value as DirError);
+            }
+            state.closed = true;
+            state.entries.clear();
+            Ok(())
+        })
+        .map_err(|error| error())
 }
 
 pub(crate) fn dir_read_next_result(id: usize) -> Result<Option<f64>, crate::error::CoreError> {
-    DIR_REGISTRY.with(|r| {
-        let mut reg = r.borrow_mut();
-        let Some(state) = reg.get_mut(&id) else {
-            return Err(dir_closed_error_value());
-        };
-        if state.closed {
-            return Err(dir_closed_error_value());
-        }
-        if state.index >= state.entries.len() {
-            return Ok(None);
-        }
-        let value = state.entries[state.index];
-        state.index += 1;
-        Ok(Some(value))
-    })
+    DIR_REGISTRY
+        .with(|r| {
+            let mut reg = r.borrow_mut();
+            let Some(state) = reg.get_mut(&id) else {
+                return Err(dir_closed_error_value as DirError);
+            };
+            if state.closed {
+                return Err(dir_closed_error_value as DirError);
+            }
+            if state.index >= state.entries.len() {
+                return Ok(None);
+            }
+            let value = state.entries[state.index];
+            state.index += 1;
+            Ok(Some(value))
+        })
+        .map_err(|error| error())
 }
 
 fn dir_read_next_sync_result(id: usize) -> Result<Option<f64>, crate::error::CoreError> {
-    DIR_REGISTRY.with(|r| {
-        let mut reg = r.borrow_mut();
-        let Some(state) = reg.get_mut(&id) else {
-            return Err(dir_closed_error_value());
-        };
-        if state.closed {
-            return Err(dir_closed_error_value());
-        }
-        if state.operation_pending {
-            return Err(dir_concurrent_operation_error_value());
-        }
-        if state.index >= state.entries.len() {
-            return Ok(None);
-        }
-        let value = state.entries[state.index];
-        state.index += 1;
-        Ok(Some(value))
-    })
+    DIR_REGISTRY
+        .with(|r| {
+            let mut reg = r.borrow_mut();
+            let Some(state) = reg.get_mut(&id) else {
+                return Err(dir_closed_error_value as DirError);
+            };
+            if state.closed {
+                return Err(dir_closed_error_value as DirError);
+            }
+            if state.operation_pending {
+                return Err(dir_concurrent_operation_error_value as DirError);
+            }
+            if state.index >= state.entries.len() {
+                return Ok(None);
+            }
+            let value = state.entries[state.index];
+            state.index += 1;
+            Ok(Some(value))
+        })
+        .map_err(|error| error())
 }
 
 pub(crate) fn dir_read_next(id: usize) -> f64 {
@@ -1130,17 +1306,19 @@ pub(crate) extern "C" fn dir_close_sync_impl(
 }
 
 fn dir_begin_async_operation(id: usize) -> Result<(), crate::error::CoreError> {
-    DIR_REGISTRY.with(|r| {
-        let mut reg = r.borrow_mut();
-        let Some(state) = reg.get_mut(&id) else {
-            return Err(dir_closed_error_value());
-        };
-        if state.closed {
-            return Err(dir_closed_error_value());
-        }
-        state.operation_pending = true;
-        Ok(())
-    })
+    DIR_REGISTRY
+        .with(|r| {
+            let mut reg = r.borrow_mut();
+            let Some(state) = reg.get_mut(&id) else {
+                return Err(dir_closed_error_value as DirError);
+            };
+            if state.closed {
+                return Err(dir_closed_error_value as DirError);
+            }
+            state.operation_pending = true;
+            Ok(())
+        })
+        .map_err(|error| error())
 }
 
 fn dir_clear_operation_pending(id: usize) {

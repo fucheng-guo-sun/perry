@@ -671,6 +671,12 @@ pub struct ElisionFacts {
     /// Class fields (class id, key) every store puts only `true`, `false`,
     /// `undefined` or `null` into (wpfacts `FieldFacts::nullish_booleans`).
     pub nullish_boolean_fields: KeySet<(u32, String)>,
+    /// (class id, storage key) of a private instance field every instance of
+    /// the class gets at one slot. The program's public keys are strings, so
+    /// a row of `classes` would also answer for a public key spelled like the
+    /// storage key; these rows answer for a private access alone
+    /// (`expr::private_facts`).
+    pub private_fields: Table<(u32, String), FactsField>,
     /// Class ids of the literal-shape classes whose template the facts admit
     /// as a value record (VR-2, `PERRY_FACTS_VALUE_RECORDS=1`):
     /// check mode claims their instances at birth and witnesses every
@@ -892,6 +898,10 @@ pub struct ElisionFacts {
     /// `Object.prototype` no store reaches. A read whose value is unused may
     /// be left out (`expr::method_site::pure_member_path`).
     pub pure_reads: SiteSet<(u32, String)>,
+    /// R-KNOWN-READ: the named reads (source offset, key) that give one value
+    /// at every receiver (wpfacts `known_reads_of`): the integer Number or
+    /// `None` for `undefined`, and whether the receiver may be nullish.
+    pub known_reads: SiteTable<(u32, String), (Option<i64>, bool)>,
     /// The named reads (source offset, key) proven to call a `URL.prototype`
     /// attribute getter (wpfacts `url_getter_reads_of`: every receiver a URL,
     /// no store reaches the getter). Codegen calls the getter's body
@@ -1019,6 +1029,7 @@ impl ElisionFacts {
             && self.has_own_calls.is_empty()
             && self.has_own_methods.is_empty()
             && self.pure_reads.is_empty()
+            && self.known_reads.is_empty()
             && self.url_getter_reads.is_empty()
             && self.accessors.is_empty()
             && self.method_calls.is_empty()

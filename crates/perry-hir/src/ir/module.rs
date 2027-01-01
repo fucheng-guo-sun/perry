@@ -18,6 +18,9 @@ pub struct ClassFamilySyntax {
     /// Direct descriptor reads included above, eligible for an own-property
     /// provenance proof on lowered HIR before transformations.
     pub descriptor_capability_uses: u32,
+    /// The original source names the cache of the CommonJS loader, so it can
+    /// remove a module, and the next `require` evaluates that one again.
+    pub names_module_cache: bool,
 
     /// Child class name -> (literal require specifier, named export).
     pub parents: std::collections::BTreeMap<String, (String, String)>,
@@ -41,6 +44,15 @@ pub fn program_is_cjs_closed<'a>(modules: impl IntoIterator<Item = &'a Module>) 
                 .as_ref()
                 .is_some_and(|s| s.module_capability_uses == 0)
         })
+}
+
+/// One ModuleRequest: a specifier and the phase it is imported in. The same
+/// specifier in both phases is two requests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ModuleRequest {
+    pub specifier: String,
+    /// Requested by `import defer`.
+    pub deferred: bool,
 }
 
 /// Source range of a user-visible local binding.
@@ -311,12 +323,12 @@ pub struct Module {
     /// zero means no prologue (the common case — fully inert). Populated by
     /// lowering (`lower_fn_decl` / `lower_fn_expr`).
     pub gen_param_prologue_len: std::collections::HashMap<crate::types::FuncId, usize>,
-    /// ESM [[RequestedModules]]: the specifier of every static `import` and
+    /// ESM [[RequestedModules]]: one request for every static `import` and
     /// `export ... from` declaration, in source order. Module evaluation
     /// visits dependencies in this order across imports AND re-exports
     /// (`export * from "./a"` above `import * as b from "./b"` evaluates `a`
     /// first); `topo_sort_non_entry_modules` follows it.
-    pub requested_modules: Vec<String>,
+    pub requested_modules: Vec<ModuleRequest>,
     /// Local names of TypeScript named/default imports that a top-level
     /// declaration of this module repeats. Each is the early
     /// `SyntaxError: Identifier 'x' has already been declared` only if the

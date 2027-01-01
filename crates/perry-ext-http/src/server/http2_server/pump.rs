@@ -7,8 +7,11 @@ use std::collections::VecDeque;
 
 use perry_ffi::{get_handle, get_handle_mut};
 
-use crate::server::http_server::{Expect, HttpPendingRequest, finalize_or_park_request};
+use crate::server::http_server::{
+    Expect, HttpPendingRequest, finalize_or_park_request, finalize_request_handles,
+};
 use crate::server::request::{IncomingMessage, handle_to_pointer_f64};
+use crate::server::turnloop_h2::target::Target;
 use crate::server::turnloop_serve as serve;
 use crate::server::types::js_promise_run_microtasks_await_loop;
 
@@ -64,6 +67,13 @@ pub(crate) fn process_pending_h2(mut pending: HttpPendingRequest) {
             return;
         }
     }
+    if is_h2
+        && let Some((target, id)) = h2_target(pending.response_handle())
+        && crate::server::turnloop_h2::stream::refuse_overfull(target, id)
+    {
+        finalize_request_handles(req_root.get(), res_root.get(), false);
+        return;
+    }
     let dropped = connection.as_ref().is_some_and(serve::past_limit);
     let event = match pending.expect {
         _ if dropped => "dropRequest",
@@ -81,6 +91,8 @@ pub(crate) fn process_pending_h2(mut pending: HttpPendingRequest) {
             event,
         ));
     }
+    // A `once` listener has left its list: the exchange holds it.
+    let request_listeners = exchange_roots.root_addrs(&request_listeners);
     // An HTTP/2 answer given before the body arrived ends after it.
     if is_h2 {
         crate::server::response_end::hold_tail(pending.response_handle());
@@ -107,6 +119,7 @@ pub(crate) fn process_pending_h2(mut pending: HttpPendingRequest) {
     }
     // Node emits `'request'` from the compat layer's own `'stream'` listener,
     // so a throw out of it also skips the server's other `'stream'` listeners.
+    let request_listeners: Vec<i64> = request_listeners.iter().map(|it| it.get()).collect();
     let mut thrown = emit_catching(server_this, &request_listeners, || {
         let socket = connection.as_ref().filter(|_| dropped);
         let second = socket.map_or_else(|| res_root.get(), |socket| socket.value());
@@ -140,13 +153,14 @@ pub(crate) fn process_pending_h2(mut pending: HttpPendingRequest) {
         // An HTTP/1.1 request's body reaches its stream after the `'request'`
         // callbacks run, as on the HTTP path (`server::process_pending`).
         crate::server::http_server::deliver_heap_body(req_root.get(), connection.as_ref());
+        // A once-listener has left the session: only this list names it.
         let of_session = own_stream_listeners(pending.response_handle());
+        let of_session = exchange_roots.root_addrs(&of_session);
         if !of_session.is_empty() && pending.h2_stream_handle == 0 {
             super::server_stream::of_compat(pending.response_handle());
             pending.h2_stream_handle = attached(pending.response_handle());
         }
         if announces || !of_session.is_empty() {
-            let of_session = exchange_roots.root_addrs(&of_session);
             let block = &pending.h2_stream_headers;
             let headers = exchange_roots.root_nanbox(headers::headers_object(block));
             let raw = exchange_roots.root_nanbox(headers::raw_headers(block));
@@ -159,6 +173,7 @@ pub(crate) fn process_pending_h2(mut pending: HttpPendingRequest) {
                     )
                 })
                 .unwrap_or_default();
+            let stream_listeners = exchange_roots.root_addrs(&stream_listeners);
             // Unless the listener asked for the stream already.
             if attached(pending.response_handle()) == 0 {
                 super::server_stream::attach_exchange(
@@ -173,6 +188,7 @@ pub(crate) fn process_pending_h2(mut pending: HttpPendingRequest) {
             // END_HEADERS, and END_STREAM.
             let flags = f64::from(4 | u32::from(ended));
             let stream = handle_to_pointer_f64(pending.h2_stream_handle);
+            let stream_listeners: Vec<i64> = stream_listeners.iter().map(|it| it.get()).collect();
             emit(server_this, &stream_listeners, || {
                 [stream, headers.get(), flags, raw.get()]
             });
@@ -221,6 +237,15 @@ pub(crate) fn process_pending_h2(mut pending: HttpPendingRequest) {
     pending.response = res_root.get();
     pending.request = req_root.get();
     finalize_or_park_request(&pending);
+}
+
+/// The HTTP/2 stream that `response` answers.
+fn h2_target(response: i64) -> Option<(Target, u32)> {
+    use crate::server::turnloop_route::ResponseConnection::H2Session;
+    match crate::server::response::response_state(response)?.turnloop? {
+        (H2Session(session), id) => Some((Target::Session(session), id as u32)),
+        _ => None,
+    }
 }
 
 /// The `'stream'` listeners of the session that `response` answers on, which
@@ -405,10 +430,12 @@ pub(super) fn event_handles(event: &Http2PendingEvent) -> (Option<i64>, Option<i
         | Http2PendingEvent::SessionSettingsEvent { session_handle, .. }
         | Http2PendingEvent::SessionSettingsCallback { session_handle, .. }
         | Http2PendingEvent::SessionPingCallback { session_handle, .. }
+        | Http2PendingEvent::SessionExtension { session_handle, .. }
         | Http2PendingEvent::SessionGoaway { session_handle, .. }
         | Http2PendingEvent::ClientError { session_handle, .. }
         | Http2PendingEvent::ClientIdentity { session_handle, .. }
         | Http2PendingEvent::ClientRefused { session_handle, .. }
+        | Http2PendingEvent::SessionFailed { session_handle }
         | Http2PendingEvent::SessionSocketError { session_handle, .. } => {
             (Some(*session_handle), None)
         }
@@ -426,16 +453,12 @@ pub(super) fn event_handles(event: &Http2PendingEvent) -> (Option<i64>, Option<i
     }
 }
 
-/// A session that failed: its streams end with the error first.
+/// A client session that failed: its streams end with the error first.
 fn fail_session(session_handle: i64, error: impl FnOnce() -> f64) {
     let scope = perry_ffi::TransientRootScope::enter();
     let error = scope.root_nanbox(error());
     super::session::destroy_streams(session_handle, Some(error.get()), None, true);
     unsafe { js_promise_run_microtasks_await_loop() };
-    if get_handle::<Http2SessionHandle>(session_handle).is_some_and(|it| it.session_type == 0) {
-        emit_destroy_error(session_handle, error.get());
-        return;
-    }
     let listeners = get_handle::<Http2SessionHandle>(session_handle)
         .and_then(|session| session.listeners.get("error").cloned())
         .unwrap_or_default();
@@ -559,6 +582,9 @@ fn dispatch_h2_event(event: Http2PendingEvent) {
                     &headers,
                 );
             }
+            if event == "response" && headers.iter().any(|(n, v)| n == ":status" && v == "421") {
+                super::origin_frames::misdirected(stream_handle);
+            }
             client_stream::on_headers(stream_handle, event, &headers, flags)
         }
         Http2PendingEvent::StreamData {
@@ -632,6 +658,10 @@ fn dispatch_h2_event(event: Http2PendingEvent) {
                 [null_value(), duration, buffer_value_from_bytes(&payload)]
             });
         }
+        Http2PendingEvent::SessionExtension {
+            session_handle,
+            received,
+        } => super::origin_frames::emit_received(session_handle, &received),
         Http2PendingEvent::SessionGoaway {
             session_handle,
             code,
@@ -640,7 +670,11 @@ fn dispatch_h2_event(event: Http2PendingEvent) {
         } => {
             let listeners = session_listeners(session_handle, "goaway");
             emit(handle_to_pointer_f64(session_handle), &listeners, || {
-                [code, last_stream_id, buffer_value_from_bytes(&opaque_data)]
+                let data = match opaque_data.is_empty() {
+                    true => f64::from_bits(TAG_UNDEFINED),
+                    false => buffer_value_from_bytes(&opaque_data),
+                };
+                [code, last_stream_id, data]
             });
             // Node closes the session after a NO_ERROR GOAWAY's listeners ran,
             // and destroys it after any other's.
@@ -672,6 +706,21 @@ fn dispatch_h2_event(event: Http2PendingEvent) {
             session_handle,
             reason,
         } => fail_session(session_handle, || reason),
+        // The error itself follows with the socket's `'close'`.
+        Http2PendingEvent::SessionFailed { session_handle } => {
+            // A stream that arrived with the failure is the program's first,
+            // which can listen to its error.
+            let server = get_handle::<Http2SessionHandle>(session_handle)
+                .filter(|session| session.session_type == 0)
+                .map(|session| session.server_handle);
+            while let Some(pending) = server.and_then(crate::server::turnloop_h2::take_pending) {
+                process_pending_h2(pending);
+            }
+            let error = get_handle::<Http2SessionHandle>(session_handle)
+                .map(|session| session.destroy_error)
+                .filter(|error| error.to_bits() != TAG_UNDEFINED);
+            super::session::destroy_streams(session_handle, error, None, true);
+        }
         Http2PendingEvent::SessionSocketError {
             session_handle,
             syscall,
@@ -738,10 +787,12 @@ mod tests {
             close_emitted: false,
             ping_sent: Default::default(),
             settings_sent: Default::default(),
-            timeout_callback: 0,
+            server_timeout: false,
+            closes_last: false,
             identity_callback: 0,
             turnloop_conn: 0,
             destroy_error: f64::from_bits(TAG_UNDEFINED),
+            origins: Default::default(),
         }
     }
 

@@ -568,9 +568,12 @@ fn holds_intrinsic(class_id: u32, key: &str) -> bool {
 /// own-property object with every other own data property — so `C.name` and
 /// `x.constructor.name` are one lookup in that object's shape. A static
 /// method or accessor of the same name is the class's own property instead,
-/// and a static field or `defineProperty` of that name replaces it.
+/// at the place of the intrinsic one, and a static field or `defineProperty`
+/// of that name replaces it.
 fn install_intrinsic_own_data(class_id: u32, key: &str) {
     if static_member_owns(class_id, key) {
+        install_declared_static_accessor_bytes(class_id, key.as_bytes());
+        install_declared_static_method_bytes(class_id, key.as_bytes());
         return;
     }
     let Some(value) = intrinsic_own_data_value(class_id, key) else {
@@ -1927,6 +1930,19 @@ pub(crate) fn class_static_entries(class_id: u32) -> Vec<(String, f64)> {
     let ptr = class_value_ptr(class_id) as usize;
     // SAFETY: as above.
     unsafe { crate::closure::props::bag_snapshot(ptr) }
+}
+
+/// Class `class_id`'s own enumerable string keys, data and accessor alike, in
+/// creation order: a key redefined as the other kind keeps its place.
+pub(crate) fn class_static_enumerable_names(class_id: u32) -> Vec<String> {
+    let ptr = class_value_ptr(class_id) as usize;
+    // SAFETY: as above.
+    let mut names = unsafe { crate::closure::props::bag_own_key_names(ptr) };
+    names.retain(|name| match class_static_own_accessor(class_id, name) {
+        Some((_, enumerable, _)) => enumerable,
+        None => !super::class_registry::class_static_key_is_non_enumerable(class_id, name),
+    });
+    names
 }
 
 #[cfg(test)]

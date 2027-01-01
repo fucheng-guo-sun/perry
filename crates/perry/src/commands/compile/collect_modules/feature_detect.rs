@@ -38,14 +38,14 @@ use module_scans::{
     module_reads_process_by_value, module_registers_computed_process_event,
     module_uses_bigint_typed_array, module_uses_global_math, module_uses_json_format,
     module_uses_process_object, module_uses_webassembly_namespace, performance_now_calls,
-    stmts_any_expr,
+    reads_global_object, stmts_any_expr,
 };
 use std::path::Path;
 use text_gates::{
-    debug_hir_uses_bun_serve, debug_hir_uses_collation, debug_hir_uses_get_builtin_module,
-    debug_hir_uses_regex, debug_hir_uses_string_normalization, debug_hir_uses_url_engine,
-    debug_hir_uses_web_compression_stream, debug_hir_uses_zlib_brotli, debug_hir_uses_zlib_zstd,
-    module_hir_debug,
+    debug_hir_names_serve_member, debug_hir_uses_bun_serve, debug_hir_uses_collation,
+    debug_hir_uses_get_builtin_module, debug_hir_uses_regex, debug_hir_uses_string_normalization,
+    debug_hir_uses_url_engine, debug_hir_uses_web_compression_stream, debug_hir_uses_zlib_brotli,
+    debug_hir_uses_zlib_zstd, module_hir_debug,
 };
 
 #[path = "feature_detect/computed_members.rs"]
@@ -236,7 +236,6 @@ const BYTE_MODULES: &[&str] = &[
     "stream/consumers",
     "string_decoder",
     "ws",
-    "better-sqlite3",
     "bun:sqlite",
     // Well-known providers whose code is not in this repo.
     "pg",
@@ -527,6 +526,12 @@ fn module_features(
     // has no transport, and `postMessage` delivered nothing.
     found.needs_stdlib |= globals_are_perrys && hir_debug.contains(r#""BroadcastChannel""#);
     found.reaches_process_stdio |= perry_hir::stdio_reach::reaches_stdio_value(hir_module);
+    perry_hir::for_each_module_expr(hir_module, &mut |expr| {
+        found.reads_console_or_process_member |= matches!(expr,
+            perry_hir::Expr::PropertyGet { object, property, .. }
+                if matches!(property.as_str(), "process" | "console")
+                    && !matches!(object.as_ref(), perry_hir::Expr::GlobalGet(_)));
+    });
     found.uses_os |= global_object::may_escape(hir_module)
         || hir_debug
             .as_bytes()
@@ -624,7 +629,7 @@ fn module_features(
         found.uses_global_webfetch = true;
     }
     if hir_debug.contains("Proxy")
-        || hir_debug.contains("GlobalThisExpr")
+        || reads_global_object(&hir_debug)
         || hir_debug.contains("property: \"globalThis\"")
     {
         found.uses_proxy = true;
@@ -636,6 +641,10 @@ fn module_features(
         || hir_debug.contains("bigint")
         || hir_debug.contains("Buffer")
         || hir_debug.contains("BigUint64")
+        // The name that the methods of a Buffer have: `readBigUInt64LE`.
+        || hir_debug.contains("BigUInt64")
+        // `hrtime[k]()` can be `hrtime.bigint()`.
+        || (computed.opaque_members && hir_debug.contains("hrtime"))
         || hir_debug.contains("GlobalThisExpr")
         || module_uses_bigint_typed_array(hir_module)
         || hir_debug.contains("property: \"globalThis\"")
@@ -939,6 +948,7 @@ fn module_features(
         if debug_hir_uses_bun_serve(&hir_debug) {
             found.native_module_imports.insert("http".to_string());
         }
+        found.names_serve_member = debug_hir_names_serve_member(&hir_debug);
     }
 
     // A timer, abort deadline or agent can wait without a native-module import.

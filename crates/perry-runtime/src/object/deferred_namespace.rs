@@ -26,10 +26,12 @@ unsafe fn evaluate(value: f64) -> f64 {
     let receiver = scope.root_nanbox_f64(value);
     let obj = JSValue::from_bits(receiver.get_nanbox_u64()).as_pointer::<ObjectHeader>();
     let keys = object_keys(obj);
-    let pos = keys_find_private_slot_by_bytes(keys.arr(), keys.count(), EVALUATE_SLOT)
+    let pos = keys_find_private_slot_by_bytes(keys, keys.count(), EVALUATE_SLOT)
         .expect("deferred namespace evaluator slot");
     let address = key_attrs::private_element_word(obj, keys.storage_slot(pos))
         .expect("deferred namespace evaluator value");
+    #[cfg(feature = "pheap-audit")]
+    crate::pheap::audit::held::entering();
     // NOT-A-JS-BODY: this is the compiler's own `double ()` module evaluator,
     // which takes no callee and no receiver, so it is not a JS function body.
     let callback: extern "C" fn() -> f64 = std::mem::transmute(address as usize);
@@ -139,6 +141,11 @@ pub(crate) fn enumerable_keys(receiver: f64) -> Option<*mut crate::ArrayHeader> 
     })
 }
 
+/// A new object with the enumerable exports of a deferred namespace.
+pub(crate) fn enumerable_copy(receiver: f64) -> Option<f64> {
+    is_deferred(receiver).then(|| unsafe { super::assign::js_object_assign_fresh(receiver) })
+}
+
 /// Create an unevaluated namespace. Its callback is immutable native code and
 /// returned namespace is held by the module, so neither requires a side table.
 #[unsafe(no_mangle)]
@@ -151,7 +158,7 @@ pub extern "C" fn js_create_deferred_namespace(evaluate: i64) -> f64 {
         });
         obj.with_mut_ptr::<ObjectHeader, _>(|current| {
             let keys = object_keys(current);
-            let pos = keys_find_private_slot_by_bytes(keys.arr(), keys.count(), EVALUATE_SLOT)
+            let pos = keys_find_private_slot_by_bytes(keys, keys.count(), EVALUATE_SLOT)
                 .expect("new evaluator private slot");
             let slot = keys.storage_slot(pos);
             assert!(slot < object_live_slot_count(current));
@@ -194,6 +201,11 @@ pub extern "C" fn js_create_deferred_namespace(evaluate: i64) -> f64 {
         obj.with_mut_ptr::<ObjectHeader, _>(|obj_ptr| {
             super::proto_validity::mark_exotic_read_receiver(obj_ptr as usize)
         });
+        // Its layout lists none of the exports: a spread and a rest read by key.
+        obj.with_mut_ptr::<ObjectHeader, _>(|obj_ptr| {
+            (*crate::gc::header_from_trusted_user_ptr(obj_ptr as *const u8).cast_mut())
+                ._reserved |= crate::gc::OBJ_FLAG_HAS_DESCRIPTORS;
+        });
         // Exotic-read marking moves prototype authority into metadata. Null
         // has no shape identity word to copy, so publish its explicit link
         // through the existing prototype funnel after that transition.
@@ -214,45 +226,41 @@ pub extern "C" fn js_deferred_namespace_not_ready() -> f64 {
 }
 
 crate::perry_thread_local! {
-    // Only compiler-owned guard addresses for the current pure readiness walk.
-    // No JS heap pointers or persistent module state are cached here.
-    static READY_STACK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    // The guard addresses the current readiness walk has seen, sorted; empty
+    // between walks. No JS heap pointers or module state are cached here.
+    static READY_SEEN: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Cycle-safe ReadyForSyncExecution over generated, non-evaluating callbacks.
+/// ReadyForSyncExecution over generated, non-evaluating callbacks, in a program
+/// without top-level await. A module is asked once in a walk: a repeat is a
+/// cycle or a module that several others request.
 ///
 /// # Safety
 /// guard is a live generated per-heap byte and dependencies is an extern C
 /// function returning i32, containing only calls to this readiness protocol.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_deferred_module_ready(
-    guard: i64,
-    dependencies: i64,
-    has_tla: i32,
-) -> i32 {
-    // A zero guard means the program has no per-module init byte to inspect.
-    match if guard == 0 { 0 } else { *(guard as *const u8) } {
+pub unsafe extern "C" fn js_deferred_module_ready(guard: i64, dependencies: i64) -> i32 {
+    match *(guard as *const u8) {
         2 => return 1,
         1 => return 0,
-        _ if has_tla != 0 => return 0,
         _ => {}
     }
-    let entered = READY_STACK.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        if stack.contains(&(guard as usize)) {
-            return false;
+    let (outermost, first) = READY_SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let outermost = seen.is_empty();
+        let place = seen.binary_search(&(guard as usize));
+        if let Err(at) = place {
+            seen.insert(at, guard as usize);
         }
-        stack.push(guard as usize);
-        true
+        (outermost, place.is_err())
     });
-    if !entered {
+    if !first {
         return 1;
     }
     let callback: extern "C" fn() -> i32 = std::mem::transmute(dependencies as usize);
     let ready = callback();
-    READY_STACK.with(|stack| {
-        let popped = stack.borrow_mut().pop();
-        debug_assert_eq!(popped, Some(guard as usize));
-    });
+    if outermost {
+        READY_SEEN.with(|seen| std::mem::take(&mut *seen.borrow_mut()));
+    }
     ready
 }

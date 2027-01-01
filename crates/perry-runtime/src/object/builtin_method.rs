@@ -48,6 +48,14 @@ unsafe fn slow(
     args: &[f64],
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
+    use crate::codegen_abi::METHOD_SITE_LOOKED_UP;
+    if site & METHOD_SITE_LOOKED_UP != 0
+        && let Some(result) =
+            super::method_call::call_replaced_method(recv, method_id, args, callee_text)
+    {
+        return result;
+    }
+    let site = site & !METHOD_SITE_LOOKED_UP;
     let atom = (key & POINTER_MASK) as *const crate::StringHeader;
     if super::layout_probe::family_of(recv).is_some()
         && crate::value::is_heap_string_bits(key)
@@ -1505,7 +1513,7 @@ pub unsafe extern "C-unwind" fn js_bm_slice0(
     slow(site, recv, key, method_id, &args, callee_text)
 }
 
-/// `recv.slice(a0)` (families AS).
+/// `recv.slice(a0)` (families AS, Buffer).
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_bm_slice1(
     site: u64,
@@ -1521,11 +1529,15 @@ pub unsafe extern "C-unwind" fn js_bm_slice1(
     if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_slice1(recv, a0);
     }
+    let view = crate::buffer::js_buffer_view_direct(recv, a0, UNDEFINED);
+    if view.to_bits() != crate::value::TAG_HOLE {
+        return view;
+    }
     let args: [f64; 1] = [a0];
     slow(site, recv, key, method_id, &args, callee_text)
 }
 
-/// `recv.slice(a0, a1)` (families AS).
+/// `recv.slice(a0, a1)` (families AS, Buffer).
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_bm_slice2(
     site: u64,
@@ -1541,6 +1553,10 @@ pub unsafe extern "C-unwind" fn js_bm_slice2(
     }
     if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_slice2(recv, a0, a1);
+    }
+    let view = crate::buffer::js_buffer_view_direct(recv, a0, a1);
+    if view.to_bits() != crate::value::TAG_HOLE {
+        return view;
     }
     let args: [f64; 2] = [a0, a1];
     slow(site, recv, key, method_id, &args, callee_text)
@@ -1938,6 +1954,8 @@ const FAMILY_ARRAY: u64 = 2;
 const FAMILY_MAP: u64 = 4;
 const FAMILY_SET: u64 = 8;
 const FAMILY_BYTES: u64 = 32;
+/// A Node Buffer alone: the names `Buffer.prototype` defines itself.
+const FAMILY_BUFFER: u64 = 64;
 
 crate::cteval!(dispatch);
 /// The lookup half of a split method call (#11910) whose key names a builtin
@@ -1980,7 +1998,9 @@ pub unsafe extern "C-unwind" fn js_bm_lookup(
                     || (families & FAMILY_SET != 0 && weak_ok(recv, WEAKSET))
             }
             t if is_byte_view_receiver_type(t) => {
-                families & FAMILY_BYTES != 0 && byte_view_ok(recv)
+                (families & FAMILY_BYTES != 0 && byte_view_ok(recv))
+                    || (families & FAMILY_BUFFER != 0
+                        && crate::buffer::js_buffer_numeric_plain(recv) != 0)
             }
             _ => false,
         };

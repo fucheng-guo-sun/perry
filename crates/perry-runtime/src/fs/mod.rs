@@ -36,6 +36,7 @@ pub use dir_glob_watch::*;
 mod fd_entry;
 use fd_entry::FdEntry;
 mod fd_ops;
+mod fd_source;
 pub(crate) mod io_args;
 pub use fd_ops::*;
 pub(crate) use io_args::*;
@@ -111,6 +112,28 @@ fn inherited_unix_fds() -> Vec<i32> {
     fds
 }
 
+/// The descriptors above stderr this process was started with: the open slots
+/// of the CRT table its parent passed. `libc::get_osfhandle` cannot be asked
+/// instead, since it ends the process at a closed descriptor. The fork channel
+/// is the transport's, which has closed the slot.
+#[cfg(windows)]
+fn inherited_crt_handles() -> Vec<(i32, std::os::windows::io::RawHandle)> {
+    use windows_sys::Win32::System::Threading::{GetStartupInfoW, STARTUPINFOW};
+    // SAFETY: the call fills `info`, and its table stays valid for the process.
+    let table = unsafe {
+        let mut info: STARTUPINFOW = std::mem::zeroed();
+        GetStartupInfoW(&mut info);
+        if info.lpReserved2.is_null() {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts(info.lpReserved2, info.cbReserved2 as usize)
+    };
+    crate::child_process::windows_fork::crt_descriptors(table)
+        .into_iter()
+        .filter(|(fd, _)| *fd > 2 && Some(*fd) != crate::process::ipc_channel_fd())
+        .collect()
+}
+
 /// Seed the registry with the process-standard descriptors.
 ///
 /// `allocate_synthetic_fd` hands out ids from 100 up, so 0/1/2 were never
@@ -136,7 +159,7 @@ fn std_fd_registry() -> FdTable {
     }
     #[allow(unused_mut)] // populated only by the Unix descriptor-duplication arm
     let mut map = FdTable::default();
-    // Unix: descriptors above stderr that the process inherited across exec
+    // Descriptors above stderr that the process inherited across exec
     // are the program's fds 3.., as in Node (a parent's `stdio[3]` pipe, a
     // shell's `3<file`). Their entries are `FdEntry::Adopted`: they name the
     // descriptor itself, with no duplicate, but never close it on drop (thread
@@ -175,6 +198,9 @@ fn std_fd_registry() -> FdTable {
                 map.insert(fd, fs::File::from(duplicate));
             }
         }
+        if !INHERITED_FDS_CLAIMED.swap(true, Ordering::AcqRel) {
+            adopt_inherited_fds(&mut map);
+        }
     }
     // WASI has no `dup`: the registry entry wraps the descriptor itself, so
     // `closeSync(1)` closes stdout, as it does in Node. The single-threaded
@@ -206,6 +232,27 @@ fn adopt_inherited_fds(map: &mut FdTable) {
     }
     if let Some(&highest) = inherited.iter().max() {
         NEXT_FD.fetch_max(highest + 1, Ordering::Relaxed);
+    }
+}
+
+/// As on unix, for the slots of the CRT table.
+#[cfg(windows)]
+fn adopt_inherited_fds(map: &mut FdTable) {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    for (fd, handle) in inherited_crt_handles() {
+        // A child gets only what its `stdio` names; a stray copy in it would
+        // keep the peer of a pipe from its EOF.
+        // SAFETY: the handle is one this process was started with. The entry is
+        // `Adopted`, so it never closes it by itself.
+        let file = unsafe {
+            if SetHandleInformation(handle.cast(), HANDLE_FLAG_INHERIT, 0) == 0 {
+                continue;
+            }
+            fs::File::from_raw_handle(handle)
+        };
+        map.insert(fd, FdEntry::Adopted(std::mem::ManuallyDrop::new(file)));
+        NEXT_FD.fetch_max(fd + 1, Ordering::Relaxed);
     }
 }
 
@@ -241,7 +288,7 @@ thread_local! {
 }
 
 static NEXT_FD: AtomicI32 = AtomicI32::new(100);
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static INHERITED_FDS_CLAIMED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -260,6 +307,8 @@ mod fd_sync_error_tests;
 mod file_mode_tests;
 #[cfg(test)]
 mod options_value_tests;
+#[cfg(all(test, windows))]
+mod statfs_windows_tests;
 
 pub(crate) fn scan_fs_handle_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     scan_filehandle_roots_mut(visitor);
@@ -288,6 +337,14 @@ pub(crate) fn fd_is_registered(fd: i32) -> bool {
 /// must never reach a syscall.
 pub(crate) fn fd_is_embedded(fd: i32) -> bool {
     FD_REGISTRY.with(|r| r.borrow().get(&fd).is_some_and(FdEntry::is_embedded))
+}
+
+/// Give `file` a descriptor number of its own.
+#[cfg(windows)]
+pub(crate) fn register_file(file: fs::File) -> i32 {
+    let fd = allocate_synthetic_fd();
+    FD_REGISTRY.with(|r| r.borrow_mut().insert(fd, file));
+    fd
 }
 
 /// Move a program descriptor out of the registry to a new owner (a
@@ -633,61 +690,25 @@ pub(crate) fn read_file_encoding(options_value: f64) -> Option<String> {
     }
 }
 
-fn read_file_flag(options_value: f64) -> String {
+/// The open of `readFile`. A `flag` is a string or the bits of open(2).
+fn read_file_open_options(options_value: f64) -> fs::OpenOptions {
     let value = crate::value::JSValue::from_bits(options_value.to_bits());
     if value.is_undefined() || value.is_null() || js_string_value(options_value).is_some() {
-        return "r".to_string();
+        return open_options_from_flag_str("r").0;
     }
     let flag = unsafe { options_field_value(options_value, b"flag") };
     match flag.filter(|flag| !flag.is_null() && !flag.is_undefined()) {
-        Some(flag) => checked_flag(f64::from_bits(flag.bits()), "r"),
-        None => file_options_flag(options_value, "r"),
+        Some(flag) => {
+            let given = f64::from_bits(flag.bits());
+            // `fs.promises` reads an empty one as "r"; the other two refuse it.
+            if js_string_value(given).is_some_and(|text| text.is_empty()) {
+                return open_options_from_flag_str("r").0;
+            }
+            require_open_flag(given);
+            open_options_from_flags(given).0
+        }
+        None => open_options_from_flag_str(&file_options_flag(options_value, "r")).0,
     }
-}
-
-/// A `flag` option that is present. As in node's `stringToFlags`, a value that
-/// is neither a string nor an integer throws.
-fn checked_flag(flag: f64, default_flag: &str) -> String {
-    if let Some(text) = js_string_value(flag) {
-        return if text.is_empty() {
-            default_flag.to_string()
-        } else {
-            text
-        };
-    }
-    if crate::value::JSValue::from_bits(flag.to_bits()).is_number() {
-        crate::validators::validate_int32(flag, "flags", i32::MIN, i32::MAX);
-        return default_flag.to_string();
-    }
-    crate::validators::throw_invalid_arg_value_inspected("flags", "is invalid", flag)
-}
-
-fn open_file_for_read_flag(
-    path: impl AsRef<std::path::Path>,
-    flag: &str,
-) -> std::io::Result<fs::File> {
-    use std::fs::OpenOptions;
-    let mut opts = OpenOptions::new();
-    match flag {
-        "r" | "rs" | "sr" => {
-            opts.read(true);
-        }
-        "r+" | "rs+" | "sr+" => {
-            opts.read(true).write(true);
-        }
-        // Perry keeps errors coarse in this layer, but matching the common
-        // Node/Bun/Deno readFile flag surface is useful for parity tests.
-        "w+" => {
-            opts.read(true).write(true).create(true).truncate(true);
-        }
-        "a+" => {
-            opts.read(true).append(true).create(true);
-        }
-        _ => {
-            opts.read(true);
-        }
-    }
-    opts.open(crate::agent_state::os_path(path.as_ref()))
 }
 
 // node writeFileSync: getOptions (encoding, signal), validateBoolean(flush),
@@ -883,11 +904,16 @@ pub extern "C" fn js_fs_mkdir_sync(path_value: f64) -> i32 {
 /// The directory node's recursive mkdir creates first, spelled as node's
 /// MKDirpSync spells it: the path itself, or a prefix of it cut at a path
 /// separator, walking up while the OS parent is missing. None when the path
-/// already exists (node returns undefined then).
+/// already exists (node returns undefined then). On Windows node gives the
+/// resolved path with the verbatim prefix it hands to the system.
 fn mkdirp_first_created(path: &std::path::Path) -> Option<String> {
     if fs::path_exists(path) {
         return None;
     }
+    #[cfg(windows)]
+    let resolved = crate::path::resolve_win32_str(&path.to_string_lossy());
+    #[cfg(windows)]
+    let path = std::path::Path::new(&resolved);
     #[cfg(windows)]
     let is_sep = |c: &u8| *c == b'/' || *c == b'\\';
     #[cfg(not(windows))]
@@ -902,14 +928,15 @@ fn mkdirp_first_created(path: &std::path::Path) -> Option<String> {
         let parent_missing = at(cur)
             .parent()
             .is_some_and(|p| !p.as_os_str().is_empty() && !fs::path_exists(p));
-        if !parent_missing {
-            return Some(at(cur).to_string_lossy().into_owned());
-        }
         match cur.iter().rposition(is_sep) {
-            Some(i) if i > 0 => cur = &cur[..i],
-            _ => return Some(at(cur).to_string_lossy().into_owned()),
+            Some(i) if i > 0 && parent_missing => cur = &cur[..i],
+            _ => break,
         }
     }
+    let first = at(cur).to_string_lossy();
+    #[cfg(windows)]
+    let first = crate::path::win32_to_namespaced_path(&first);
+    Some(first.into())
 }
 
 /// `Ok(Some(path))`: recursive mkdir created `path` first (node's return
@@ -926,7 +953,11 @@ pub(crate) unsafe fn js_fs_mkdir_result(
         None => validate::throw_invalid_path_arg("path", path_value),
     };
     let recursive = options_bool_field(options_value, b"recursive");
+    #[cfg(unix)]
     let mode = mkdir_mode_from_options(options_value, mode_field_name);
+    // Without a mode to give, the option is still validated.
+    #[cfg(not(unix))]
+    mkdir_mode_from_options(options_value, mode_field_name);
     let first = if recursive {
         mkdirp_first_created(path_str.as_path())
     } else {
@@ -943,7 +974,15 @@ pub(crate) unsafe fn js_fs_mkdir_result(
     }
     match builder.create(crate::agent_state::os_path(path_str.as_path())) {
         Ok(()) => Ok(first),
-        Err(err) => Err(fs_error(&err, "mkdir", &path_str)),
+        Err(err) => {
+            // The file is not the path itself but one of its parents.
+            let below_file = first.is_some() && err.kind() == std::io::ErrorKind::AlreadyExists;
+            let err = match below_file {
+                true => std::io::ErrorKind::NotADirectory.into(),
+                false => err,
+            };
+            Err(fs_error(&err, "mkdir", &path_str))
+        }
     }
 }
 
@@ -1045,7 +1084,18 @@ pub(crate) unsafe fn js_fs_chmod_result(
             Err(err) => Err(fs_error(&err, "chmod", &path_str)),
         }
     }
-    #[cfg(not(unix))]
+    // Windows has one such bit: a file that nobody may write.
+    #[cfg(windows)]
+    {
+        fs::metadata(&path_str)
+            .and_then(|meta| {
+                let mut permissions = meta.permissions();
+                permissions.set_readonly(mode as u32 & 0o200 == 0);
+                fs::set_permissions(&path_str, permissions)
+            })
+            .map_err(|err| fs_error(&err, "chmod", &path_str))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path_str, mode);
         Ok(())
@@ -1476,24 +1526,37 @@ fn open_file_for_write(
     let scope = crate::gc::RuntimeHandleScope::new();
     let options = scope.root_nanbox_f64(options_value);
     let mode = write_mode_from_options(options.get_nanbox_f64());
-    let given = |name: &[u8]| {
-        unsafe { options_field_value(options.get_nanbox_f64(), name) }
-            .map(|flag| f64::from_bits(flag.bits()))
-            .filter(|flag| crate::value::js_is_truthy(*flag) != 0)
-    };
-    let (mut open, _) = match given(b"flag").or_else(|| given(b"flags")) {
+    let (mut open, _) = match given_flag(options.get_nanbox_f64()) {
         Some(flag) => {
-            let known = js_string_value(flag).is_none_or(|text| is_open_flag(&text));
-            if !known {
-                crate::validators::throw_invalid_arg_value_inspected("flags", "is invalid", flag);
-            }
-            checked_flag(flag, default_flag);
+            require_open_flag(flag);
             open_options_from_flags(flag)
         }
         None => open_options_from_flag_str(default_flag),
     };
     apply_open_mode(&mut open, mode);
-    open.open(crate::agent_state::os_path(path.as_ref()))
+    fs::open_with(&mut open, path)
+}
+
+/// The `flag` option of a whole-file operation; a falsy one is the default.
+pub(crate) fn given_flag(options_value: f64) -> Option<f64> {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let options = scope.root_nanbox_f64(options_value);
+    let given = |name: &[u8]| {
+        unsafe { options_field_value(options.get_nanbox_f64(), name) }
+            .map(|flag| f64::from_bits(flag.bits()))
+            .filter(|flag| crate::value::js_is_truthy(*flag) != 0)
+    };
+    given(b"flag").or_else(|| given(b"flags"))
+}
+
+/// Throws, as node's `stringToFlags`, for a flag that is neither one of its
+/// strings nor an integer.
+pub(crate) fn require_open_flag(flag: f64) {
+    if crate::value::JSValue::from_bits(flag.to_bits()).is_number() {
+        crate::validators::validate_int32(flag, "flags", i32::MIN, i32::MAX);
+    } else if !js_string_value(flag).is_some_and(|text| is_open_flag(&text)) {
+        crate::validators::throw_invalid_arg_value_inspected("flags", "is invalid", flag)
+    }
 }
 
 /// The strings node's `stringToFlags` knows.
@@ -1641,16 +1704,20 @@ pub(crate) unsafe fn js_fs_access_result(
     }
     #[cfg(not(unix))]
     {
-        let _ = mode;
-        if crate::agent_state::fs::path_exists(&path_str) {
-            Ok(())
-        } else {
-            Err(fs_error(
-                &std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
-                "access",
-                &path_str,
-            ))
-        }
+        const W_OK: i32 = 2;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        fs::metadata(&path_str)
+            .and_then(|meta| {
+                let denied = cfg!(windows)
+                    && mode & W_OK != 0
+                    && meta.is_file()
+                    && meta.permissions().readonly();
+                match denied {
+                    true => Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED)),
+                    false => Ok(()),
+                }
+            })
+            .map_err(|err| fs_error(&err, "access", &path_str))
     }
 }
 
@@ -1706,6 +1773,37 @@ pub(crate) fn real_path(path: impl AsRef<std::path::Path>) -> std::io::Result<st
     Ok(real)
 }
 
+/// The step at which Node's walk along `path` fails: its `lstat` of the first
+/// component that is not there, or its `stat` of a link that leads nowhere.
+fn realpath_failure(path: &str) -> Option<(std::io::Error, &'static str, String)> {
+    #[cfg(windows)]
+    let path = &crate::path::resolve_win32_str(path);
+    let whole = std::path::absolute(crate::agent_state::os_path_str(path)).ok()?;
+    let mut walked = std::path::PathBuf::new();
+    for component in whole.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                walked.pop();
+                continue;
+            }
+            _ => walked.push(component),
+        }
+        if let std::path::Component::Prefix(_) = component {
+            continue;
+        }
+        let failed = |err, syscall| Some((err, syscall, walked.to_string_lossy().into_owned()));
+        match std::fs::symlink_metadata(&walked) {
+            Err(err) => return failed(err, "lstat"),
+            Ok(meta) if meta.is_symlink() => match std::fs::metadata(&walked) {
+                Err(err) => return failed(err, "stat"),
+                Ok(_) => walked = real_path(&walked).ok()?,
+            },
+            Ok(_) => {}
+        }
+    }
+    None
+}
+
 fn realpath_bytes_result(
     path_value: f64,
     syscall: &'static str,
@@ -1720,7 +1818,13 @@ fn realpath_bytes_result(
             Ok(p) => Ok(p.into_os_string().into_encoded_bytes()),
             #[cfg(windows)]
             Ok(p) => Ok(p.to_string_lossy().as_bytes().to_vec()),
-            Err(err) => Err(fs_error(&err, syscall, &path_str)),
+            Err(err) => {
+                let step = (syscall == "lstat").then(|| realpath_failure(&path_str));
+                Err(match step.flatten() {
+                    Some((err, syscall, path)) => fs_error(&err, syscall, &path),
+                    None => fs_error(&err, syscall, &path_str),
+                })
+            }
         }
     }
 }

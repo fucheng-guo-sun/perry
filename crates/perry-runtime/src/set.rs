@@ -73,7 +73,7 @@ pub(crate) fn set_foreach_unwind_to(sp: usize) {
     });
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) fn set_foreach_restore_depth(depth: usize) {
     SET_FOREACH_STACK.with(|stack| {
         stack.borrow_mut().restore_depth(depth);
@@ -168,10 +168,7 @@ pub(crate) fn test_set_side_deallocation_snapshot() -> (u64, u64) {
 
 mod store;
 use store::{SetStore, alloc_store};
-pub(crate) use store::{
-    finalize_owned_store, owned_element_slot_range, owned_store_moved_for_gc,
-    refresh_elements_alias,
-};
+pub(crate) use store::{finalize_owned_store, owned_element_slot_range, refresh_elements_alias};
 
 #[cfg(test)]
 thread_local! {
@@ -224,25 +221,6 @@ fn rebuild_set_index(set: *mut SetHeader) {
     unsafe {
         index::rebuild_index(set);
     }
-}
-
-pub(crate) fn set_header_moved_for_gc(old_addr: usize, new_addr: usize) {
-    if old_addr == 0 || new_addr == 0 || old_addr == new_addr {
-        return;
-    }
-    unsafe {
-        // GC_STORE_AUDIT(POINTER_FREE): ownership transferred to the live copy.
-        let old = old_addr as *mut SetHeader;
-        (*old).store = ptr::null_mut();
-        (*old).elements = ptr::null_mut();
-    }
-    SET_FOREACH_STACK.with(|stack| {
-        for addr in stack.borrow_mut().iter_mut() {
-            if *addr == old_addr {
-                *addr = new_addr;
-            }
-        }
-    });
 }
 
 #[cfg(test)]
@@ -792,6 +770,7 @@ unsafe fn compact_set_elements(set: *mut SetHeader) {
         out += 1;
     }
     debug_assert_eq!(out as u32, (*set).size);
+    crate::gc::clear_vacated_slots(elements.add(out) as *mut u64, used - out);
     (*set).used = out as u32;
     (*set).first_live = 0;
     if !(*set).store.is_null() {
@@ -929,9 +908,11 @@ unsafe fn ensure_capacity(set: *mut SetHeader) -> bool {
         (*next).used,
     );
     // GC_STORE_AUDIT(POINTER_FREE): Retired previous Set header elements alias cleared to null; no new edge.
+    // SATB: the retired store stops naming its elements here, and the marker reads a store to
+    // `used`. The copy is a birth of the cycle, which is never read: log the elements first.
+    crate::gc::satb_retire_run((*previous).elements as _, &mut (*previous).used, 1);
     (*previous).elements = ptr::null_mut();
     (*previous).capacity = 0;
-    (*previous).used = 0;
     true
 }
 
@@ -1587,6 +1568,7 @@ pub extern "C" fn js_set_clear(set: *mut SetHeader) {
             // record it as a squeeze of the whole extent.
             // GCCONC slice 3 (SATB): the whole extent leaves the set.
             crate::gc::satb_log_range(elements_ptr_mut(set) as *const u64, extent as usize);
+            crate::gc::clear_vacated_slots(elements_ptr_mut(set) as *mut u64, extent as usize);
             (*set).used = 0;
             (*set).first_live = 0;
             if !(*set).store.is_null() {
@@ -1820,16 +1802,16 @@ pub(crate) fn set_init_iterable(set: *mut SetHeader, value: f64) -> *mut SetHead
     let adder = crate::collection_iter::normalize_callable_value(adder);
     let adder_handle = scope.root_nanbox_f64(adder);
 
-    if (declared || crate::object::is_builtin_set_add_value(adder))
-        && let Some(source) = copy::plain_source(value_handle.get_nanbox_f64())
-    {
-        let (_, result) = set_handle.across_mut(|| {
-            copy::copy_elements(set_handle, scope.root_raw_const_ptr(source));
-        });
-        return result;
+    if declared || crate::object::is_builtin_set_add_value(adder) {
+        if let Some(source) = copy::plain_source(value_handle.get_nanbox_f64()) {
+            let (_, result) = set_handle.across_mut(|| {
+                copy::copy_elements(&set_handle, &scope.root_raw_const_ptr(source));
+            });
+            return result;
+        }
     }
 
-    let add_value = |element: f64, iter_to_close: Option<crate::gc::RuntimeHandle<'_>>| {
+    let add_value = |element: f64, iter_to_close: Option<&crate::gc::RuntimeHandle<'_>>| {
         let args = [element];
         let adder = adder_handle.get_nanbox_f64();
         let set = set_handle.get_raw_mut_ptr::<SetHeader>();
@@ -1857,7 +1839,7 @@ pub(crate) fn set_init_iterable(set: *mut SetHeader, value: f64) -> *mut SetHead
             if !arr_ptr.is_null() {
                 maybe_force_helper_gc_for_test();
                 let mut i = 0;
-                while let Some(element) = crate::collection_iter::array_step_value(arr_handle, i) {
+                while let Some(element) = crate::collection_iter::array_step_value(&arr_handle, i) {
                     add_value(element, None);
                     i += 1;
                 }
@@ -1874,7 +1856,7 @@ pub(crate) fn set_init_iterable(set: *mut SetHeader, value: f64) -> *mut SetHead
                 let Some(element) = next else {
                     break;
                 };
-                add_value(element, Some(iter_handle));
+                add_value(element, Some(&iter_handle));
             }
         }
     }

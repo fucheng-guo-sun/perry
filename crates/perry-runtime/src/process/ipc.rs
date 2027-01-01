@@ -74,6 +74,16 @@ pub(super) fn initialize_unix_ipc(fd_var: Option<String>, serialization_mode: &s
 }
 
 #[cfg(windows)]
+static CHANNEL_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// The descriptor this process was given its fork channel on, now closed.
+#[cfg(windows)]
+pub(crate) fn ipc_channel_fd() -> Option<i32> {
+    let fd = CHANNEL_FD.load(std::sync::atomic::Ordering::Acquire);
+    (fd >= 0).then_some(fd)
+}
+
+#[cfg(windows)]
 pub(super) fn initialize_windows_ipc(fd_var: Option<String>, serialization_mode: &str) {
     use windows_sys::Win32::Foundation::{
         DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
@@ -106,6 +116,7 @@ pub(super) fn initialize_windows_ipc(fd_var: Option<String>, serialization_mode:
     {
         return;
     }
+    CHANNEL_FD.store(fd, std::sync::atomic::Ordering::Release);
     // The CRT owns the inherited descriptor. Close that entry after duplicating
     // so only the transport's shared handle remains live.
     unsafe {
@@ -131,13 +142,15 @@ pub(super) fn initialize_windows_ipc(fd_var: Option<String>, serialization_mode:
 
 #[cfg(any(unix, windows))]
 fn spawn_ipc_reader(sock: IpcStream, advanced: bool) {
-    // Cluster workers (#4962) need a recvmsg-based reader to receive SCM_RIGHTS
-    // connection fds for SCHED_RR in both serialization modes. Plain forks
-    // keep the lighter framing-specific readers.
-    #[cfg(unix)]
+    // The primary sends a cluster worker sockets between the messages, in both
+    // serializations. Plain forks keep the lighter framing-specific readers.
     if crate::cluster::is_cluster_worker() {
+        #[cfg(windows)]
+        use crate::cluster_sched::indexed::windows::worker_recv_loop;
+        #[cfg(unix)]
+        use crate::cluster_sched::worker_recv_loop;
         std::thread::spawn(move || {
-            crate::cluster_sched::worker_recv_loop(
+            worker_recv_loop(
                 sock,
                 advanced,
                 |line| push_ipc_event(IpcEvent::Message(line)),

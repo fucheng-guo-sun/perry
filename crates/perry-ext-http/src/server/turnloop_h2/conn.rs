@@ -71,8 +71,10 @@ use perry_ffi::turnloop_net as tl;
 use turnloop_http::http1::Header;
 use turnloop_http::http2::{self, Event, HeadersKind, Role};
 
+use crate::server::http2_server::{Http2PendingEvent, origin_frames, push_h2_event};
 use crate::server::http2_session_settings::Http2SettingsState;
 
+use super::budget::PeerBudget;
 use super::stream::{self, H2Stream};
 use super::target::Target;
 
@@ -250,6 +252,17 @@ pub(crate) struct H2Conn {
     pub(crate) last_pending: u32,
     /// The newest stream the peer opened, or zero.
     pub(crate) last_peer: u32,
+    /// The last stream this side opened, zero for none.
+    pub(crate) last_own: u32,
+    /// The GOAWAY of a `session.close()` is sent.
+    pub(crate) said_goodbye: bool,
+    /// The last GOAWAY, which Node sends when it destroys the session, is sent.
+    pub(crate) said_farewell: bool,
+    pub(crate) leaving: Leaving,
+    pub(crate) idle: perry_ext_net::native_transport::Inactivity,
+    /// The last stream that a GOAWAY of the program named: a later one names
+    /// no higher.
+    pub(crate) goaway_last: u32,
     /// `allowHTTP1` for a server connection that negotiates `http/1.1`.
     pub(crate) allow_http1: bool,
     pub(crate) settings: Http2SettingsState,
@@ -263,6 +276,8 @@ pub(crate) struct H2Conn {
     /// SETTINGS frames this module wrote out of band (`session.settings()`)
     /// whose acknowledgement has not arrived. See the module docs.
     pub(crate) owed_settings_acks: u32,
+    /// Our preface and first SETTINGS, which leave with the first flush.
+    pub(crate) opening: Vec<u8>,
     /// GOAWAY opaque data captured by the pre-scan, for the `'goaway'` event.
     /// `Event::Goaway` gained a `debug` field in turnloop-http alpha.7; this
     /// remains the source (see the module docs' pre-scan note).
@@ -281,58 +296,29 @@ pub(crate) struct H2Conn {
     /// finished connecting puts it on the wire **before the client preface**,
     /// and the peer answers a connection error.
     pub(crate) pending_controls: Vec<PendingControl>,
-    /// What the peer of a server may still reset.
-    pub(crate) resets: ResetBudget,
+    /// What the peer of a server may still take.
+    pub(crate) budget: PeerBudget,
     /// The peer broke a limit that the core does not enforce: the pump stops
     /// here, and the connection ends with this error.
     pub(crate) broken: Option<Broken>,
+    pub(super) file_reads: super::file_body::FileReads,
 }
 
-/// nghttp2's `stream_reset_rate_limit`: a peer opens and resets streams at
-/// almost no cost, and each one is a request to the program.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ResetBudget {
-    burst: u64,
-    /// Given back each second.
-    rate: u64,
-    left: u64,
-    since: Option<Instant>,
+/// How far a server is with the socket of a closed session. As in Node it waits
+/// for the end of the client: to close while the client still sends would reset
+/// the connection, and lose what the client has not read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Leaving {
+    #[default]
+    No,
+    /// The last bytes and the end are on their way.
+    Sending,
+    /// They left.
+    Sent,
 }
 
-impl ResetBudget {
-    pub(crate) fn new(burst: u64, rate: u64) -> Self {
-        Self {
-            burst,
-            rate,
-            left: burst,
-            since: None,
-        }
-    }
-
-    /// Take one reset; whether there was one.
-    pub(crate) fn take(&mut self, now: Instant) -> bool {
-        let since = *self.since.get_or_insert(now);
-        let seconds = now.saturating_duration_since(since).as_secs();
-        if seconds > 0 {
-            let back = self.rate.saturating_mul(seconds);
-            self.left = self.left.saturating_add(back).min(self.burst);
-            self.since = Some(since + Duration::from_secs(seconds));
-        }
-        let had = self.left > 0;
-        self.left = self.left.saturating_sub(1);
-        had
-    }
-}
-
-impl Default for ResetBudget {
-    /// Node's defaults of `streamResetBurst` and `streamResetRate`.
-    fn default() -> Self {
-        Self::new(1000, 33)
-    }
-}
-
-/// A GOAWAY code and its name.
-pub(crate) type Broken = (u32, &'static str);
+/// A GOAWAY code, its name and the debug data that tells the peer why.
+pub(crate) type Broken = (u32, &'static str, &'static str);
 
 /// A connection-level frame queued until `NET_CONNECT` (and, on a secure
 /// client, until ALPN) has produced a core to encode it with.
@@ -344,6 +330,8 @@ pub(crate) enum PendingControl {
         last_stream: u32,
         opaque: Vec<u8>,
     },
+    /// A whole frame.
+    Frame(Vec<u8>),
     Close,
 }
 
@@ -474,24 +462,36 @@ pub(crate) fn intercept(c: &tl::NetCompletion) -> bool {
 /// HTTP/2's, which P5's `on_error` would otherwise treat as a connection.
 /// Build the protocol core and queue our own preface + SETTINGS.
 pub(super) fn start_core(c: &mut H2Conn) -> bool {
+    let most = c.settings.max_concurrent_streams.min(MOST_STREAMS);
     let limits = http2::Limits {
-        // `Limits::streams` is both the SETTINGS_MAX_CONCURRENT_STREAMS we
-        // advertise and the size of the core's stream table, so it is clamped to
-        // something a connection can actually hold rather than Node's `u32::MAX`
-        // default. 128 is Node's own effective server default.
-        streams: clamp_streams(c.settings.max_concurrent_streams),
+        // The core makes room for so many streams at once, and takes more when
+        // its own SETTINGS name more.
+        streams: most.clamp(1, 100) as usize,
         frame_size: c.settings.max_frame_size.clamp(16_384, 0xff_ffff) as usize,
         header_list: c.settings.max_header_list_size.max(4_096) as usize,
         ..Default::default()
     };
     let mut named = http2::Settings::new();
-    for (id, value) in advertised_settings(&c.settings, c.role).named() {
+    let advertised = advertised_settings(&c.settings, c.role);
+    for (id, value) in advertised.named() {
         named.set(id, value);
     }
+    named.set(http2::Settings::MAX_CONCURRENT_STREAMS, most);
     match http2::Connection::with_settings(c.role, limits, &named) {
         Ok(mut core) => {
             // Node fails the session on a PING ack it never asked for.
             core.set_reject_unsolicited_ping_ack(true);
+            // The peer hears only of the limits that the program named.
+            let _ = core.consume_output(core.output().len());
+            let mut head = match c.role {
+                Role::Client => http2::PREFACE.to_vec(),
+                Role::Server => Vec::new(),
+            };
+            let settings = super::control::settings_payload(c.role == Role::Client, &advertised);
+            if http2::encode_frame(4, 0, 0, &settings, &mut head).is_err() {
+                return false;
+            }
+            c.opening = head;
             c.core = Some(core);
             // Only a server reads a client preface; a client goes straight to
             // frames, so the pre-scan may start immediately.
@@ -511,7 +511,9 @@ pub(crate) fn advertised_settings(
     role: Role,
 ) -> Http2SettingsState {
     let mut out = requested.clone();
-    out.max_concurrent_streams = clamp_streams(requested.max_concurrent_streams) as u32;
+    if requested.names(3) {
+        out.max_concurrent_streams = requested.max_concurrent_streams.min(MOST_STREAMS);
+    }
     out.max_frame_size = requested.max_frame_size.clamp(16_384, 0xff_ffff);
     out.max_header_list_size = requested.max_header_list_size.max(4_096);
     out.max_header_size = out.max_header_list_size;
@@ -570,13 +572,9 @@ fn decode_settings(payload: &[u8]) -> Http2SettingsState {
     out
 }
 
-fn clamp_streams(requested: u32) -> usize {
-    if requested == 0 || requested == u32::MAX {
-        128
-    } else {
-        requested.min(10_000) as usize
-    }
-}
+/// The core searches its streams one by one, so a connection holds no more than
+/// this, whatever limit it advertises.
+pub(super) const MOST_STREAMS: u32 = 10_000;
 
 fn arm_settings_timeout(c: &mut H2Conn) {
     let Some(core) = c.core.as_mut() else { return };
@@ -668,6 +666,12 @@ pub(crate) fn connect_client(
         shutdown_due: false,
         last_pending: 0,
         last_peer: 0,
+        last_own: 0,
+        said_goodbye: false,
+        said_farewell: false,
+        leaving: Default::default(),
+        idle: Default::default(),
+        goaway_last: u32::MAX,
         allow_http1: false,
         // What this connection's core will actually advertise, so
         // `clamp_to_core` in `control.rs` has something truthful to clamp a
@@ -676,11 +680,13 @@ pub(crate) fn connect_client(
         preface_done: false,
         core_settings_acked: false,
         owed_settings_acks: 0,
+        opening: Vec::new(),
         goaway_opaque: Vec::new(),
         peer_settings: None,
         pending_controls: Vec::new(),
-        resets: ResetBudget::default(),
+        budget: PeerBudget::default(),
         broken: None,
+        file_reads: Default::default(),
     });
     // Node sets TCP_NODELAY on an HTTP/2 client socket.
     if tl::tcp_connect(id, super::SUBSYSTEM, host, port, true).is_err() {
@@ -795,11 +801,7 @@ fn client_transport_ready(id: i64) {
     });
     flush_id(id);
     // A close() queued before the connect ends an already idle session now.
-    if peek(id, |c| {
-        c.draining && c.core.as_ref().is_some_and(|core| core.is_drained())
-    })
-    .unwrap_or(false)
-    {
+    if peek(id, is_drained).unwrap_or(false) {
         graceful_close(id);
     }
 }
@@ -945,6 +947,9 @@ enum Handshake {
 pub(super) fn feed(id: impl Into<Target>, bytes: &[u8]) {
     let id = id.into();
     let ready = with_owned(id, |conn| {
+        if conn.leaving != Leaving::No {
+            return false;
+        }
         conn.input.extend_from_slice(bytes);
         conn.core.is_some() && !conn.destroyed
     });
@@ -970,7 +975,7 @@ enum Prescan {
 ///
 /// See the module docs for why the second decode is not redundant.
 fn prescan(conn: &mut H2Conn) -> Prescan {
-    let Some((kind, flags, _stream, len)) = peek_frame(conn) else {
+    let Some((kind, flags, stream, len)) = peek_frame(conn) else {
         return Prescan::Pass;
     };
     match kind {
@@ -988,14 +993,22 @@ fn prescan(conn: &mut H2Conn) -> Prescan {
         }
         // RST_STREAM. The core's own event also tells of a stream it refused.
         // Each is counted once: the core takes a whole frame in one step.
-        3 if conn.role == Role::Server && !conn.resets.take(Instant::now()) => {
-            conn.broken = Some((stream::INTERNAL_ERROR, "INTERNAL_ERROR"));
+        3 if conn.role == Role::Server && !conn.budget.resets.take(Instant::now()) => {
+            conn.broken = Some((stream::INTERNAL_ERROR, "INTERNAL_ERROR", ""));
         }
         // GOAWAY: everything past the 8-byte header is Node's `opaqueData`.
         7 if len > 8 => {
             conn.goaway_opaque = conn.input[9 + 8..9 + len].to_vec();
         }
         7 => conn.goaway_opaque.clear(),
+        origin_frames::ALTSVC | origin_frames::ORIGIN if conn.role == Role::Client => {
+            if let Some(received) = origin_frames::decode(kind, stream, &conn.input[9..9 + len]) {
+                push_h2_event(Http2PendingEvent::SessionExtension {
+                    session_handle: conn.session_handle,
+                    received,
+                });
+            }
+        }
         _ => {}
     }
     Prescan::Pass
@@ -1003,8 +1016,13 @@ fn prescan(conn: &mut H2Conn) -> Prescan {
 
 fn pump(id: impl Into<Target>) {
     let id = id.into();
+    let in_socket = match id {
+        Target::Session(_) => id.queued_bytes(),
+        Target::Client(_) => 0,
+    };
     let outcome = with_owned(id, |conn| {
         let mut fatal = None;
+        conn.budget.memory.in_socket = in_socket;
         loop {
             if conn.destroyed {
                 return Outcome::Gone;
@@ -1012,6 +1030,7 @@ fn pump(id: impl Into<Target>) {
             if prescan(conn) == Prescan::Consumed {
                 continue;
             }
+            let kind = peek_frame(conn).map(|frame| frame.0);
             let (consumed, event) = {
                 let H2Conn { core, input, .. } = &mut *conn;
                 let Some(core) = core.as_mut() else {
@@ -1023,12 +1042,13 @@ fn pump(id: impl Into<Target>) {
                         // `receive` has already queued the GOAWAY carrying this
                         // error's code. Consume nothing, stop, and let the
                         // caller flush before the connection goes down.
-                        fatal = Some(err.code);
+                        fatal = Some((err.code, fault_text(kind, err.message)));
                         (0, None)
                     }
                 }
             };
-            if fatal.is_some() {
+            if let Some((_, text)) = fatal {
+                explain_goaway(conn, text);
                 break;
             }
             if consumed > 0 {
@@ -1050,11 +1070,20 @@ fn pump(id: impl Into<Target>) {
             }
             let progressed = consumed > 0 || event.is_some();
             if let Some(event) = event {
-                apply(conn, event);
+                if matches!(kind, Some(1 | 9)) && exceeds_told_limit(conn, &event) {
+                    take_back(conn, RST_STREAM_LEN);
+                    conn.broken = Some((
+                        1,
+                        "PROTOCOL_ERROR",
+                        "request HEADERS: max concurrent streams exceeded",
+                    ));
+                } else {
+                    apply(conn, event);
+                }
             }
-            if let Some((code, name)) = conn.broken {
-                super::control::write_goaway(conn, code, 0, &[]);
-                fatal = Some(name);
+            if let Some((code, name, text)) = conn.broken {
+                super::control::write_goaway(conn, code, 0, text.as_bytes());
+                fatal = Some((name, text));
                 break;
             }
             if !progressed {
@@ -1064,8 +1093,13 @@ fn pump(id: impl Into<Target>) {
         stream::pump_outbox(conn);
         stream::open_pending(conn);
         match fatal {
-            Some(code) => Outcome::Fatal(code),
-            None => Outcome::Ok,
+            Some((code, _)) => Outcome::Fatal(code),
+            None => {
+                if is_drained(conn) {
+                    say_farewell(conn);
+                }
+                Outcome::Ok
+            }
         }
     });
     match outcome {
@@ -1079,6 +1113,64 @@ fn pump(id: impl Into<Target>) {
             settle(id);
         }
         _ => {}
+    }
+}
+
+const RST_STREAM_LEN: usize = 13;
+
+/// Whether the core refused a stream above the limit that the program set and
+/// the peer acknowledged, which nghttp2 takes for an error of the connection.
+fn exceeds_told_limit(conn: &H2Conn, event: &Owned) -> bool {
+    matches!(event, Owned::Reset { .. })
+        && conn.role == Role::Server
+        && conn.core_settings_acked
+        && conn.settings.names(3)
+}
+
+/// Drop the frame of `len` bytes that the core queued last.
+fn take_back(conn: &mut H2Conn, len: usize) {
+    stage(conn);
+    if let Some(last) = conn.wire.last_mut() {
+        last.truncate(last.len().saturating_sub(len));
+    }
+}
+
+/// What nghttp2 tells the peer of a frame of `kind` that failed the connection
+/// with `message`, or nothing.
+fn fault_text(kind: Option<u8>, message: &str) -> &'static str {
+    match (kind, message) {
+        (Some(0), "DATA on connection") => "DATA: stream_id == 0",
+        (Some(0), "unknown or idle stream") => "DATA: stream in idle",
+        (Some(1), "HEADERS on connection") => "request HEADERS: stream_id == 0",
+        (Some(3), "RST_STREAM on connection") => "RST_STREAM: stream_id == 0",
+        (Some(3), "unknown or idle stream") => "RST_STREAM: stream in idle",
+        (Some(4), "SETTINGS on stream") => "SETTINGS: stream_id != 0",
+        (Some(6), "PING on stream") => "PING: stream_id != 0",
+        (Some(7), "GOAWAY on stream") => "GOAWAY: stream_id != 0",
+        (Some(8), "zero WINDOW_UPDATE") => "WINDOW_UPDATE: window_size_increment == 0",
+        (Some(8), "unknown or idle stream") => "WINDOW_UPDATE to idle stream",
+        (Some(9), "unexpected CONTINUATION") => "CONTINUATION: unexpected",
+        _ => "",
+    }
+}
+
+/// The GOAWAY that a failed core queued last, with `text` as its debug data.
+fn explain_goaway(conn: &mut H2Conn, text: &str) {
+    const GOAWAY_LEN: usize = 17;
+    if text.is_empty() || conn.role != Role::Server {
+        return;
+    }
+    stage(conn);
+    let Some(frames) = conn.wire.last_mut() else {
+        return;
+    };
+    let Some(at) = frames.len().checked_sub(GOAWAY_LEN) else {
+        return;
+    };
+    if frames[at + 3] == 7 {
+        let len = (8 + text.len()) as u32;
+        frames[at..at + 3].copy_from_slice(&len.to_be_bytes()[1..]);
+        frames.extend_from_slice(text.as_bytes());
     }
 }
 
@@ -1116,11 +1208,10 @@ fn apply(conn: &mut H2Conn, event: Owned) {
         // itself, and before alpha.7 made this an event the decoder stepped
         // over it silently. Ignoring it keeps that exact behaviour.
         Owned::SettingsAck => {}
-        // A peer window opened: retry whatever stalled. Which window — the
-        // connection's or one stream's — does not matter, because
-        // `pump_outbox` walks every stream and `send_data` answers zero for
-        // any that is still shut.
-        Owned::WindowUpdate => stream::pump_outbox(conn),
+        // The pump retries whatever stalled once it has read every frame: a
+        // walk over the streams for each update would let a peer buy a lot of
+        // work with a few bytes.
+        Owned::WindowUpdate => {}
         // A client may decline any promise with RST_STREAM(CANCEL) (RFC 9113
         // section 8.4.2). Until pushed streams have a JS surface, that is the
         // whole answer; the core has already kept HPACK in step.
@@ -1130,6 +1221,12 @@ fn apply(conn: &mut H2Conn, event: Owned) {
             }
         }
     }
+}
+
+/// Whether a connection that ends has no stream left. A `goaway()` of the
+/// program alone does not end it.
+pub(super) fn is_drained(conn: &H2Conn) -> bool {
+    conn.draining && conn.core.as_ref().is_some_and(|core| core.is_drained())
 }
 
 /// Post-pump bookkeeping: cancel a satisfied SETTINGS deadline and close a
@@ -1150,7 +1247,7 @@ fn settle(id: impl Into<Target>) {
                 let _ = tl::timer_cancel(conn.id);
             }
         }
-        conn.core.as_ref().is_some_and(|core| core.is_drained())
+        is_drained(conn)
     });
     if action == Some(true) {
         graceful_close(id);
@@ -1183,6 +1280,9 @@ fn stage(conn: &mut H2Conn) {
     let Some(core) = conn.core.as_mut() else {
         return;
     };
+    if !conn.opening.is_empty() {
+        conn.wire.push(std::mem::take(&mut conn.opening));
+    }
     let bytes = core.output().to_vec();
     if !bytes.is_empty() {
         let n = bytes.len();
@@ -1279,12 +1379,23 @@ pub(crate) fn write_raw(conn: &mut H2Conn, frame: &[u8]) {
 /// connection closes.
 fn fail_connection(id: impl Into<Target>, code: &'static str) {
     let id = id.into();
-    if let Some(session) = peek(id, |conn| {
-        (conn.role == Role::Client).then_some(conn.session_handle)
-    })
-    .flatten()
-    {
-        crate::server::http2_server::queue_turnloop_protocol_error(session, code);
+    use crate::server::http2_server::{fail_server_session, nghttp_error};
+    match peek(id, |conn| {
+        (conn.role, conn.session_handle, conn.preface_done)
+    }) {
+        Some((Role::Client, session, _)) => {
+            crate::server::http2_server::queue_turnloop_protocol_error(session, code);
+        }
+        Some((Role::Server, session, false)) => fail_server_session(session, || {
+            nghttp_error("Received bad client magic byte string", -903.0)
+        }),
+        // Limits of our own, which no error of Node names.
+        Some((Role::Server, _, _)) if matches!(code, "INTERNAL_ERROR" | "SETTINGS_TIMEOUT") => {}
+        Some((Role::Server, session, _)) => fail_server_session(session, || match code {
+            "FLOW_CONTROL_ERROR" => nghttp_error("Flow control error", -524.0),
+            _ => nghttp_error("Protocol error", -505.0),
+        }),
+        None => {}
     }
     let terminated = with_owned(id, |conn| {
         if let Some(core) = conn.core.as_mut() {
@@ -1326,8 +1437,17 @@ fn end_client_streams(id: Target) {
     });
 }
 
-/// Node's `session.close()` and the drained end of `session.goaway()`: the
-/// GOAWAY has gone, every stream has finished, so end the write side.
+/// The last GOAWAY of a session that closes now. Queued with the frames before
+/// it, it leaves in the same write.
+pub(super) fn say_farewell(conn: &mut H2Conn) {
+    if !conn.said_farewell && !conn.closing && transport_ready(conn) {
+        conn.said_farewell = true;
+        super::control::write_goaway(conn, 0, 0, &[]);
+    }
+}
+
+/// Every stream of a closed session has finished: like Node, which destroys the
+/// session then, send the last GOAWAY and end the write side.
 pub(crate) fn graceful_close(id: impl Into<Target>) {
     let id = id.into();
     // A drained connection stays drained, and a second shutdown fails.
@@ -1335,14 +1455,44 @@ pub(crate) fn graceful_close(id: impl Into<Target>) {
         return;
     }
     with_owned(id, |conn| {
+        say_farewell(conn);
         crate::server::http2_server::mark_turnloop_session_closed(conn.session_handle);
+        if conn.role == Role::Server {
+            conn.leaving = Leaving::Sending;
+        }
+        conn.idle = Default::default();
     });
     finish_and_close(id);
 }
 
-/// `session.destroy()` / a transport error: no GOAWAY, no drain.
+/// The end of a server's socket left: whether the socket can close.
+pub(super) fn end_left(conn: &mut H2Conn) -> bool {
+    if conn.leaving == Leaving::No {
+        return true;
+    }
+    conn.leaving = Leaving::Sent;
+    conn.read_eof
+}
+
+/// `session.destroy()`: no GOAWAY, no drain.
 pub(crate) fn destroy_connection(id: impl Into<Target>) {
     let id = id.into();
+    end_connection(id);
+    id.fail(false);
+}
+
+/// [`destroy_connection`] for `session.destroy()`, whose GOAWAY the peer reads.
+/// Windows resets a closed socket that data still arrives at, and the reset
+/// takes the GOAWAY from the peer. The end of the shutdown closes instead.
+pub(super) fn destroy_after_goaway(id: Target) {
+    end_connection(id);
+    match id {
+        Target::Client(client) if cfg!(windows) && tl::shutdown(client, 0).is_ok() => {}
+        _ => id.fail(false),
+    }
+}
+
+fn end_connection(id: Target) {
     let existed = with_owned(id, |conn| {
         conn.closing = true;
         conn.destroyed = true;
@@ -1359,7 +1509,6 @@ pub(crate) fn destroy_connection(id: impl Into<Target>) {
         crate::server::http2_server::mark_turnloop_session_closed(session);
     }
     id.cancel_timer();
-    id.destroy();
 }
 
 /// End the write side and close once it has drained. turnloop orders a
@@ -1369,6 +1518,7 @@ fn finish_and_close(id: impl Into<Target>) {
     let id = id.into();
     let secure = with_owned(id, |conn| {
         conn.closing = true;
+        conn.timer = Timer::None;
         conn.secure
     });
     id.cancel_timer();
@@ -1408,6 +1558,9 @@ pub(super) fn on_eof(id: impl Into<Target>) {
     let already = with_owned(id, |conn| {
         std::mem::replace(&mut conn.read_eof, true) || conn.closing
     });
+    if peek(id, |conn| conn.leaving == Leaving::Sent) == Some(true) {
+        return id.fail(false);
+    }
     if already != Some(false) {
         return;
     }
@@ -1513,17 +1666,35 @@ pub(super) fn on_timer(id: impl Into<Target>) {
         if conn.timer != Timer::Settings {
             return false;
         }
-        conn.timer = Timer::None;
-        conn.core
-            .as_mut()
-            .and_then(|core| core.handle_timeout(Instant::now()))
-            .is_some()
+        let now = Instant::now();
+        let core = conn.core.as_mut();
+        let expired = core.and_then(|core| core.handle_timeout(now)).is_some();
+        // The one timer of a server's socket can have gone off for its idle
+        // timeout.
+        match settings_due(conn).filter(|_| !expired && conn.role == Role::Server) {
+            Some(at) => {
+                let left = at.saturating_duration_since(now).as_millis() as u64;
+                conn.deadline = Some(Some(left + 1));
+            }
+            None => conn.timer = Timer::None,
+        }
+        expired
     });
     if expired == Some(true) {
         // `handle_timeout` queued the SETTINGS_TIMEOUT GOAWAY.
         flush_id(id);
         fail_connection(id, "SETTINGS_TIMEOUT");
+    } else if let Target::Session(session) = id {
+        super::native_server::idle(session);
     }
+}
+
+/// When the peer has to have acknowledged our SETTINGS.
+pub(super) fn settings_due(conn: &H2Conn) -> Option<Instant> {
+    let core = conn.core.as_ref()?;
+    (conn.timer == Timer::Settings)
+        .then(|| core.next_timeout())
+        .flatten()
 }
 
 /// The TLS session failed: a client session's `'error'` carries the cause
@@ -1561,10 +1732,21 @@ pub(super) fn on_error(id: impl Into<Target>, code: Option<&str>, syscall: Optio
         // The peer closed first, and there is nothing left to end.
         return id.destroy();
     }
+    if peek(id, |conn| conn.leaving == Leaving::Sent).unwrap_or(false) {
+        // The client has the whole session, which has no error to tell.
+        return id.fail(false);
+    }
     let session = peek(id, |conn| conn.session_handle).unwrap_or(0);
     if session != 0 {
         let code = code.unwrap_or("ECONNRESET");
         let syscall = syscall.unwrap_or("read");
+        if let Target::Session(_) = id {
+            crate::server::http2_server::fail_server_session(session, || {
+                perry_ext_net::socket_error_value(syscall, code, None)
+            });
+            end_connection(id);
+            return id.fail(true);
+        }
         let target = match id {
             Target::Client(client) if syscall == "connect" => connect_target(client),
             _ => None,
@@ -1640,16 +1822,24 @@ mod prescan_tests {
             shutdown_due: false,
             last_pending: 0,
             last_peer: 0,
+            last_own: 0,
+            said_goodbye: false,
+            said_farewell: false,
+            leaving: Default::default(),
+            idle: Default::default(),
+            goaway_last: u32::MAX,
             allow_http1: false,
             settings: Http2SettingsState::default(),
             preface_done: true,
             core_settings_acked: core_acked,
             owed_settings_acks: owed,
+            opening: Vec::new(),
             goaway_opaque: Vec::new(),
             peer_settings: None,
             pending_controls: Vec::new(),
-            resets: ResetBudget::default(),
+            budget: PeerBudget::default(),
             broken: None,
+            file_reads: Default::default(),
         }
     }
 
@@ -1738,7 +1928,7 @@ mod prescan_tests {
     fn a_reset_budget_refills_each_second_up_to_its_burst() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut budget = ResetBudget::new(3, 2);
+        let mut budget = crate::server::turnloop_h2::budget::ResetBudget::new(3, 2);
         let mut taken = |ms, n| (0..n).filter(|_| budget.take(at(ms))).count();
         assert_eq!(taken(0, 5), 3);
         assert_eq!(taken(900, 1), 0);

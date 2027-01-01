@@ -2,6 +2,7 @@
 //! that Socket's route and codec; its cell and pending read never change.
 
 use super::conn::{self, H2Conn, Timer};
+use super::file_body::read_files;
 use super::target::Target;
 use crate::server::http2_server::turnloop_listen::H2Target;
 use perry_ext_net::native_transport::{self as net, RootedSocket};
@@ -11,6 +12,11 @@ use perry_ffi::{JsThis, JsValue, RawClosureHeader, TransientRootScope};
 use turnloop_http::http2::Role;
 
 const LINK_SUBSYSTEM: u8 = 15;
+/// Session state tied to a transport and a server handle.
+impl perry_ffi::native_stream::Payload for H2Conn {
+    const RELEASE: perry_ffi::native_stream::ReleaseKind =
+        perry_ffi::native_stream::ReleaseKind::Foreign;
+}
 static FAMILY_VTABLE: perry_ffi::native_stream::PayloadVTable =
     perry_ffi::native_stream::payload_vtable::<H2Conn>(None);
 static FAMILY: PayloadFamily = PayloadFamily::new::<H2Conn>(
@@ -38,12 +44,21 @@ pub(super) fn peek_session<R>(session: i64, f: impl FnOnce(&H2Conn) -> R) -> Opt
 
 pub(super) fn with_session<R>(session: i64, f: impl FnOnce(&mut H2Conn) -> R) -> Option<R> {
     let socket = Target::Session(session).socket()?;
-    let (result, wire, deadline) = with_codec(&socket, |codec| {
+    let idles = net::inactivity_used();
+    let (result, wire, deadline, settings, idle) = with_codec(&socket, |codec| {
         let result = f(codec);
+        let wire = std::mem::take(&mut codec.wire);
+        if !wire.is_empty() {
+            codec.idle.touch();
+        }
+        let idle = codec.idle.due();
+        let asks = idles || idle.is_some();
         (
             result,
-            std::mem::take(&mut codec.wire),
+            wire,
             codec.deadline.take(),
+            asks.then(|| conn::settings_due(codec)).flatten(),
+            idle,
         )
     })?;
     // The borrow ends before writes, TLS processing, GC or event callbacks.
@@ -60,8 +75,61 @@ pub(super) fn with_session<R>(session: i64, f: impl FnOnce(&mut H2Conn) -> R) ->
             Some(None) => net::deadline_cancel(socket.value()),
             None => (),
         }
+        // The timer also has to go off for the timeouts of the session and of
+        // the socket. One that goes off sooner stays, and asks again then.
+        let of_socket = net::inactivity_due(socket.value());
+        if let Some(at) = idle.into_iter().chain(of_socket).min() {
+            let at = settings.map_or(at, |settings| settings.min(at));
+            if !net::deadline_known_by(socket.value(), at) {
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                net::deadline_arm_at(socket.value(), at, left.as_millis() as u64 + 1);
+            }
+        }
     }
     Some(result)
+}
+
+/// The timeout of a session, which its socket does not hear of.
+pub(crate) fn set_idle_timeout(session: i64, ms: u64) {
+    with_session(session, |codec| {
+        if !codec.closing {
+            codec.idle = net::Inactivity::new(ms);
+        }
+    });
+}
+
+/// A session starts: its codec has the socket's timer, and it has the timeout
+/// of its server.
+fn start_idle_timeout(server: i64, id: i64, socket: &RootedSocket) {
+    net::share_deadline(socket.value(), true);
+    net::keep_timeout(socket.value());
+    let ms = crate::server::http_server::with_base_server(server, |server| server.idle_timeout);
+    let ms = ms.filter(|ms| *ms >= 1.0).unwrap_or(0.0) as u64;
+    if ms == 0 {
+        return;
+    }
+    use crate::server::http2_server::Http2SessionHandle;
+    if let Some(session) = perry_ffi::get_handle_mut::<Http2SessionHandle>(id) {
+        session.server_timeout = true;
+    }
+    set_idle_timeout(id, ms);
+}
+
+/// The timer went off, and not for the SETTINGS of the peer.
+pub(super) fn idle(session: i64) {
+    let Some(socket) = Target::Session(session).socket() else {
+        return;
+    };
+    let queued = net::queued_bytes(socket.value());
+    let is_over = with_codec(&socket, |codec| codec.idle.take(queued)) == Some(true);
+    if net::take_inactivity(socket.value()) {
+        net::emit(socket.value(), "timeout", &[]);
+    }
+    if is_over {
+        crate::server::http2_server::timeout::ended(session);
+    }
+    // For the time that is left.
+    with_session(session, |_| ());
 }
 
 unsafe fn release(owner: f64) {
@@ -84,23 +152,120 @@ unsafe fn release(owner: f64) {
 }
 
 unsafe extern "C" fn accepted(closure: *const RawClosureHeader, _: JsThis, owner: f64) -> f64 {
-    unsafe {
-        let socket = RootedSocket::new(owner);
+    let socket = RootedSocket::new(owner);
+    // SAFETY: the closure captures the server; the listener's socket is live.
+    let opened = unsafe {
         let server_handle = perry_ffi::closure_capture_f64(closure, 0) as i64;
-        let Some((settings, allow_http1, resets, secure, tls_callbacks)) =
+        open_session(server_handle, &socket).map(|opened| (server_handle, opened))
+    };
+    let Some((server_handle, (session, secure))) = opened else {
+        return undefined();
+    };
+    crate::server::http_server::emit_to_listeners(server_handle, "connection", &[socket.value()]);
+    if !secure {
+        send_preface(session);
+    }
+    undefined()
+}
+
+/// Node sends the session's first SETTINGS from a scheduled write, after
+/// every 'connection' listener has run: a listener that destroys the
+/// socket leaves nothing on the wire. A socket write goes to the kernel
+/// at once, so the preface waits for the listeners here.
+fn send_preface(session: i64) {
+    with_session(session, |codec| {
+        if !codec.destroyed {
+            conn::flush(codec);
+        }
+    });
+}
+
+/// A socket that `server.emit('connection', socket)` handed over. The
+/// program's listeners run before [`Handed::serve`].
+pub(crate) struct Handed {
+    socket: RootedSocket,
+    session: i64,
+    /// What the program read and put back (`unshift`), and whether the peer
+    /// ended after it.
+    bytes: Vec<u8>,
+    ended: bool,
+}
+
+/// Whether [`hand_over`] serves this kind of socket on this server, open or
+/// not: a `net.Socket` without TLS, on a server without TLS.
+pub(crate) fn serves(server_handle: i64, socket: f64) -> bool {
+    let plaintext =
+        perry_ffi::get_handle::<crate::server::http2_server::Http2SecureServer>(server_handle)
+            .is_some_and(|server| server.plaintext);
+    plaintext
+        && match net::socket_link(socket) {
+            Ok(_) => !net::tls_installed(socket),
+            Err(miss) => miss == np::PayloadMiss::Closed,
+        }
+}
+
+/// Give a socket that the program accepted or opened itself to a server, as
+/// Node's own `'connection'` listener does. Only an open one that the
+/// server [`serves`]. Throws for one that has a session.
+pub(crate) fn hand_over(server_handle: i64, socket: f64) -> Option<Handed> {
+    if !serves(server_handle, socket) || net::socket_link(socket).is_err() || !super::enabled() {
+        return None;
+    }
+    let socket = RootedSocket::new(socket);
+    if with_codec(&socket, |_| ()).is_some() {
+        drop(socket);
+        perry_ffi::throw_with_code(
+            "The socket is already bound to an Http2Session",
+            "ERR_HTTP2_SOCKET_BOUND",
+            perry_ffi::ErrorKind::Error,
+        );
+    }
+    let (bytes, ended) = net::take_over(socket.value())?;
+    register();
+    // SAFETY: the socket is rooted and was open just now.
+    let (session, _) = unsafe { open_session(server_handle, &socket) }?;
+    Some(Handed {
+        socket,
+        session,
+        bytes,
+        ended,
+    })
+}
+
+impl Handed {
+    pub(crate) fn serve(&self) {
+        // A listener can have destroyed it.
+        if with_codec(&self.socket, |_| ()).is_none() {
+            return;
+        }
+        send_preface(self.session);
+        if !self.bytes.is_empty() {
+            conn::feed(Target::Session(self.session), &self.bytes);
+        }
+        if self.ended {
+            conn::on_eof(Target::Session(self.session));
+        }
+    }
+}
+
+/// Make `socket` a connection of the server: its session, and whether it is
+/// encrypted. The `'connection'` listeners have not run.
+unsafe fn open_session(server_handle: i64, socket: &RootedSocket) -> Option<(i64, bool)> {
+    unsafe {
+        let Some((settings, allow_http1, budget, secure, tls_callbacks)) =
             perry_ffi::get_handle::<crate::server::http2_server::Http2SecureServer>(server_handle)
                 .map(|server| {
                     (
                         server.settings.clone(),
                         server.allow_http1,
-                        server.resets,
+                        server.budget,
                         !server.plaintext,
                         server.tls_callbacks,
                     )
                 })
         else {
             net::destroy(socket.value());
-            return undefined();
+            return None;
         };
         let asks = secure && tls_callbacks.map(f64::to_bits) != [undefined().to_bits(); 2];
         if asks {
@@ -148,16 +313,24 @@ unsafe extern "C" fn accepted(closure: *const RawClosureHeader, _: JsThis, owner
                 shutdown_due: false,
                 last_pending: 0,
                 last_peer: 0,
+                last_own: 0,
+                said_goodbye: false,
+                said_farewell: false,
+                leaving: Default::default(),
+                idle: Default::default(),
+                goaway_last: u32::MAX,
                 allow_http1,
                 settings,
                 preface_done: false,
                 core_settings_acked: false,
                 owed_settings_acks: 0,
+                opening: Vec::new(),
                 goaway_opaque: Vec::new(),
                 peer_settings: None,
                 pending_controls: Vec::new(),
-                resets,
+                budget,
                 broken: None,
+                file_reads: Default::default(),
             },
             std::mem::size_of::<H2Conn>() + 16 * 1024,
             &[],
@@ -165,7 +338,7 @@ unsafe extern "C" fn accepted(closure: *const RawClosureHeader, _: JsThis, owner
         net::set_codec(socket.value(), "h2", codec.get(), release);
         if net::set_route(socket.value(), LINK_SUBSYSTEM).is_err() {
             net::destroy(socket.value());
-            return undefined();
+            return None;
         }
         if secure {
             let callback = scope.root_addr(perry_ffi::alloc_closure(
@@ -217,38 +390,37 @@ unsafe extern "C" fn accepted(closure: *const RawClosureHeader, _: JsThis, owner
             with_session(session, |codec| {
                 conn::start_core(codec);
             });
+            crate::server::http2_server::origin_frames::announce(server_handle, session);
+            start_idle_timeout(server_handle, session, socket);
         }
-        let on_close = scope.root_addr(perry_ffi::alloc_closure(
-            perry_ffi::js_function_info!(socket_closed, 0; with_flags(perry_ffi::FN_BUILTIN)),
-            1,
-        ) as i64);
-        perry_ffi::set_closure_capture_f64(
-            on_close.get() as *mut RawClosureHeader,
-            0,
-            session as f64,
-        );
-        net::once(
-            socket.value(),
-            "close",
-            f64::from_bits(JsValue::from_object_ptr(on_close.get() as *mut u8).bits()),
-        );
-        crate::server::http_server::emit_to_listeners(
-            server_handle,
-            "connection",
-            &[socket.value()],
-        );
-        if !secure {
-            // Node sends the session's first SETTINGS from a scheduled write, after
-            // every 'connection' listener has run: a listener that destroys the
-            // socket leaves nothing on the wire. A socket write goes to the kernel
-            // at once, so the preface waits for the listeners here.
-            with_session(session, |codec| {
-                if !codec.destroyed {
-                    conn::flush(codec);
-                }
-            });
-        }
-        undefined()
+        listen_for_close(session, socket, false);
+        Some((session, secure))
+    }
+}
+
+/// `last` is for the listener that comes after those of the program.
+fn listen_for_close(session: i64, socket: &RootedSocket, last: bool) {
+    let on_close = perry_ffi::alloc_closure(
+        perry_ffi::js_function_info!(socket_closed, 0; with_flags(perry_ffi::FN_BUILTIN)),
+        2,
+    );
+    // SAFETY: the closure was made just now with room for two captures.
+    unsafe {
+        perry_ffi::set_closure_capture_f64(on_close, 0, session as f64);
+        perry_ffi::set_closure_capture_f64(on_close, 1, f64::from(u8::from(last)));
+    }
+    let on_close = f64::from_bits(JsValue::from_object_ptr(on_close as *mut u8).bits());
+    net::once(socket.value(), "close", on_close);
+}
+
+/// The session ends its socket, so the listeners that the program has for the
+/// `'close'` of the socket run before the session closes.
+pub(super) fn close_after_socket(session: i64, socket: &RootedSocket) {
+    use crate::server::http2_server::Http2SessionHandle;
+    let is_first = perry_ffi::get_handle_mut::<Http2SessionHandle>(session)
+        .is_some_and(|session| !std::mem::replace(&mut session.closes_last, true));
+    if is_first {
+        listen_for_close(session, socket, true);
     }
 }
 
@@ -257,6 +429,13 @@ unsafe extern "C" fn socket_closed(closure: *const RawClosureHeader, this: JsThi
     use crate::server::http2_server::{Http2SessionHandle, emit_session_close};
     unsafe {
         let session = perry_ffi::closure_capture_f64(closure, 0) as i64;
+        let is_last = perry_ffi::closure_capture_f64(closure, 1) != 0.0;
+        if !is_last
+            && perry_ffi::get_handle::<Http2SessionHandle>(session)
+                .is_some_and(|session| session.closes_last)
+        {
+            return undefined();
+        }
         let refused = perry_ffi::get_handle::<Http2SessionHandle>(session)
             .is_some_and(|session| session.encrypted)
             && net::handshake_failed(net::state(this.as_f64()));
@@ -348,7 +527,9 @@ unsafe extern "C" fn secure_ready(closure: *const RawClosureHeader, _: JsThis) -
             net::destroy(socket.value());
         } else {
             if let Some(server) = with_codec(&socket, |codec| codec.server_handle) {
+                start_idle_timeout(server, session, &socket);
                 crate::server::http2_server::announce_session(server, session);
+                crate::server::http2_server::origin_frames::announce(server, session);
             }
             conn::flush_id(Target::Session(session));
         }
@@ -369,7 +550,12 @@ extern "C" fn sink(event: *const tl::NetCompletion) {
         return;
     };
     let socket = RootedSocket::new(owner);
-    let session = with_codec(&socket, |codec| codec.session_handle);
+    let session = with_codec(&socket, |codec| {
+        if matches!(event.kind, tl::NET_DATA | tl::NET_WROTE) {
+            codec.idle.touch();
+        }
+        codec.session_handle
+    });
     match event.kind {
         tl::NET_DATA => {
             let bytes = unsafe { event.bytes() };
@@ -387,6 +573,7 @@ extern "C" fn sink(event: *const tl::NetCompletion) {
         }
         tl::NET_TIMER => {
             if let Some(session) = session {
+                net::deadline_expired(socket.value());
                 conn::on_timer(Target::Session(session));
             }
         }
@@ -397,12 +584,27 @@ extern "C" fn sink(event: *const tl::NetCompletion) {
                 });
             }
         }
+        tl::NET_WROTE => {
+            unsafe { net::dispatch_common(event) };
+            if let Some(session) = session.filter(|_| socket.is_current()) {
+                read_files(Target::Session(session));
+            }
+        }
         tl::NET_SHUTDOWN => {
             unsafe {
                 net::dispatch_common(event);
             }
-            if socket.is_current() {
-                net::destroy(socket.value());
+            match session {
+                // A socket that stays needs its timer, which the end stopped.
+                Some(session) if socket.is_current() => {
+                    if with_session(session, conn::end_left).unwrap_or(true) {
+                        Target::Session(session).fail(false);
+                    } else {
+                        close_after_socket(session, &socket);
+                    }
+                }
+                None if socket.is_current() => net::destroy(socket.value()),
+                _ => {}
             }
         }
         _ => unsafe {
@@ -415,6 +617,11 @@ fn undefined() -> f64 {
     f64::from_bits(JsValue::UNDEFINED.bits())
 }
 
+fn register() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| assert!(tl::register_link_sink(LINK_SUBSYSTEM, sink)));
+}
+
 /// `options` are the bind flags of `target`, with what the cluster adds.
 pub(crate) fn listen(
     server_handle: i64,
@@ -423,8 +630,7 @@ pub(crate) fn listen(
     tls: Option<std::sync::Arc<perry_ext_net::ServerTls>>,
     no_delay: bool,
 ) -> Result<(u16, String), tl::NetError> {
-    static REGISTERED: std::sync::Once = std::sync::Once::new();
-    REGISTERED.call_once(|| assert!(tl::register_link_sink(LINK_SUBSYSTEM, sink)));
+    register();
     let scope = TransientRootScope::enter();
     let existing = crate::server::http_server::with_base_server(server_handle, |server| {
         server.transport_listener
@@ -500,11 +706,12 @@ mod tests {
             );
             let on_close = scope.root_addr(perry_ffi::alloc_closure(
                 perry_ffi::js_function_info!(socket_closed, 0; with_flags(perry_ffi::FN_BUILTIN)),
-                1,
+                2,
             ) as i64);
             let on_close = on_close.get() as *mut RawClosureHeader;
             unsafe {
                 perry_ffi::set_closure_capture_f64(on_close, 0, session as f64);
+                perry_ffi::set_closure_capture_f64(on_close, 1, 0.0);
                 socket_closed(on_close, JsThis::from_f64(socket.get()));
             }
             assert_eq!(perry_ffi::handle_exists(session), kept);

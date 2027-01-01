@@ -606,7 +606,10 @@ pub struct CompileOptions {
     /// module globals. For Eager modules the redundant calls
     /// short-circuit on the guard's first-write check.
     pub module_init_deps: Vec<String>,
-    pub module_deferred_init_deps: Vec<String>,
+    /// The module's [[RequestedModules]] in source order, in a program with
+    /// top-level await; empty in any other. `true` marks an `import defer`,
+    /// which evaluates only the asynchronous dependencies of its target.
+    pub module_requests: Vec<(String, bool)>,
     pub module_deferred_readiness: Vec<String>,
     /// Selects async module evaluation only for a program containing TLA.
     pub program_has_tla: bool,
@@ -771,6 +774,10 @@ pub enum NamespaceEntryKind {
     /// Local class exported as a value. Codegen fetches the constructor
     /// function object that matches `Expr::ClassRef`.
     LocalClass { class_id: u32 },
+    /// A class of a namespace that is built before the class is defined: a
+    /// live accessor that reads the class function when the program does.
+    /// Codegen makes it from `LocalClass` (`entry::ns_populate`).
+    LiveClass { class_id: u32 },
     /// Re-exported variable from another module. Codegen calls
     /// `perry_fn_<source_prefix>__<source_local>()` as a 0-arg getter
     /// returning the f64 value.
@@ -1622,7 +1629,7 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// Per-module mapping: local class/binding name → import source spec.
     /// Built once in `compile_module` from `hir.imports`. Used by
     /// `lower_builtin_new` to disambiguate ambiguously-named built-in
-    /// constructors. Without this, `import Client from "better-sqlite3"`
+    /// constructors. Without this, `import Client from "bun:sqlite"`
     /// (where `Client` is a default-import alias for the sqlite Database
     /// class) silently dispatches through the pg `Client` arm and emits
     /// an undefined `_js_pg_client_new` reference. With this map, the
@@ -1675,7 +1682,8 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// fires before the body — transitively pulls in any Deferred dep
     /// chain reached only through this module's re-exports.
     pub module_init_deps: Vec<String>,
-    pub module_deferred_init_deps: Vec<String>,
+    /// See [`CompileOptions::module_requests`].
+    pub module_requests: Vec<(String, bool)>,
     pub module_deferred_readiness: Vec<String>,
     /// Selects async module evaluation only for a program containing TLA.
     pub program_has_tla: bool,

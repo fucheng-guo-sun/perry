@@ -27,9 +27,14 @@ pub(crate) unsafe extern "C" fn js_transform_stream_new(
         [start_bits, transform_bits, flush_bits, undefined].map(|bits| scope.root_nanbox_f64(bits));
     let writable = scope.root_nanbox_f64(writable_strategy);
     let readable = scope.root_nanbox_f64(readable_strategy);
-    new_transform_stream(&scope, no_transformer, start, writable, readable, || {
-        [transform, flush, no_transformer]
-    })
+    new_transform_stream(
+        &scope,
+        no_transformer.dup(),
+        start,
+        writable,
+        readable,
+        || [transform, flush, no_transformer],
+    )
 }
 
 /// Node reads start, then the *readable* strategy (argument 3) before the
@@ -60,8 +65,14 @@ unsafe fn new_transform_stream<'s>(
             r_size.get_raw_mut_ptr::<ClosureHeader>() as i64,
         ),
     );
-    let [transform_cb, flush_cb, cancel_cb] =
-        callbacks.map(|bits| closure_from_bits(bits.get_nanbox_f64().to_bits()));
+    let [transform_cb, flush_cb, cancel_cb] = callback_closures(
+        callbacks,
+        [
+            "transformer.transform",
+            "transformer.flush",
+            "transformer.cancel",
+        ],
+    );
     with_ts(id, |t| {
         t.transformer = transformer.get_nanbox_u64();
         t.transform_cb = transform_cb;
@@ -71,7 +82,7 @@ unsafe fn new_transform_stream<'s>(
     start_transform(
         id,
         transformer,
-        closure_from_bits(start.get_nanbox_f64().to_bits()),
+        present_callback_closure(start.get_nanbox_f64(), "transformer.start"),
     );
     id.value()
 }
@@ -132,7 +143,7 @@ unsafe fn start_transform(
 ) {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let start_cb = scope.root_raw_mut_ptr(start_cb as *mut ClosureHeader);
-    idalloc::pin(&scope, t.0);
+    let _pinned = idalloc::pin(&scope, t.0);
     let start = scope.root_raw_mut_ptr(js_promise_new());
     writable::react(
         perry_runtime::promise::async_step::js_async_fn_result(box_promise(
@@ -174,12 +185,12 @@ pub(crate) unsafe extern "C" fn js_transform_stream_new_from_transformer_object(
     let field = |name: &[u8]| {
         scope.root_nanbox_f64(stream_object_field(transformer.get_nanbox_f64(), name))
     };
-    field(b"readableType");
-    field(b"writableType");
+    let _ = field(b"readableType");
+    let _ = field(b"writableType");
     let start = field(b"start");
     new_transform_stream(
         &scope,
-        transformer,
+        transformer.dup(),
         start,
         writable_strategy,
         readable_strategy,
@@ -426,7 +437,7 @@ unsafe fn perform_transform(t: TsRef, writable_id: usize, chunk: f64) {
         return;
     }
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    idalloc::pin(&scope, t.0);
+    let _pinned = idalloc::pin(&scope, t.0);
     let result = if let Some(mut native) = native {
         let step = perry_runtime::exception::catch_js_throw(|| {
             native_transform_write(&mut native, readable, chunk)
@@ -488,7 +499,7 @@ pub(super) unsafe fn sink_close(t: TsRef) -> *mut Promise {
         return internal_promise();
     };
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    idalloc::pin(&scope, t.0);
+    let _pinned = idalloc::pin(&scope, t.0);
     let flushed = if let Some(mut native) = native {
         let step = perry_runtime::exception::catch_js_throw(|| {
             native_transform_close(&mut native, readable)
@@ -570,7 +581,7 @@ unsafe fn run_cancel(
 ) {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let reason = scope.root_nanbox_f64(reason);
-    idalloc::pin(&scope, t.0);
+    let _pinned = idalloc::pin(&scope, t.0);
     claim_finish(t);
     let (cb, transformer) =
         with_ts(t, |s| (s.cancel_cb, s.transformer)).unwrap_or((0, TAG_UNDEFINED));

@@ -4226,25 +4226,6 @@ native	node:async_hooks.default	toLocaleString	Object.prototype.toLocaleString
 native	node:async_hooks.default	toString	Object.prototype.toString
 native	node:async_hooks.default	triggerAsyncId	node:async_hooks.triggerAsyncId
 native	node:async_hooks.default	valueOf	Object.prototype.valueOf
-native	node:better-sqlite3	SqliteError	node:better-sqlite3.SqliteError
-native	node:better-sqlite3	default	node:better-sqlite3.Database
-native	node:better-sqlite3	module.exports	node:better-sqlite3.Database
-native	node:better-sqlite3.Core.prototype	close	node:better-sqlite3.Core.prototype.close
-native	node:better-sqlite3.Core.prototype	constructor	node:better-sqlite3.Core
-native	node:better-sqlite3.Core.prototype	exec	node:better-sqlite3.Core.prototype.exec
-native	node:better-sqlite3.Core.prototype	prepare	node:better-sqlite3.Core.prototype.prepare
-native	node:better-sqlite3.Database.prototype	close	node:better-sqlite3.Database.prototype.close
-native	node:better-sqlite3.Database.prototype	constructor	node:better-sqlite3.Database
-native	node:better-sqlite3.Database.prototype	exec	node:better-sqlite3.Database.prototype.exec
-native	node:better-sqlite3.Database.prototype	prepare	node:better-sqlite3.Database.prototype.prepare
-native	node:better-sqlite3.SqliteError.prototype	constructor	node:better-sqlite3.SqliteError
-native	node:better-sqlite3.Statement.prototype	all	node:better-sqlite3.Statement.prototype.all
-native	node:better-sqlite3.Statement.prototype	columns	node:better-sqlite3.Statement.prototype.columns
-native	node:better-sqlite3.Statement.prototype	constructor	node:better-sqlite3.Statement
-native	node:better-sqlite3.Statement.prototype	get	node:better-sqlite3.Statement.prototype.get
-native	node:better-sqlite3.Statement.prototype	raw	node:better-sqlite3.Statement.prototype.raw
-native	node:better-sqlite3.Statement.prototype	run	node:better-sqlite3.Statement.prototype.run
-native	node:better-sqlite3.Statement.prototype	safeIntegers	node:better-sqlite3.Statement.prototype.safeIntegers
 native	node:buffer	Blob	Blob
 native	node:buffer	Buffer	Buffer
 native	node:buffer	File	File
@@ -5979,7 +5960,7 @@ native	node:net	Stream	node:net.Socket
 native	node:net	_createServerHandle	node:net._createServerHandle
 native	node:net	_normalizeArgs	node:net._normalizeArgs
 native	node:net	connect	node:net.connect
-native	node:net	createConnection	node:net.createConnection
+native	node:net	createConnection	node:net.connect
 native	node:net	createServer	node:net.createServer
 native	node:net	getDefaultAutoSelectFamily	node:net.getDefaultAutoSelectFamily
 native	node:net	getDefaultAutoSelectFamilyAttemptTimeout	node:net.getDefaultAutoSelectFamilyAttemptTimeout
@@ -6037,7 +6018,7 @@ native	node:net.default	_createServerHandle	node:net._createServerHandle
 native	node:net.default	_normalizeArgs	node:net._normalizeArgs
 native	node:net.default	connect	node:net.connect
 native	node:net.default	constructor	Object
-native	node:net.default	createConnection	node:net.createConnection
+native	node:net.default	createConnection	node:net.connect
 native	node:net.default	createServer	node:net.createServer
 native	node:net.default	getDefaultAutoSelectFamily	node:net.getDefaultAutoSelectFamily
 native	node:net.default	getDefaultAutoSelectFamilyAttemptTimeout	node:net.getDefaultAutoSelectFamilyAttemptTimeout
@@ -11301,13 +11282,26 @@ ns	SubtleCrypto	supports
 ns	SuppressedError	length
 ns	SuppressedError	name
 ns	SuppressedError	prototype
+ns	Symbol	asyncDispose
 ns	Symbol	asyncIterator
+ns	Symbol	dispose
 ns	Symbol	for
+ns	Symbol	hasInstance
+ns	Symbol	isConcatSpreadable
 ns	Symbol	iterator
 ns	Symbol	keyFor
 ns	Symbol	length
+ns	Symbol	match
+ns	Symbol	matchAll
 ns	Symbol	name
 ns	Symbol	prototype
+ns	Symbol	replace
+ns	Symbol	search
+ns	Symbol	species
+ns	Symbol	split
+ns	Symbol	toPrimitive
+ns	Symbol	toStringTag
+ns	Symbol	unscopables
 ns	SyntaxError	length
 ns	SyntaxError	name
 ns	SyntaxError	prototype
@@ -11631,13 +11625,6 @@ ns	node:async_hooks.executionAsyncResource	length
 ns	node:async_hooks.executionAsyncResource	name
 ns	node:async_hooks.triggerAsyncId	length
 ns	node:async_hooks.triggerAsyncId	name
-ns	node:better-sqlite3.Database	SqliteError
-ns	node:better-sqlite3.Database	length
-ns	node:better-sqlite3.Database	name
-ns	node:better-sqlite3.Database	prototype
-ns	node:better-sqlite3.SqliteError	length
-ns	node:better-sqlite3.SqliteError	name
-ns	node:better-sqlite3.SqliteError	prototype
 ns	node:buffer.atob	length
 ns	node:buffer.atob	name
 ns	node:buffer.btoa	length
@@ -12477,8 +12464,6 @@ ns	node:net._normalizeArgs	length
 ns	node:net._normalizeArgs	name
 ns	node:net.connect	length
 ns	node:net.connect	name
-ns	node:net.createConnection	length
-ns	node:net.createConnection	name
 ns	node:net.createServer	length
 ns	node:net.createServer	name
 ns	node:net.getDefaultAutoSelectFamily	length

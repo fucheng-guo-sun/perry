@@ -642,7 +642,7 @@ pub(crate) fn private_lexical_brand_unwind_to(sp: usize) {
     });
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) fn private_lexical_brand_restore_depth(depth: usize) {
     PRIVATE_LEXICAL_BRAND_STACK.with(|stack| {
         stack.borrow_mut().restore_depth(depth);
@@ -1404,7 +1404,7 @@ pub(crate) unsafe fn private_element_set_on(
                 None
             } else {
                 crate::object::keys_find_private_slot_by_bytes(
-                    keys.arr(),
+                    keys,
                     keys.count(),
                     storage.as_bytes(),
                 )

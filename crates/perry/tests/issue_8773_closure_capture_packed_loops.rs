@@ -2,6 +2,9 @@
 //! Array subclasses, including an inner array derived from the guarded outer
 //! indexed read, receive direct-load fast loop versions with generic side exits.
 
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -54,11 +57,13 @@ fn run(binary: &Path, dir: &Path, moving_gc: bool) -> Output {
     let mut command = Command::new(binary);
     command.current_dir(dir);
     if moving_gc {
-        command
-            .env("PERRY_GC_FORCE_EVACUATE", "1")
-            .env("PERRY_GC_VERIFY_EVACUATION", "1");
+        command.envs(gc_stress::ENV);
     }
-    command.output().expect("run compiled fixture")
+    let output = command.output().expect("run compiled fixture");
+    if moving_gc {
+        gc_stress::assert_ran(&String::from_utf8_lossy(&output.stderr), "moving GC");
+    }
+    output
 }
 
 fn assert_output(output: &Output, expected: &str, moving_gc: bool) {
@@ -130,7 +135,10 @@ function setup(entityCount: number) {
 
 const run = setup(1_000);
 let checksum = 0;
-for (let i = 0; i < 2_000; i++) checksum = run();
+for (let i = 0; i < 2_000; i++) {
+  if (i % 500 === 0) gc();
+  checksum = run();
+}
 console.log(checksum);
 "#;
     let (binary, stderr) = compile(dir.path(), source, true);
@@ -353,7 +361,9 @@ function make() {
     }
   };
 }
-make()();
+const scan = make();
+gc();
+scan();
 "#;
     let (binary, _) = compile(dir.path(), source, false);
     for moving_gc in [false, true] {
@@ -401,7 +411,9 @@ function make() {
   };
 }
 
-console.log(make()());
+const scan = make();
+gc();
+console.log(scan());
 "#;
     let (binary, _) = compile(dir.path(), source, false);
     for moving_gc in [false, true] {

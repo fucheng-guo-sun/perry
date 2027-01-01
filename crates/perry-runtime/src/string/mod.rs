@@ -136,7 +136,8 @@ mod pad;
 mod provenance;
 pub(crate) mod short_pair;
 use provenance::combine_string_flags;
-pub(crate) use provenance::{header_proves_utf8, is_utf8, raw_string_metadata};
+pub(crate) use provenance::{header_proves_utf8, is_utf8, raw_string_metadata, utf16_len_of};
+pub use provenance::{to_owned_utf8, utf8_payload, wire_payload};
 pub(crate) mod literal_replace;
 #[cfg(test)]
 mod provenance_tests;
@@ -327,9 +328,7 @@ pub use split::{js_string_split_js, js_string_split_n};
 pub(crate) use intern::intern_lookup_bytes;
 
 #[cfg(test)]
-pub(crate) use format::{
-    test_clear_small_int_cache_root, test_seed_small_int_cache_root, test_small_int_cache_root,
-};
+pub(crate) use format::test_seed_small_int_cache_root;
 
 /// Reserved-header spelling for immutable executable strings. Heap strings
 /// use these bits only for survival age and never acquire this marker.
@@ -356,7 +355,7 @@ pub(crate) unsafe fn is_image_string(s: *const StringHeader) -> bool {
 
 /// Flag: string bytes contain WTF-8 lone-surrogate sequences (U+D800..U+DFFF).
 /// Set by js_string_from_wtf8_bytes. Checked by isWellFormed/toWellFormed.
-pub const STRING_FLAG_HAS_LONE_SURROGATES: u32 = 1;
+pub const STRING_FLAG_HAS_LONE_SURROGATES: u32 = perry_abi::wtf8::STRING_FLAG_HAS_LONE_SURROGATES;
 /// The payload came from an unescaped JSON token, so quoting it requires no
 /// byte-level escape scan. String-producing mutations do not propagate this
 /// provenance bit unless they independently prove the resulting payload.
@@ -370,7 +369,7 @@ pub(crate) const STRING_FLAG_JSON_ESCAPE_FREE: u32 = 1 << 1;
 /// Regex uses the SAME proof for `BoundSubject::new_counted`; its checked
 /// binding can also establish it for an otherwise unproved header (#10166).
 /// No header size or payload ABI changes, and no second validity authority.
-pub(crate) const STRING_FLAG_WTF8_VALIDATED: u32 = 1 << 2;
+pub(crate) const STRING_FLAG_WTF8_VALIDATED: u32 = perry_abi::wtf8::STRING_FLAG_WTF8_VALIDATED;
 
 /// Complete a successful checked regex binding's header proof. Legacy byte
 /// producers may have counted WTF-8 without deriving the surrogate flag; the
@@ -809,8 +808,7 @@ pub(crate) fn json_output_storage_alloc(capacity: u32) -> (*mut StringHeader, *m
 
 /// The young generation holds at least the leaf's own bytes and at least one
 /// nursery's worth of data (so a minor is what comes next, which is the only
-/// time tracking the leaf costs a whole-young trace), and was not measured as
-/// dying. Below a nursery the malloc path stays: a loop that stringifies a
+/// time tracking the leaf costs a whole-young trace). Below a nursery the malloc path stays: a loop that stringifies a
 /// small parsed input into document-sized results never collects at all, and
 /// born-old results would only trade malloc's recycled pages for fresh arena
 /// pages (measured: +17 % CPU on a 1 MB stringify loop). See
@@ -820,7 +818,6 @@ pub(crate) fn json_leaf_prefers_arena(capacity: u32) -> bool {
     crate::gc::gen_gc_enabled()
         && crate::arena::moving_from_space_in_use_bytes() >= capacity as usize
         && crate::gc::allocation_pacing::moving_young_generation_holds_a_nursery()
-        && !crate::gc::young_generation_measured_dying()
 }
 
 /// Maximum number of UTF-16 code units in one Perry string. Mirrors V8's
@@ -1337,8 +1334,9 @@ pub(crate) use intern::{
     short_key_atom_indexed,
 };
 pub(crate) use intern::{
-    is_program_atom, is_property_atom, property_atom, property_atom_from_value, property_atom_hash,
-    prune_property_atoms, scan_property_atoms,
+    forget_name_judging, is_program_atom, is_property_atom, judge_names, open_name_judging,
+    property_atom, property_atom_from_value, property_atom_hash, prune_property_atoms,
+    scan_property_atoms,
 };
 #[cfg(feature = "external-gc")]
 pub(crate) use intern::{
@@ -1355,34 +1353,4 @@ pub(crate) mod form_codec;
 pub(crate) fn alloc_runtime_string(s: &str) -> *mut crate::StringHeader {
     // Use the standard string allocator which sets both utf16_len and byte_len
     crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32)
-}
-
-/// Returns bytes including the trailing NUL. Only an immutable executable
-/// image can outlive a moving collection without copying.
-///
-/// # Safety
-/// The input is a live JS value.
-pub unsafe fn stable_utf8_z(value: f64) -> Option<std::borrow::Cow<'static, [u8]>> {
-    let js = crate::JSValue::from_bits(value.to_bits());
-    if js.is_string() {
-        let s = js.as_string_ptr();
-        if !s.is_null() && is_image_string(s) {
-            let bytes =
-                std::slice::from_raw_parts(s.add(1).cast::<u8>(), (*s).byte_len as usize + 1);
-            if std::str::from_utf8(bytes).is_ok() {
-                return Some(std::borrow::Cow::Borrowed(bytes));
-            }
-        }
-    }
-    with_string_value_bytes(value, |b| {
-        let mut out = if std::str::from_utf8(b).is_ok() {
-            let mut out = Vec::with_capacity(b.len() + 1);
-            out.extend_from_slice(b);
-            out
-        } else {
-            wtf8::to_string_lossy(b).into_bytes()
-        };
-        out.push(0);
-        std::borrow::Cow::Owned(out)
-    })
 }

@@ -2,19 +2,12 @@
 use super::super::*;
 use super::support::*;
 use crate::codegen_abi::LayoutWord;
-use crate::dyn_eval::{InterpBody, InterpFn, lookup_fn, register_fn};
+use crate::dyn_eval::{InterpFn, lookup_fn, register_fn};
 extern "C" fn body(_: *const crate::closure::ClosureHeader, _: crate::closure::JsThis) -> f64 {
     0.0
 }
 fn function_owner(old: bool) -> (usize, f64) {
-    let id = register_fn(InterpFn {
-        params: Vec::new(),
-        body: InterpBody::Block(Vec::new()),
-        hoisted_vars: Vec::new(),
-        strict: false,
-        node_functions: Default::default(),
-        prologue: Default::default(),
-    });
+    let id = register_fn(InterpFn::default());
     let size = std::mem::size_of::<crate::closure::ClosureHeader>() + 8;
     let owner = if old {
         crate::arena::arena_alloc_gc_old(size, 8, GC_TYPE_CLOSURE)
@@ -49,7 +42,10 @@ fn check() {
     js_shadow_slot_set(0, ptr_bits(live));
     let _ = gc_collect_minor();
     let moved = (js_shadow_slot_get(0) & POINTER_MASK) as *mut crate::closure::ClosureHeader;
-    assert_ne!(moved as usize, live);
+    assert!(
+        crate::gc::kept_in_place(moved as usize, live),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     js_gc_collect();
     assert!(
         weak.upgrade().is_some(),

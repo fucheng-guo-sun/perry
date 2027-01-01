@@ -67,21 +67,7 @@ pub(crate) unsafe fn store_object_key_field(
 /// this module (e.g. `js_object_get_field_ic_miss`).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_object_get_field(obj: *const ObjectHeader, field_index: u32) -> JSValue {
-    let obj = {
-        let b = obj as u64;
-        let t = b >> 48;
-        if t >= 0x7FF8 {
-            if t == 0x7FFC
-                || (b & 0x0000_FFFF_FFFF_FFFF) == 0
-                || (b & 0x0000_FFFF_FFFF_FFFF) < 0x10000
-            {
-                return JSValue::undefined();
-            }
-            (b & 0x0000_FFFF_FFFF_FFFF) as *const ObjectHeader
-        } else {
-            obj
-        }
-    };
+    let obj = crate::value::addr_class::word_payload_addr(obj as u64) as *const ObjectHeader;
     if obj.is_null() || (obj as usize) < 0x10000 {
         return JSValue::undefined();
     }
@@ -186,7 +172,9 @@ pub unsafe extern "C" fn js_object_record_get_by_bytes(
 ) -> JSValue {
     let key = std::slice::from_raw_parts(key, len);
     own_property_slot(obj, |keys, count| {
-        crate::object::keys_find_property_slot_by_bytes(keys, count, key)
+        crate::object::record_key_position(keys, count, key, || {
+            crate::object::keys_find_property_slot_by_bytes(keys, count, key)
+        })
     })
     .map(OwnSlot::data_or_undefined)
     .unwrap_or_else(JSValue::undefined)
@@ -768,6 +756,8 @@ pub(crate) fn accessor_receiver_override_clear() {
 /// runtime enters a function body.
 #[inline(always)]
 pub(crate) fn debug_assert_accessor_receiver_disarmed() {
+    #[cfg(feature = "pheap-audit")]
+    crate::pheap::audit::held::entering();
     debug_assert!(
         !accessor_receiver_override_armed(),
         "a function body is entered with an accessor receiver armed"

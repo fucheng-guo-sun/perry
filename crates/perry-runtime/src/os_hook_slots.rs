@@ -255,6 +255,10 @@ pub(crate) fn js_process_stdin() -> f64 {
         .map_or_else(|| stdio_unreached("process.stdin"), |run| run())
 }
 static JS_PROCESS_STDOUT: Hook<extern "C" fn() -> f64> = Hook::empty();
+/// `process.stdout`, or `None` as in [`js_process_stderr_if_linked`].
+pub(crate) fn js_process_stdout_if_linked() -> Option<f64> {
+    JS_PROCESS_STDOUT.get().map(|run| run())
+}
 /// `process.stdout` as a stream object (filled by the `process-stdio`
 /// install). Empty = [`stdio_unreached`].
 pub(crate) fn js_process_stdout() -> f64 {
@@ -443,6 +447,7 @@ pub extern "C" fn js_process_emit_before_exit_pending() {
 
 /// Runs each time the event loop drains, before `beforeExit` (`--mcp-server`).
 static LOOP_DRAINED: Hook<fn()> = Hook::empty();
+#[cfg(unix)]
 pub(crate) fn install_loop_drained(drained: fn()) {
     LOOP_DRAINED.set(drained);
 }

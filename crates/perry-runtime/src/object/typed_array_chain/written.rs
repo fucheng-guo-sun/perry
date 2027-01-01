@@ -217,6 +217,7 @@ unsafe fn written_call(
     // `addr` stays valid: no byte cell moves, and `recv` is rooted here.
     let scope = RuntimeHandleScope::new();
     let recv = scope.root_nanbox_f64(recv);
+    let _buffer = unsafe { scope.hold_buffer(args.as_ptr(), args.len()) };
     let args = scope.root_args(args);
     let member = if own {
         Member::Read
@@ -338,7 +339,7 @@ pub(in crate::object) unsafe fn view_state(recv: f64, name: &str) -> ViewState {
         return ViewState::Ask;
     }
     let bag = bag(addr);
-    let bare = bag.is_null() || bag_lacks_each(bag, [name.as_bytes(), PROTOTYPE_KEY.as_bytes()]);
+    let bare = bag.is_null() || bag_lacks_each(bag, [name.as_bytes(), PROTOTYPE_KEY]);
     #[cfg(test)]
     let bare = bare || decl_call_sabotaged("skip-own");
     if bare {
@@ -366,7 +367,7 @@ pub(in crate::object) struct OwnState {
 pub(in crate::object) unsafe fn own_state(addr: usize, name: &str) -> OwnState {
     use crate::buffer::store::{PROTOTYPE_KEY, bag, bag_holds, bag_lacks_each};
     let bag = bag(addr);
-    let keys = [name.as_bytes(), PROTOTYPE_KEY.as_bytes()];
+    let keys = [name.as_bytes(), PROTOTYPE_KEY];
     let [name, relinked] = if bag.is_null() || bag_lacks_each(bag, keys) {
         [false; 2]
     } else {
@@ -508,6 +509,7 @@ pub(in crate::object) unsafe fn looked_up_builtin_call(
         return None;
     }
     let scope = RuntimeHandleScope::new();
-    scope.root_nanbox_f64(recv);
+    let _receiver = scope.root_nanbox_f64(recv);
+    let _buffer = unsafe { scope.hold_buffer(args_ptr, argc) };
     builtin_body(addr, name, scope.root_args_raw(args_ptr, argc))
 }

@@ -57,9 +57,7 @@ mod vtable_guard_scan_tests;
 
 use crate::object::native_module::is_namespace_inherited_method;
 pub(super) use crate::typedarray_hook_slots::dispatch_typed_array_method;
-use bare_receiver::{
-    canonicalize_bare_gc_receiver, dispatch_unvouched_bare_as_number, is_unvouched_bare_word,
-};
+use bare_receiver::{dispatch_subnormal_number, is_subnormal_number};
 pub(crate) use common_methods::apply_argument_list;
 use computed_key::call_field_this;
 pub(crate) use computed_key::js_native_call_method_value;
@@ -643,16 +641,26 @@ pub(crate) unsafe extern "C-unwind" fn js_native_call_method_apply_by_id_text(
     args_array_handle: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
+    const LOOKED_UP: i64 = crate::codegen_abi::METHOD_SITE_LOOKED_UP as i64;
+    let looked_up = method_id & LOOKED_UP != 0;
+    let method_id = method_id & !LOOKED_UP;
     let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
     let Some(name_ref) = crate::string::perry_string_ref_from_dispatch_id(method_id, &mut scratch)
     else {
         return f64::from_bits(crate::value::TAG_UNDEFINED);
     };
-    native_call_method_apply(
+    let args = spread_arguments(args_array_handle);
+    if looked_up
+        && let Some(result) =
+            super::method_call::call_replaced_method(object, method_id, &args, callee_text)
+    {
+        return result;
+    }
+    native_call_method_with(
         object,
         name_ref.ptr as *const i8,
         name_ref.len,
-        args_array_handle,
+        &args,
         callee_text,
     )
 }
@@ -688,15 +696,30 @@ unsafe fn native_call_method_apply(
     args_array_handle: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
+    let args = spread_arguments(args_array_handle);
+    native_call_method_with(object, method_name_ptr, method_name_len, &args, callee_text)
+}
+
+unsafe fn spread_arguments(args_array_handle: i64) -> crate::gc::HeldValues {
     let arr = args_array_handle as *const crate::array::ArrayHeader;
     let len = if arr.is_null() {
         0
     } else {
         crate::array::js_array_length(arr) as usize
     };
-    let buf: Vec<f64> = (0..len)
+    // The array may die once it is read: the copy holds the arguments.
+    (0..len)
         .map(|i| crate::array::js_array_get_f64(arr, i as u32))
-        .collect();
+        .collect()
+}
+
+unsafe fn native_call_method_with(
+    object: f64,
+    method_name_ptr: *const i8,
+    method_name_len: usize,
+    buf: &[f64],
+    callee_text: *const std::ffi::c_char,
+) -> f64 {
     let (args_ptr, args_len) = if buf.is_empty() {
         (std::ptr::null::<f64>(), 0_usize)
     } else {
@@ -933,19 +956,8 @@ pub(crate) unsafe extern "C-unwind" fn js_native_call_method_nullsafe(
         // The same member READ of a typed array, Uint8Array or Buffer: its
         // `length` is the inherited accessor, which the by-name dispatcher
         // (rightly) refuses to call, so read it as the property it is.
-        // (The legacy raw-pointer form of a typed array, #654, too.)
         if name == b"length" {
-            let bits = object.to_bits();
-            let addr = if v.is_pointer() {
-                v.as_pointer::<u8>() as usize
-            } else if bits >> 48 == 0
-                && bits >= 0x10000
-                && crate::buffer::header_is_owned(bits as usize)
-            {
-                bits as usize
-            } else {
-                0
-            };
+            let addr = crate::value::addr_class::object_ref_addr(object);
             if addr != 0
                 && (crate::buffer::is_byte_indexed_buffer(addr)
                     || crate::typedarray_hook_slots::lookup_typed_array_kind(addr).is_some())
@@ -1148,20 +1160,10 @@ unsafe fn native_call_method_tower_keyed(
     {
         return result;
     }
-    // #9675: a LEGACY BARE managed receiver — a real GC pointer that was never
-    // NaN-boxed — must be reboxed under its true tag HERE, before the root
-    // below and before the first probe. See `bare_receiver` for why the tail
-    // recovery was too late (an unrooted receiver goes stale mid-dispatch) and
-    // too coarse (its unconditional POINTER_TAG hid strings from
-    // `dispatch_string`). Every NaN-boxed receiver returns from one compare.
-    let object = canonicalize_bare_gc_receiver(object);
-    // #9675: no owner claimed it, so it is not a managed pointer — it is the
-    // number its bits spell. Answer it here rather than letting ~1200 lines of
-    // magnitude-gated probes dereference it: `1e-310` is `0x1268_8b70_e62b`,
-    // address-shaped enough for `try_read_gc_header` to deref `addr - 8` and
-    // SIGSEGV, and `5e-324` is `0x1`, which the handle dispatcher answered.
-    if is_unvouched_bare_word(object) {
-        return dispatch_unvouched_bare_as_number(
+    // The probes below are for tagged receivers, and a subnormal Number has
+    // no tag.
+    if is_subnormal_number(object) {
+        return dispatch_subnormal_number(
             object,
             method_name_ptr,
             method_name_len,
@@ -2426,11 +2428,7 @@ unsafe fn native_call_method_tower_keyed(
             method_name.len(),
         );
     }
-    // #9675: no BARE-heap-pointer recovery here: reboxing any word whose magnitude looks like a
-    // heap address would dispatch a genuine subnormal double as an object. The decision lives at
-    // this function's ENTRY, where an owner is asked before the first probe runs: a vouched bare
-    // pointer is reboxed under its true tag AND rooted, and an unvouched one is dispatched as the
-    // number it is. Nothing address-shaped reaches this point. See `bare_receiver`.
+    // No positive subnormal Number reaches this point: the entry dispatched it.
     let primitive_kind: Option<&'static str> = if jsval().is_any_string() {
         Some("string")
     } else if jsval().is_number() {

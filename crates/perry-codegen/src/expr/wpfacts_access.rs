@@ -57,7 +57,7 @@ pub(crate) const WPF_RAW_F64: u32 = 4;
 pub(crate) const WPF_MAYBE_ABSENT: u32 = 8;
 
 /// Kind-mask bits (`perry_wpfacts::KindFact::mask`).
-const K_NUM: u16 = 1;
+pub(super) const K_NUM: u16 = 1;
 /// The contract section's one Boolean bit (`KindFact::mask` folds `false`
 /// into it).
 const K_TRUE: u16 = 4;
@@ -191,7 +191,10 @@ fn trace_enabled() -> bool {
 }
 
 /// The receiver facts of `object`, when it is a binding the facts answer for.
-fn receiver(ctx: &FnCtx<'_>, object: &Expr) -> Option<(crate::codegen::FactsRecv, String)> {
+pub(super) fn receiver(
+    ctx: &FnCtx<'_>,
+    object: &Expr,
+) -> Option<(crate::codegen::FactsRecv, String)> {
     if ctx.wpfacts.is_empty() || ctx.wpfacts_off {
         return None;
     }
@@ -235,17 +238,32 @@ fn receiver(ctx: &FnCtx<'_>, object: &Expr) -> Option<(crate::codegen::FactsRecv
             property,
             ..
         } => {
-            if property.starts_with('#') {
-                return None;
-            }
-            let (r, binding) = receiver(ctx, inner)?;
+            let private = property.starts_with('#');
+            let (r, binding) = if private {
+                let p = super::private_facts::prove(ctx, inner, property, Access::Get)?;
+                let class_ids = p.class_ids;
+                (
+                    crate::codegen::FactsRecv {
+                        class_ids,
+                        nullable: false,
+                        checked: false,
+                    },
+                    p.binding,
+                )
+            } else {
+                receiver(ctx, inner)?
+            };
             if r.checked || r.class_ids.is_empty() {
                 return None;
             }
             let mut class_ids: Vec<u32> = Vec::new();
             let mut nullable = false;
             for &cid in &r.class_ids {
-                let f = ctx.wpfacts.field(cid, property)?;
+                let f = if private {
+                    super::private_facts::row(ctx, cid, property)
+                } else {
+                    ctx.wpfacts.field(cid, property)
+                }?;
                 crate::verify_facts::consumed(
                     crate::verify_facts::Fact::HolderClasses,
                     || serde_json::json!({"holder":cid,"key":property,"classes":f.classes,"nullable":f.nullable}),
@@ -327,7 +345,7 @@ pub(crate) fn field_array(
     property: &str,
 ) -> Option<crate::codegen::FactsArrRep> {
     if property.starts_with('#') {
-        return None;
+        return super::private_facts::prove(ctx, object, property, Access::Get)?.array;
     }
     let (r, _) = receiver(ctx, object)?;
     if r.checked {
@@ -561,7 +579,16 @@ pub(crate) fn proves_number(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
     else {
         return false;
     };
-    prove(ctx, object, property, Access::Get).is_some_and(|p| p.number)
+    known_number(ctx, expr) || prove(ctx, object, property, Access::Get).is_some_and(|p| p.number)
+}
+
+/// R-KNOWN-READ: the read gives one Number whenever it completes.
+pub(crate) fn known_number(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::PropertyGet { object, property, byte_offset, .. }
+            if known_read(ctx, object, property, *byte_offset).is_some_and(|(v, _)| v.is_some())
+    )
 }
 
 /// The receiver is not a heap object: a scalar-replaced local, or `this` of
@@ -696,7 +723,9 @@ pub(crate) fn family_slot(
         return Ok(None);
     };
     let at = |keys: &[(crate::layout_families::FamilyKey, u32)]| {
-        keys.iter().find(|(k, _)| *k == property).map(|(_, s)| *s)
+        keys.iter()
+            .find(|(k, _)| *k == property || k.is_private() && k.spelling() == property)
+            .map(|(_, s)| *s)
     };
     if !facts_chain_is_family_chain(ctx, cid) {
         return Err("the facts' parent chain differs from the family's");
@@ -778,8 +807,7 @@ pub(crate) fn prove(
     access: Access,
 ) -> Option<FieldProof> {
     if property.starts_with('#') {
-        crate::fallback_diag::refuse("private key requires private-element semantics");
-        return None;
+        return super::private_facts::prove(ctx, object, property, access);
     }
     // Inside an element-shape fast clone a tracked read belongs to its loop
     // fact (`element_shape_loop_fact_for_property_get`). The clone's element
@@ -1582,12 +1610,45 @@ fn prove_absent(ctx: &FnCtx<'_>, object: &Expr, property: &str) -> Option<(bool,
     Some((nullable, recv.class_ids.to_vec()))
 }
 
+/// R-KNOWN-READ: the value the read at `byte_offset` gives whenever its
+/// receiver is an object, and whether the nullish test stays.
+fn known_read(
+    ctx: &FnCtx<'_>,
+    object: &Expr,
+    property: &str,
+    byte_offset: u32,
+) -> Option<(Option<i64>, bool)> {
+    if byte_offset == 0 || scalar_receiver(ctx, object) {
+        return None;
+    }
+    let site = (byte_offset, property.to_string());
+    ctx.wpfacts.known_reads.get(&site).copied()
+}
+
 pub(crate) fn try_lower_get(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     property: &str,
     byte_offset: u32,
 ) -> Result<Option<String>> {
+    if let Some((value, nullable)) = known_read(ctx, object, property, byte_offset) {
+        crate::expr::note_site("case1-wpfacts-known");
+        let recv_box = lower_expr(ctx, object)?;
+        if nullable && !tested_in_block(ctx, object) {
+            emit_nullish_throw_test(ctx, object, &recv_box, property, byte_offset, None);
+        }
+        let value = match value {
+            Some(n) => {
+                crate::verify_facts::known_number(ctx, &recv_box, property, n as f64);
+                n as f64
+            }
+            None => {
+                crate::verify_facts::absent_key(ctx, &recv_box, property, &[]);
+                f64::from_bits(crate::nanbox::TAG_UNDEFINED)
+            }
+        };
+        return Ok(Some(crate::nanbox::double_literal(value)));
+    }
     if let Some((nullable, classes)) = prove_absent(ctx, object, property) {
         crate::expr::note_site("case1-wpfacts-absent");
         let recv_box = lower_expr(ctx, object)?;

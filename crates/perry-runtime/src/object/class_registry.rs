@@ -39,6 +39,7 @@ mod builtin_alias_construct;
 mod class_meta;
 mod construct;
 pub(crate) use builtin_alias_construct::construct_weak;
+pub(crate) use construct::allocate_plain_instance;
 pub(crate) use construct::construct_collection;
 #[cfg(feature = "regex-engine")]
 pub(crate) use construct::construct_two_rooted;
@@ -130,14 +131,14 @@ pub(crate) use state::{
     class_prototype_object_root_store, class_ref_dynamic_prop_root_store,
     class_register_declared_static_global_slot, class_static_alias_sync,
     class_static_clear_defined_attrs, class_static_defined_attrs, class_static_defined_attrs_bytes,
-    class_static_key_deleted, class_static_key_deleted_bytes, class_static_prototype,
-    class_static_prototype_root_clear, class_static_prototype_root_store,
-    class_static_set_defined_attrs, class_static_set_defined_attrs_bytes,
-    creation_realm_object_prototype_bits, decl_prototype_identity_id, global_object_prototype_bits,
-    holder_class, holder_id, is_bound_native_constructor_closure_value,
-    is_non_constructable_builtin_function_value, member_class_id, parent_closure_in_chain,
-    proto_member_has_no_string_key_bytes, template_has_class_objects,
-    throw_non_constructable_builtin_function,
+    class_static_field_define, class_static_key_deleted, class_static_key_deleted_bytes,
+    class_static_key_is_non_enumerable, class_static_prototype, class_static_prototype_root_clear,
+    class_static_prototype_root_store, class_static_set_defined_attrs,
+    class_static_set_defined_attrs_bytes, creation_realm_object_prototype_bits,
+    decl_prototype_identity_id, global_object_prototype_bits, holder_class, holder_id,
+    is_bound_native_constructor_closure_value, is_non_constructable_builtin_function_value,
+    member_class_id, parent_closure_in_chain, proto_member_has_no_string_key_bytes,
+    template_has_class_objects, throw_non_constructable_builtin_function,
 };
 
 // ── prototype_objects.rs ────────────────────────────────────────────────────
@@ -200,7 +201,7 @@ pub use function_prototype::js_function_prototype_value_for_read;
 pub(crate) use function_prototype::{
     function_would_have_own_prototype, ordinary_function_prototype_value_for_read,
 };
-pub(crate) use vm_brand::brand_vm_script_instance;
+pub(crate) use vm_brand::{brand_vm_instance, brand_vm_script_instance};
 
 // ── gc_roots.rs ─────────────────────────────────────────────────────────────
 pub(crate) use gc_roots::{
@@ -247,17 +248,17 @@ pub(crate) use parent_static::js_class_static_method_call;
 pub(crate) use parent_static::{
     call_private_static_method_for_owner, call_registered_static_method,
     class_dynamic_static_accessor_descriptor, class_dynamic_static_accessor_descriptor_bytes,
-    class_dynamic_static_accessor_getter_value_bytes, class_has_own_static_method,
-    class_has_own_symbol_member, class_has_symbol_member_in_chain, class_method_bind_length_bytes,
-    class_method_slot_owner, class_method_slot_target, class_method_slot_value,
-    class_method_slot_value_bytes, class_object_birth_prototype, class_object_own_field_bytes,
-    class_object_owns_key_bytes, class_object_pinned_parent, class_own_static_method_code,
-    class_own_static_method_code_bytes, class_own_static_method_entry,
-    class_private_instance_getter_value, class_private_instance_setter_apply,
-    class_static_accessor_getter_value, class_static_accessor_getter_value_bytes,
-    class_static_accessor_setter_apply, class_static_accessor_setter_apply_bytes,
-    dynamic_value_class_id, get_parent_class_id, install_prototype_symbol_members,
-    lookup_static_method_in_chain, lookup_static_method_in_chain_bytes, lookup_static_method_owner,
+    class_dynamic_static_accessor_getter_value_bytes, class_has_own_symbol_member,
+    class_has_symbol_member_in_chain, class_method_bind_length_bytes, class_method_slot_owner,
+    class_method_slot_target, class_method_slot_value, class_method_slot_value_bytes,
+    class_object_birth_prototype, class_object_own_field_bytes, class_object_owns_key_bytes,
+    class_object_pinned_parent, class_own_static_method_code, class_own_static_method_code_bytes,
+    class_own_static_method_entry, class_private_instance_getter_value,
+    class_private_instance_setter_apply, class_static_accessor_getter_value,
+    class_static_accessor_getter_value_bytes, class_static_accessor_setter_apply,
+    class_static_accessor_setter_apply_bytes, dynamic_value_class_id, get_parent_class_id,
+    install_prototype_symbol_members, lookup_static_method_in_chain,
+    lookup_static_method_in_chain_bytes, lookup_static_method_owner,
     lookup_static_method_owner_bytes, register_class, register_class_dynamic_static_accessor,
     static_accessor_in_chain,
 };

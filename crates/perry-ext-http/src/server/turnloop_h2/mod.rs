@@ -13,8 +13,10 @@
 
 use perry_ffi::turnloop_net as tl;
 
+pub(crate) mod budget;
 pub(crate) mod conn;
 pub(crate) mod control;
+pub(crate) mod file_body;
 mod native_server;
 pub(crate) mod stream;
 pub(crate) mod target;
@@ -24,7 +26,7 @@ pub(crate) mod target;
 mod tests;
 
 pub(crate) use conn::{ClientTls, connect_client};
-pub(crate) use native_server::listen;
+pub(crate) use native_server::{hand_over, listen, serves, set_idle_timeout};
 pub(crate) use stream::{
     destroy_stream, forget_request, h2_begin_stream, h2_finish_body, h2_hold_body, h2_send_body,
     h2_send_response, has_stream,

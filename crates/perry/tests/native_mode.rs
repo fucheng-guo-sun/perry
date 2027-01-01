@@ -579,7 +579,7 @@ fn suite_passes(flags: &[&str]) {
     );
 }
 
-// `thread` of native files is refused on Windows.
+// It calls `pread`, `fsync` and others that the C library of Windows lacks.
 #[cfg(not(windows))]
 #[test]
 fn the_suite_of_the_memory_package_passes() {
@@ -664,7 +664,14 @@ const [b, c, d, e] = [new Int8Array(1), new Int16Array(1), new Uint16Array(1), n
 console.log(small(b, c, d, e), b[0], c[0], d[0], e[0])
 const f = new BigUint64Array([0n, 2n ** 63n + 5n]), g = new BigInt64Array([-(2n ** 63n)])
 console.log(wide(f, g), f[0], g[0])
-console.log(maybe(null), maybe(a), maybe(new Uint8Array(0)))
+console.log(maybe(null), maybe(a), maybe(new Uint8Array(0)), maybe(Buffer.from("abc")), maybe(Buffer.from("abcde").subarray(1, 3)))
+class Mine extends Uint8Array {}
+console.log(bytes(new Mine([7, 8])), bytes(new Uint8Array(new SharedArrayBuffer(2))))
+const gone = new Uint8Array([1, 2]); gone.buffer.transfer()
+console.log(maybe(gone), bytes(gone))
+const elastic = new ArrayBuffer(8, { maxByteLength: 16 })
+const [tracking, fixed] = [new Uint8Array(elastic), new Uint8Array(elastic, 4, 4)]
+for (const size of [12, 4]) { elastic.resize(size); console.log(maybe(tracking), maybe(fixed)) }
 const any = (x: unknown) => x as never
 for (const wrong of [new Uint32Array(1), new Uint8ClampedArray(1), new DataView(buffer), buffer, [1], null, undefined, 5, "a"]) {
   try { console.log(bytes(any(wrong))) } catch (error) { console.log((error as Error).name) }
@@ -674,7 +681,8 @@ for (const wrong of [new Uint32Array(1), new Uint8ClampedArray(1), new DataView(
     ]);
     let expected = "256 5 0 294\n0,4294967295,4294967295,4294967295,0,0\n33\n21\n\
         3 0.5,0.25,1.5\n-1294927353 -56 -25536 65535 -1294967296\n\
-        9223372036854775823n 9223372036854775823n 9223372036854775807n\n99 4 0\n";
+        9223372036854775823n 9223372036854775823n 9223372036854775807n\n99 4 0 3 2\n\
+        15 0\n0 0\n12 4\n4 0\n";
     assert_eq!(output, format!("{expected}{}", "TypeError\n".repeat(9)));
 }
 
@@ -1058,13 +1066,10 @@ export function f(a: Int32Array, n: u32, i: number): number {
 /// calls them.
 const THREADS: &str = include_str!("fixtures/native_threads/threads.ts");
 const THREADS_MAIN: &str = include_str!("fixtures/native_threads/main.ts");
-#[cfg(not(windows))]
 /// What Node prints for `main.ts`, where the threads run one after another:
 /// node --conditions=perry main.ts
 const THREADS_EXPECTED: &str = include_str!("fixtures/native_threads/expected.txt");
 
-// `thread` of native files is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn threads_give_what_node_gives() {
     let files = [("threads.ts", THREADS), ("main.ts", THREADS_MAIN)];
@@ -1423,23 +1428,14 @@ fn a_native_file_compiles_for_another_system() {
 }
 
 #[test]
-fn threads_compile_for_another_system_but_not_for_windows() {
+fn threads_compile_for_another_system() {
     let dir = tempfile::tempdir().expect("a directory");
     let files = [("threads.ts", THREADS), ("main.ts", THREADS_MAIN)];
-    let compiled = compile_with(
-        dir.path(),
-        &files,
-        &["--target", "linux-aarch64", "--no-link"],
-    );
-    let output = String::from_utf8_lossy(&compiled.stderr);
-    assert!(compiled.status.success(), "{output}");
-    let compiled = compile_with(dir.path(), &files, &["--target", "windows", "--no-link"]);
-    let output = String::from_utf8_lossy(&compiled.stderr);
-    assert!(!compiled.status.success(), "{output}");
-    assert!(
-        output.contains("`thread` and `join` of native files are not available for Windows yet"),
-        "{output}"
-    );
+    for target in ["linux-aarch64", "windows-x86_64", "windows-aarch64"] {
+        let compiled = compile_with(dir.path(), &files, &["--target", target, "--no-link"]);
+        let output = String::from_utf8_lossy(&compiled.stderr);
+        assert!(compiled.status.success(), "{target}: {output}");
+    }
 }
 
 /// LLVM makes a call of `strlen` or `wcslen` out of a loop that looks for the

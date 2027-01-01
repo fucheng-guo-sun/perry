@@ -1207,6 +1207,16 @@ fn elision_for(
         // OHOP: the `o.hasOwnProperty(k)` sites proven to call the intrinsic.
         out.has_own_methods = perry_wpfacts::has_own_methods_of(pf, module).into();
         out.pure_reads = perry_wpfacts::pure_reads_of(pf, module).into();
+        out.known_reads
+            .extend(perry_wpfacts::known_reads_of(pf, module).into_iter().map(
+                |(site, (value, nullable))| {
+                    let value = match value {
+                        perry_wpfacts::KnownRead::Undefined => None,
+                        perry_wpfacts::KnownRead::Number(n) => Some(n),
+                    };
+                    (site, (value, nullable))
+                },
+            ));
         debug_assert!(
             pf.sites
                 .iter()
@@ -1919,16 +1929,14 @@ fn elision_for(
         let fields = t
             .fields
             .iter()
-            // A private field's row is not codegen's: codegen finds a
-            // private field by its completed shape (#11791), and its view
-            // looks a public key up by spelling (`ElisionFacts::field`).
-            .filter(|f| (f.definite || f.declared || f.reserved) && f.data_field && !f.private)
+            .filter(|f| (f.definite || f.declared || f.reserved) && f.data_field)
+            .filter(|f| !f.private || f.definite)
             .filter_map(|f| {
                 let (classes, nullable) = holder_classes(f).unwrap_or_default();
                 if f.zero_tol {
                     out.zero_tolerant_fields.insert((cid, f.key.clone()));
                 }
-                if f.rest {
+                if f.rest && !f.private {
                     out.rest_keys.insert(f.key.clone());
                 }
                 // Interpreted code can store anything.
@@ -1938,7 +1946,7 @@ fn elision_for(
                 if f.nullish_booleans {
                     out.nullish_boolean_fields.insert((cid, f.key.clone()));
                 }
-                Some(FactsField {
+                let row = FactsField {
                     classes,
                     nullable,
                     fns: bodies(&f.fns),
@@ -1954,7 +1962,12 @@ fn elision_for(
                     cedes_slot: f.cedes_slot,
                     rep: facts_rep(f.rep, control),
                     rest: f.rest,
-                })
+                };
+                if f.private {
+                    out.private_fields.insert((cid, f.key.clone()), row);
+                    return None;
+                }
+                Some(row)
             })
             .collect();
         out.classes.insert(

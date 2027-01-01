@@ -49,6 +49,7 @@ use perry_ffi::turnloop_net as tl;
 use turnloop_http::http1::Header;
 use turnloop_http::http2::{HeadersKind, Role};
 
+use super::budget::Admission;
 use super::conn::{H2Conn, flush};
 use crate::server::http2_server::Http2PendingEvent;
 use crate::server::http2_server::stream_state::Transport;
@@ -60,9 +61,10 @@ pub(super) const INTERNAL_ERROR: u32 = 2;
 const FLOW_CONTROL_ERROR: u32 = 3;
 const REFUSED_STREAM: u32 = 7;
 const CANCEL: u32 = 8;
+const ENHANCE_YOUR_CALM: u32 = 11;
 
 /// `res.write()`'s boolean, and Node's default stream high-water mark.
-const HIGH_WATER_MARK: usize = 16 * 1024;
+pub(super) const HIGH_WATER_MARK: usize = 16 * 1024;
 
 /// Headers a peer must never see on an HTTP/2 stream. `validate_headers`
 /// rejects every one of them as a **connection** error, so a handler that sets
@@ -124,6 +126,8 @@ pub(crate) struct H2Stream {
     pub(crate) outbox: Outbox,
     /// Once `outbox` drains, END_STREAM goes with the last frame.
     pub(crate) outbox_end: bool,
+    /// What of the body is still in a file.
+    pub(crate) file: Option<super::file_body::FileBody>,
     /// Trailers to send instead of END_STREAM on the last DATA frame.
     pub(crate) send_trailers: Vec<Header>,
     /// The program names the trailers once the body left: the end waits.
@@ -141,6 +145,12 @@ pub(crate) struct H2Stream {
     pub(crate) no_body: bool,
     /// The stream window its reader has not earned back yet.
     pub(crate) withheld: u32,
+    /// What of that the connection has not given back either.
+    pub(crate) kept: u32,
+    /// What of `outbox` the connection's memory counts.
+    pub(crate) counted: usize,
+    /// The bytes of its head, as the connection's memory counts them.
+    pub(crate) head_bytes: usize,
     /// A client stream the peer has not heard of yet: its head, and whether
     /// that ends it. `h2_id` is a placeholder until it opens.
     pub(crate) pending_head: Option<(Vec<Header>, bool)>,
@@ -164,6 +174,7 @@ impl H2Stream {
             response_handle: 0,
             outbox: Outbox::default(),
             outbox_end: false,
+            file: None,
             send_trailers: Vec::new(),
             awaits_trailers: false,
             trailers_asked: false,
@@ -174,6 +185,9 @@ impl H2Stream {
             handed_out: false,
             no_body: false,
             withheld: 0,
+            kept: 0,
+            counted: 0,
+            head_bytes: 0,
             pending_head: None,
             blocked: false,
             sent: 0,
@@ -186,7 +200,7 @@ impl H2Stream {
 /// The placeholder ids of streams that are not open: no stream has the top bit.
 const PENDING_ID: u32 = 0x8000_0000;
 
-fn index_of(conn: &H2Conn, h2_id: u32) -> Option<usize> {
+pub(super) fn index_of(conn: &H2Conn, h2_id: u32) -> Option<usize> {
     conn.streams.iter().position(|s| s.h2_id == h2_id)
 }
 
@@ -219,11 +233,31 @@ pub(crate) fn on_headers(
     if conn.role == Role::Client {
         return on_client_headers(conn, h2_id, headers, end_stream, kind);
     }
-    let i = match index_of(conn, h2_id) {
+    let known = match h2_id > conn.last_peer {
+        true => None,
+        false => index_of(conn, h2_id),
+    };
+    let i = match known {
         Some(i) => i,
         None => {
             conn.last_peer = conn.last_peer.max(h2_id);
-            conn.streams.push(H2Stream::new(h2_id));
+            let head_bytes = headers.iter().map(|h| h.name.len() + h.value.len()).sum();
+            match conn.budget.memory.open(head_bytes) {
+                Admission::Taken => {}
+                Admission::Refused => {
+                    if let Some(core) = conn.core.as_mut() {
+                        let _ = core.reset(h2_id, ENHANCE_YOUR_CALM);
+                    }
+                    return;
+                }
+                Admission::Lost => {
+                    conn.broken = Some((INTERNAL_ERROR, "INTERNAL_ERROR", ""));
+                    return;
+                }
+            }
+            let mut stream = H2Stream::new(h2_id);
+            stream.head_bytes = head_bytes;
+            conn.streams.push(stream);
             conn.streams.len() - 1
         }
     };
@@ -284,7 +318,7 @@ pub(crate) fn on_data(conn: &mut H2Conn, h2_id: u32, bytes: Vec<u8>, end_stream:
     stream.withheld = stream.withheld.saturating_add(len);
     if stream.withheld as usize > limit {
         if is_server {
-            conn.broken = Some((FLOW_CONTROL_ERROR, "FLOW_CONTROL_ERROR"));
+            conn.broken = Some((FLOW_CONTROL_ERROR, "FLOW_CONTROL_ERROR", ""));
             return;
         }
         if let Some(core) = conn.core.as_mut() {
@@ -292,7 +326,14 @@ pub(crate) fn on_data(conn: &mut H2Conn, h2_id: u32, bytes: Vec<u8>, end_stream:
         }
         return on_reset(conn, h2_id, FLOW_CONTROL_ERROR);
     }
-    super::conn::release_connection_window(conn, h2_id, len);
+    if is_server {
+        conn.budget.memory.hold(len);
+    }
+    if is_server && !conn.budget.memory.takes_data(window) {
+        conn.streams[i].kept += len;
+    } else {
+        super::conn::release_connection_window(conn, h2_id, len);
+    }
     let stream = &conn.streams[i];
     if !stream.handed_out {
         if let Some(im) = crate::server::request::message_mut(stream.request_handle) {
@@ -323,6 +364,25 @@ fn on_remote_end(conn: &mut H2Conn, i: usize, bodyless: bool) {
         retire(conn, h2_id);
         open_pending(conn);
     }
+}
+
+/// Refuse a request that the program has not seen yet, when the answers to those
+/// before it filled the connection since its head was read.
+pub(crate) fn refuse_overfull(target: Target, h2_id: u32) -> bool {
+    let in_socket = target.queued_bytes();
+    let refused = super::conn::with_owned(target, |conn| {
+        conn.budget.memory.in_socket = in_socket;
+        if !conn.budget.memory.is_over() || index_of(conn, h2_id).is_none() {
+            return false;
+        }
+        if let Some(core) = conn.core.as_mut() {
+            let _ = core.reset(h2_id, ENHANCE_YOUR_CALM);
+        }
+        terminate(conn, h2_id, false);
+        flush(conn);
+        true
+    });
+    refused == Some(true)
 }
 
 /// The pump gives the request of `h2_id` to the program now.
@@ -471,11 +531,34 @@ pub(crate) fn grant_stream(target: Target, h2_id: u32) {
         };
         let stream = &mut conn.streams[i];
         let n = std::mem::take(&mut stream.withheld);
-        if n == 0 || stream.remote_end {
+        let remote_end = stream.remote_end;
+        if n == 0 {
             return;
         }
-        super::conn::write_window_update(conn, h2_id, n);
+        was_read(conn, i, n);
+        if !remote_end {
+            super::conn::write_window_update(conn, h2_id, n);
+        }
+        flush(conn);
     });
+}
+
+/// `n` bytes of the stream at `i` left the memory of its connection, which gives
+/// back what it kept: all of it, or this stream's while others fill it.
+fn was_read(conn: &mut H2Conn, i: usize, n: u32) {
+    if conn.role == Role::Client {
+        return;
+    }
+    conn.budget.memory.read(n);
+    let window = conn.settings.initial_window_size as usize;
+    let all = match conn.budget.memory.takes_data(window) {
+        true => 0..conn.streams.len(),
+        false => i..i + 1,
+    };
+    for i in all {
+        let kept = std::mem::take(&mut conn.streams[i].kept);
+        super::conn::release_connection_window(conn, conn.streams[i].h2_id, kept);
+    }
 }
 
 // ── Terminal events ─────────────────────────────────────────────────────────
@@ -530,6 +613,12 @@ pub(crate) fn on_goaway(conn: &mut H2Conn, last_stream: u32, code: u32, opaque: 
     }
     // The peer takes no new stream.
     open_pending(conn);
+    // Node answers with the GOAWAY of its own `close()`; any other code makes it
+    // destroy the session.
+    if code == 0 && !conn.said_goodbye {
+        conn.said_goodbye = true;
+        super::control::write_goaway(conn, 0, 0, &[]);
+    }
 }
 
 pub(crate) fn on_ping(conn: &mut H2Conn, ack: bool, data: [u8; 8]) {
@@ -654,7 +743,12 @@ fn retire(conn: &mut H2Conn, h2_id: u32) {
     let Some(i) = index_of(conn, h2_id) else {
         return;
     };
+    was_read(conn, i, conn.streams[i].withheld);
     let stream = conn.streams.remove(i);
+    if conn.role == Role::Server {
+        conn.budget.memory.close(stream.head_bytes);
+        conn.budget.memory.wait(stream.counted, 0);
+    }
     crate::server::response::retire_h2(stream.response_handle, conn.session_handle, h2_id);
     if stream.handle != 0 {
         crate::server::http2_server::mark_turnloop_stream_closed(stream.handle, stream.handed_out);
@@ -693,7 +787,7 @@ pub(crate) fn body_forbidden(status: u16, head_request: bool) -> bool {
 /// `res.end(body)` on a fully buffered response.
 pub(crate) fn h2_send_response(conn_id: impl Into<Target>, h2_id: u32, shape: ResponseShape) {
     let conn_id = conn_id.into();
-    super::conn::with_owned(conn_id, |conn| {
+    with_ending(conn_id, |conn| {
         let Some(i) = index_of(conn, h2_id) else {
             return;
         };
@@ -720,7 +814,7 @@ pub(crate) fn h2_send_response(conn_id: impl Into<Target>, h2_id: u32, shape: Re
         stream.outbox = body.into();
         stream.outbox_end = true;
         stream.send_trailers = trailer_fields(&shape.trailers);
-        pump_outbox(conn);
+        pump_stream(conn, i);
         flush(conn);
     });
 }
@@ -767,7 +861,7 @@ pub(crate) fn h2_begin_stream(
     defer_head: bool,
 ) -> bool {
     let conn_id = conn_id.into();
-    super::conn::with_owned(conn_id, |conn| {
+    with_ending(conn_id, |conn| {
         let Some(i) = index_of(conn, h2_id) else {
             return false;
         };
@@ -802,7 +896,7 @@ pub(crate) fn h2_send_body(conn_id: impl Into<Target>, h2_id: u32, bytes: &[u8])
             return Some(true);
         }
         conn.streams[i].outbox.push(bytes);
-        pump_outbox(conn);
+        pump_stream(conn, i);
         flush(conn);
         let below = writable_below_watermark(conn, h2_id);
         if let Some(i) = index_of(conn, h2_id).filter(|_| conn.role == Role::Client) {
@@ -835,7 +929,7 @@ pub(crate) fn h2_finish_body(
     trailers: &[(String, String)],
 ) {
     let conn_id = conn_id.into();
-    super::conn::with_owned(conn_id, |conn| {
+    with_ending(conn_id, |conn| {
         let Some(i) = index_of(conn, h2_id) else {
             return;
         };
@@ -844,7 +938,7 @@ pub(crate) fn h2_finish_body(
         if !conn.streams[i].awaits_trailers {
             conn.streams[i].send_trailers = trailer_fields(trailers);
         }
-        pump_outbox(conn);
+        pump_stream(conn, i);
         open_pending(conn);
         flush(conn);
     });
@@ -878,22 +972,21 @@ pub(crate) fn set_trailers(target: Target, h2_id: u32, trailers: Vec<Header>) {
 /// End the body of `h2_id` with its trailers. As in Node, a block without
 /// fields is an empty DATA frame.
 pub(crate) fn release_trailers(target: Target, h2_id: u32) {
-    super::conn::with_owned(target, |conn| {
+    with_ending(target, |conn| {
         let Some(i) = index_of(conn, h2_id) else {
             return;
         };
         conn.streams[i].awaits_trailers = false;
-        pump_outbox(conn);
+        pump_stream(conn, i);
         open_pending(conn);
         flush(conn);
     });
-    maybe_drain(target);
 }
 
 /// `res.destroy()` / `stream.close(code)` — one stream, not the connection.
 pub(crate) fn destroy_stream(conn_id: impl Into<Target>, h2_id: u32, code: u32) {
     let conn_id = conn_id.into();
-    super::conn::with_owned(conn_id, |conn| {
+    with_ending(conn_id, |conn| {
         if index_of(conn, h2_id).is_none() {
             return;
         }
@@ -905,7 +998,6 @@ pub(crate) fn destroy_stream(conn_id: impl Into<Target>, h2_id: u32, code: u32) 
         open_pending(conn);
         flush(conn);
     });
-    maybe_drain(conn_id);
 }
 
 fn send_head(conn: &mut H2Conn, i: usize, headers: &[Header], end_stream: bool) -> bool {
@@ -941,13 +1033,19 @@ fn send_head(conn: &mut H2Conn, i: usize, headers: &[Header], end_stream: bool) 
 /// so this loops per stream until it stops making progress — a single call per
 /// event would move one 16 KiB frame per round trip.
 pub(crate) fn pump_outbox(conn: &mut H2Conn) {
+    pump_streams(conn, 0..conn.streams.len());
+}
+
+/// The same for the stream at `i` alone, which has something new to send.
+pub(super) fn pump_stream(conn: &mut H2Conn, i: usize) {
+    pump_streams(conn, i..i + 1);
+}
+
+fn pump_streams(conn: &mut H2Conn, range: std::ops::Range<usize>) {
     let mut finished: Vec<u32> = Vec::new();
     let mut refused: Vec<u32> = Vec::new();
-    let ids: Vec<u32> = conn.streams.iter().map(|s| s.h2_id).collect();
-    for h2_id in ids {
-        let Some(i) = index_of(conn, h2_id) else {
-            continue;
-        };
+    for i in range {
+        let h2_id = conn.streams[i].h2_id;
         if !conn.streams[i].headers_sent || conn.streams[i].local_end {
             continue;
         }
@@ -1002,6 +1100,9 @@ pub(crate) fn pump_outbox(conn: &mut H2Conn) {
         let stream = &mut conn.streams[i];
         stream.outbox.consume(sent);
         stream.sent += sent as u64;
+        let waits = stream.outbox.len();
+        let before = std::mem::replace(&mut stream.counted, waits);
+        conn.budget.memory.wait(before, waits);
         if stream.awaits_trailers && stream.outbox_end && refused.last() != Some(&h2_id) {
             let left = stream.outbox.is_empty();
             stream.stalled |= !left;
@@ -1085,12 +1186,28 @@ pub(crate) fn writable_below_watermark(conn: &H2Conn, h2_id: u32) -> bool {
     stalled + queued <= HIGH_WATER_MARK
 }
 
+/// `with_owned` for an `f` that can end a stream: a connection that was asked to
+/// close may then be drained. It looks the connection up once, which each
+/// response pays.
+fn with_ending<R>(conn_id: Target, f: impl FnOnce(&mut H2Conn) -> R) -> Option<R> {
+    let (result, drained) = super::conn::with_owned(conn_id, |conn| {
+        let result = f(conn);
+        let drained = super::conn::is_drained(conn);
+        if drained {
+            super::conn::say_farewell(conn);
+        }
+        (result, drained)
+    })?;
+    if drained {
+        super::conn::graceful_close(conn_id);
+    }
+    Some(result)
+}
+
 /// After a stream ends, a connection that was asked to close may now be drained.
-fn maybe_drain(conn_id: impl Into<Target>) {
+pub(super) fn maybe_drain(conn_id: impl Into<Target>) {
     let conn_id = conn_id.into();
-    let drained = super::conn::peek(conn_id, |conn| {
-        conn.core.as_ref().is_some_and(|core| core.is_drained())
-    });
+    let drained = super::conn::peek(conn_id, super::conn::is_drained);
     if drained == Some(true) {
         super::conn::graceful_close(conn_id);
     }
@@ -1136,7 +1253,12 @@ pub(crate) fn open_pending(conn: &mut H2Conn) {
     let mut opened = false;
     while let Some(i) = conn.streams.iter().position(|s| s.pending_head.is_some()) {
         let conn_id = conn.id;
-        let H2Conn { core, streams, .. } = &mut *conn;
+        let H2Conn {
+            core,
+            streams,
+            last_own,
+            ..
+        } = &mut *conn;
         let (Some(core), Some((headers, end_stream))) = (core, &streams[i].pending_head) else {
             return;
         };
@@ -1144,6 +1266,7 @@ pub(crate) fn open_pending(conn: &mut H2Conn) {
         match core.open(headers, end_stream) {
             Ok(h2_id) => {
                 let stream = &mut streams[i];
+                *last_own = h2_id;
                 stream.h2_id = h2_id;
                 stream.pending_head = None;
                 stream.headers_sent = true;
@@ -1171,6 +1294,7 @@ pub(crate) fn open_pending(conn: &mut H2Conn) {
         if let Some(core) = conn.core.as_mut() {
             let _ = core.shutdown();
         }
+        conn.said_goodbye = true;
         conn.draining = true;
     }
 }
@@ -1233,10 +1357,11 @@ pub(crate) fn session_close(conn_id: impl Into<Target>) {
             if let Some(core) = conn.core.as_mut() {
                 let _ = core.shutdown();
             }
+            conn.said_goodbye = true;
             conn.draining = true;
         }
         flush(conn);
-        conn.core.as_ref().is_some_and(|core| core.is_drained())
+        super::conn::is_drained(conn)
     });
     if drained == Some(true) {
         super::conn::graceful_close(conn_id);

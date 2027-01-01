@@ -44,7 +44,7 @@ mod stringify;
 mod stringify_api;
 mod stringify_buffer;
 mod stringify_calls;
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) use stringify_calls::stringify_calls_restore_depth;
 pub(crate) use stringify_calls::{
     CallerState, stringify_calls_check_marks, stringify_calls_unwind_to, stringify_enter,
@@ -307,6 +307,9 @@ crate::perry_thread_local! {
     /// completions can test this bit without borrowing the hash table.
     pub(super) static PARSE_KEY_CACHE_OVERSIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
+    /// `scan_parser_roots_mut` is registered on this thread.
+    static PARSER_ROOTS_SCANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
 }
 
 /// The walk of a value is over: no `toJSON` verdict made for it, in either cell,
@@ -367,8 +370,29 @@ pub(crate) const MAX_FAST_DEPTH: u32 = 128;
 
 // ─── Parse-roots helpers ─────────────────────────────────────────────────────
 
+/// Whoever fills a table of the parser registers its scan on this thread. Native callers parse
+/// in programs that never install the JSON engine.
+#[inline]
+pub(crate) fn own_parser_roots() {
+    if !PARSER_ROOTS_SCANNED.with(std::cell::Cell::get) {
+        register_parser_roots();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn register_parser_roots() {
+    crate::gc::gc_register_mutable_root_scanner_named_once(
+        "crate::json::scan_parser_roots_mut",
+        scan_parser_roots_mut,
+    );
+    crate::json_hooks::install_carriers_note();
+    PARSER_ROOTS_SCANNED.with(|scanned| scanned.set(true));
+}
+
 #[inline]
 pub(crate) fn parse_root_push(v: JSValue) -> usize {
+    own_parser_roots();
     PARSE_ROOTS.with(|r| {
         let mut r = r.borrow_mut();
         let idx = r.len();
@@ -411,6 +435,15 @@ pub(crate) fn parse_root_restore(len: usize) {
     PARSE_ROOTS.with(|r| r.borrow_mut().truncate(len));
 }
 
+/// Whether a name is too long for the parse caches.
+#[inline(always)]
+pub(crate) fn parse_key_is_uncached(len: usize) -> bool {
+    len > crate::object::CACHED_KEY_MAX_BYTES as usize
+}
+
+/// The string for a property name. The cache owns a short one, so equal names
+/// have one address. A long one is new at each call and nothing roots it: the
+/// caller holds it under GC suppression or roots it, and compares its bytes.
 #[inline]
 pub(crate) fn cached_parse_key_ptr(key_bytes: &[u8]) -> *const StringHeader {
     let slot = parse_key_slot(key_bytes);
@@ -423,6 +456,9 @@ pub(crate) fn cached_parse_key_ptr(key_bytes: &[u8]) -> *const StringHeader {
     }
     if parse_key_matches(way1, key_bytes) {
         return way1;
+    }
+    if parse_key_is_uncached(key_bytes.len()) {
+        return allocate_parse_key(key_bytes);
     }
 
     let cached = PARSE_KEY_CACHE.with(|c| c.borrow().get(key_bytes).copied());
@@ -480,6 +516,7 @@ pub(crate) fn parse_key_slot(key: &[u8]) -> usize {
 
 #[inline]
 pub(crate) fn cache_parse_key(key: Vec<u8>, ptr: *const StringHeader) {
+    own_parser_roots();
     PARSE_KEY_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         cache.insert(key, ptr);
@@ -560,6 +597,9 @@ pub(crate) unsafe fn parse_shape_keys_array_with_id(
         let shape_id = crate::object::shapes::layout_for_keys_ensure(list, keys.len() as u32);
         let mut cache = cache.borrow_mut();
         if cache.len() < PARSE_SHAPE_CACHE_CAP
+            && !keys
+                .iter()
+                .any(|&key| parse_key_is_uncached((*key).byte_len as usize))
             && cache.iter().map(|entry| entry.keys.len()).sum::<usize>() + keys.len()
                 <= PARSE_SHAPE_CACHE_KEY_BUDGET
         {
@@ -663,24 +703,35 @@ pub(crate) fn json_string_from_output_bytes(bytes: &[u8]) -> *mut StringHeader {
     }
 }
 
-/// Publish a completed JSON buffer whose bytes live in native Rust storage.
+/// Publish completed JSON text that lives in native Rust storage. Its type
+/// proves it is UTF-8, so the bytes are counted and not validated again.
 ///
 /// Large transient stringify results are individually sweepable leaves rather
 /// than old-generation arena residents. The source must not point into the GC
 /// heap: servicing accumulated output debt may collect before the destination
-/// allocation, while the caller's `String`/`Vec` remains stable.
+/// allocation, while the caller's `String` remains stable.
 #[inline]
-pub(crate) fn json_string_from_native_output_bytes(bytes: &[u8]) -> *mut StringHeader {
+pub(crate) fn json_string_from_native_output(text: &str) -> *mut StringHeader {
+    let bytes = text.as_bytes();
+    debug_assert!(std::str::from_utf8(bytes).is_ok());
     let len = bytes.len() as u32;
-    if len < crate::string::JSON_MALLOC_OUTPUT_THRESHOLD {
-        return json_string_from_output_bytes(bytes);
-    }
-
-    // The encoding proof the small arm's constructor derives for the same
-    // bytes. Without it every ASCII-fast-path reader (`charCodeAt`, string
+    let utf16_len = if bytes.is_ascii() {
+        len
+    } else {
+        crate::string::utf16_len_of(text)
+    };
+    // Without the proof every ASCII-fast-path reader (`charCodeAt`, string
     // indexing, the inline codegen arm) re-scans the whole payload on each
     // call, so a loop over a large stringify result was quadratic.
-    let (utf16_len, encoding_flags) = crate::string::raw_string_metadata(bytes.as_ptr(), len);
+    let encoding_flags = crate::string::STRING_FLAG_WTF8_VALIDATED;
+    if len < crate::string::JSON_MALLOC_OUTPUT_THRESHOLD {
+        return crate::string::js_string_from_bytes_known_utf16(
+            bytes.as_ptr(),
+            len,
+            utf16_len,
+            encoding_flags,
+        );
+    }
     stringify_flat::service_json_output_sweep_boundary();
     let (ptr, data, malloc_tracked) = crate::string::json_output_storage_alloc(len);
     unsafe {
@@ -799,7 +850,10 @@ pub fn scan_parse_roots(mark: &mut dyn FnMut(f64)) {
 }
 
 pub fn scan_parse_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
-    crate::json_hooks::scan_parser_roots(visitor);
+    // In a program `own_parser_roots` registers this one apart. Scanner fixtures name their
+    // roots themselves.
+    #[cfg(test)]
+    scan_parser_roots_mut(visitor);
     // Stringify templates hold raw keys-array pointers across user toJSON
     // calls, which can collect. Reentrant calls push frames so every live
     // template remains visible to both marking and rewriting (see SHAPE_CACHE).
@@ -833,10 +887,7 @@ pub fn scan_parse_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
         let mut bits = c.get();
         if bits != 0 {
             let addr = (bits & crate::value::POINTER_MASK) as usize;
-            if matches!(
-                crate::arena::classify_heap_generation(addr),
-                crate::arena::HeapGeneration::Unknown
-            ) {
+            if crate::arena::classify_cell_base(addr).is_none() {
                 c.set(0);
             } else {
                 visitor.visit_nanbox_u64_slot(&mut bits);
@@ -846,7 +897,7 @@ pub fn scan_parse_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     });
 }
 
-/// Parser-owned caches are reachable only through the engine installer.
+/// The parser's own tables, registered by `own_parser_roots`.
 pub(crate) fn scan_parser_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     PARSE_ROOTS.with(|r| {
         for v in r.borrow_mut().iter_mut() {
@@ -860,19 +911,7 @@ pub(crate) fn scan_parser_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<
         }
     });
     // PARSE_KEY_RING mirrors the cache's hottest values. It does not own
-    // their liveness, but its duplicate addresses must follow an old-page
-    // move after PARSE_KEY_CACHE has kept the strings alive.
-    PARSE_KEY_RING.with(|ring| {
-        for ptr in ring.borrow_mut().iter_mut() {
-            if ptr.is_null() {
-                continue;
-            }
-            let mut addr = *ptr as usize;
-            if visitor.visit_metadata_usize_slot(&mut addr) {
-                *ptr = addr as *const StringHeader;
-            }
-        }
-    });
+    // their liveness and nothing moves: it has no visit.
     PARSE_SHAPE_CACHE.with(|c| {
         for entry in c.borrow_mut().iter_mut() {
             visitor.visit_raw_mut_ptr_slot(&mut entry.keys_array);
@@ -895,15 +934,6 @@ pub(crate) fn test_seed_parse_roots(value: f64, key_ptr: *const StringHeader) {
         let mut c = c.borrow_mut();
         c.clear();
         c.insert(b"test".to_vec(), key_ptr);
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn test_seed_parse_key_ring(key_ptr: *const StringHeader) {
-    PARSE_KEY_RING.with(|ring| {
-        let mut ring = ring.borrow_mut();
-        ring.fill(std::ptr::null());
-        ring[0] = key_ptr;
     });
 }
 
@@ -960,20 +990,6 @@ pub(crate) fn test_clear_parse_roots() {
     clear_shape_cache();
 }
 
-#[cfg(test)]
-pub(crate) fn test_parse_roots_snapshot() -> (u64, usize) {
-    let value_bits =
-        PARSE_ROOTS.with(|r| r.borrow().first().copied().map(f64::to_bits).unwrap_or(0));
-    let key_ptr = PARSE_KEY_CACHE.with(|c| {
-        c.borrow()
-            .get(b"test".as_slice())
-            .copied()
-            .map(|ptr| ptr as usize)
-            .unwrap_or(0)
-    });
-    (value_bits, key_ptr)
-}
-
 // ─── Zero-copy string access + tag/pointer helpers ───────────────────────────
 
 #[inline]
@@ -988,12 +1004,7 @@ pub(crate) unsafe fn bytes_from_header<'a>(ptr: *const StringHeader) -> Option<&
 
 #[inline]
 pub(crate) unsafe fn str_from_header<'a>(ptr: *const StringHeader) -> Option<&'a str> {
-    let bytes = bytes_from_header(ptr)?;
-    if crate::string::header_proves_utf8(ptr) {
-        Some(std::str::from_utf8_unchecked(bytes))
-    } else {
-        std::str::from_utf8(bytes).ok()
-    }
+    crate::string::utf8_payload(ptr, bytes_from_header(ptr)?)
 }
 
 #[inline]
@@ -1914,3 +1925,7 @@ mod parse_key_table_tests;
 
 #[cfg(test)]
 mod wtf8_stringify_tests;
+
+#[cfg(test)]
+#[path = "parser_roots_tests.rs"]
+mod parser_roots_tests;

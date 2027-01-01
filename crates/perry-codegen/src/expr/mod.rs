@@ -8,8 +8,7 @@
 //! error so a user running `--backend llvm` on richer TypeScript gets a
 //! one-line explanation instead of a silent broken binary.
 
-use crate::expr::record_value::AccessRecord;
-use crate::expr::record_value::ValueRecord;
+use crate::expr::record_value::{AccessRecord, ValueRecord};
 use anyhow::Result;
 use perry_hir::types::Type as HirType;
 use perry_hir::{BinaryOp, CompareOp, Expr, UnaryOp};
@@ -159,7 +158,7 @@ pub(crate) mod collection_receiver;
 pub(crate) mod collection_records;
 pub(crate) mod facts_canonical;
 pub(crate) mod facts_number;
-mod helpers;
+pub(crate) mod helpers;
 pub(crate) mod i32_fast_path;
 mod index;
 pub(crate) mod loop_carried;
@@ -173,6 +172,7 @@ mod object_literal;
 mod object_spread;
 mod pod_layout_constants;
 mod pod_record;
+pub(crate) mod private_facts;
 mod property_get_names;
 mod proven_view_access;
 mod proven_view_guarded;
@@ -213,8 +213,8 @@ pub(crate) use helpers::{
     emit_all_pointer_array_declaration, emit_class_value, emit_string_addref_if_heap_string,
     expr_has_numeric_pointer_free_array_layout, expr_produces_fresh_heap_allocation,
     expr_produces_non_pointer_bits_by_construction, is_global_this_builtin_name, lend_str_handle,
-    lower_expr_with_expected_type, lower_js_args_array, unbox_ffi_str_arg, unbox_pointer_or_null,
-    unbox_str_handle, unbox_to_i64,
+    lower_expr_with_expected_type, lower_js_args_array, unbox_cell_or_zero, unbox_ffi_str_arg,
+    unbox_pointer_or_null, unbox_str_handle, unbox_to_i64,
 };
 pub(crate) use i32_fast_path::{
     bind_flat_const_row, can_lower_expr_as_i32, can_lower_expr_as_i32_in_current_region,
@@ -226,7 +226,8 @@ pub(crate) use i32_fast_path::{
 pub(crate) use i32_fast_path::{clamp_calls, exact as exact_sum, temps as i32_temps};
 pub(crate) use index::lower_index_set_fast;
 pub(crate) use logical_collections::{
-    emit_private_site_cache, emit_private_site_guard, emit_private_template_inert,
+    emit_private_site_cache, emit_private_site_guard, emit_private_site_probe,
+    emit_private_template_inert,
 };
 pub(crate) use nanbox_inline::{
     i32_bool_to_nanbox, i32_to_nanbox, nanbox_bigint_inline, nanbox_pointer_inline,
@@ -309,8 +310,6 @@ mod bounded_array_hole_tests;
 mod class_evaluation_owner_tests;
 #[cfg(test)]
 pub(crate) mod class_field_barrier_tests;
-#[cfg(test)]
-mod class_field_get_shape_tests;
 mod dispatch;
 #[cfg(test)]
 mod ek_prefix_tests;
@@ -1202,9 +1201,8 @@ pub(crate) struct FnCtx<'a> {
     /// The by-name store being lowered was a 2c member of the run
     /// (`layout_read::RunTransparency::Store`).
     pub recv_run_store_member: bool,
-    /// The run of `this` stores in flight in an ordinary function
-    /// constructor's body (`layout_desc::function_families::run_arm`).
-    pub fn_ctor_run: Option<crate::expr::layout_read::FamilyRun>,
+    /// The run of a constructor's `this` stores (`layout_read::this_run`).
+    pub this_run: crate::expr::layout_read::this_run::State,
 
     /// Cross-module function declarations to add to `LlModule` after
     /// lowering finishes. Each entry is `(llvm_name, return_type, param_types)`.
@@ -1666,6 +1664,10 @@ pub(crate) struct FnCtx<'a> {
     /// innermost fast loop. Its scalar fingerprints are revalidated at each
     /// iteration entry before these live array handles may be consumed.
     pub versioned_indexed_loop_facts: Vec<VersionedIndexedLoopFact>,
+
+    /// The copy of an outer loop that is being lowered rarely runs
+    /// (`stmt::int_lane_loop::in_rare_copy`).
+    pub in_rare_loop_copy: bool,
 
     /// Scoped direct Array/Array-subclass iteration facts. The preheader
     /// descriptor contains scalar layout data only; `live_receiver_handle`
@@ -2983,12 +2985,52 @@ pub(crate) fn emit_versioned_loop_callback_deopt(ctx: &mut FnCtx<'_>) {
     ctx.current_block = continue_idx;
 }
 
-/// #8591: return this invocation's cached inline-arena state.
-///
-/// Recursive allocator bodies may seed the cache from a hidden parameter;
-/// every other function lazily emits the ordinary entry accessor when its
-/// first inline allocation site is lowered.
+/// The shared bump state, for a cell without a size class.
 pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
+    load_inline_arena_state_impl(ctx)
+}
+
+/// Does a cell of `size` bytes (header included) have a size
+/// class? Its state is at a constant offset from [`pheap_states`], on every
+/// target.
+pub(crate) fn pheap_class_of(size: u64) -> Option<u8> {
+    (size <= perry_abi::pheap_classes::MAX_SMALL_BYTES as u64 && size % 8 == 0)
+        .then(|| perry_abi::pheap_classes::class_of(size as usize))
+}
+
+/// What a birth of `size` bytes adds to its bump state: the
+/// cell size of its class (`PERRY_PHEAP_STATES[class]` hands out whole
+/// cells), or `size` itself where the shared state is used. That state's
+/// limit is 0 for ever, so its site always takes the runtime call.
+pub(crate) fn arena_bump_bytes(size: u64) -> u64 {
+    match pheap_class_of(size) {
+        Some(class) => perry_abi::pheap_classes::cell_bytes(class) as u64,
+        None => size,
+    }
+}
+
+/// The bump state of the size class of `size`
+/// (`PERRY_PHEAP_STATES[class]`, 64 bytes each, same first three words as
+/// the shared `InlineArenaState`), or `None`: the shared state.
+pub(crate) fn class_arena_state(ctx: &mut FnCtx<'_>, size: u64) -> Option<String> {
+    let class = pheap_class_of(size)?;
+    let base = pheap_states(ctx);
+    Some(ctx.block().gep(
+        crate::types::I8,
+        &base,
+        &[(I64, &(u64::from(class) * 64).to_string())],
+    ))
+}
+
+/// [`class_arena_state`], or [`load_inline_arena_state`] for a size without a class.
+pub(crate) fn load_arena_state_for(ctx: &mut FnCtx<'_>, size: u64) -> String {
+    match class_arena_state(ctx, size) {
+        Some(state) => state,
+        None => load_inline_arena_state(ctx),
+    }
+}
+
+fn load_inline_arena_state_impl(ctx: &mut FnCtx<'_>) -> String {
     if agent_ptr::executable_tls(ctx.target_triple) && ctx.arena_state_slot.is_none() {
         // ThreadHeap is established by gc_init on the main thread and every
         // worker before compiled code enters. One address per activation;
@@ -2996,6 +3038,28 @@ pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
         return ctx
             .func
             .entry_materialized_tls_address("PERRY_INLINE_ARENA_STATE");
+    }
+    if agent_ptr::executable_tls(ctx.target_triple) {
+        // A self-recursive allocator's hidden parameter (#8591).
+        let seeded = ctx.arena_state_slot.clone().expect("a seeded slot");
+        return ctx.block().load(PTR, &seeded);
+    }
+    // Elsewhere the slot (seeded or lazy) holds the class states' address
+    // ([`pheap_states`]). This state never opens, so its site goes on to a
+    // runtime birth of more than 2 KiB: it asks for the address itself.
+    ctx.block().call(PTR, "js_inline_arena_state", &[])
+}
+
+/// The address of this thread's class states (`PERRY_PHEAP_STATES`), one
+/// resolution per activation. An ELF executable names them at a fixed offset
+/// from the thread pointer. Every other image asks at its first birth
+/// (`HotTls` on Apple aarch64, else `js_pheap_states`) and keeps the address
+/// in an entry slot. The address is a constant of the thread, and an
+/// activation runs start to finish on one thread (`agent_ptr`, module docs):
+/// a resumed `await` or `yield` is a new activation, with a slot of its own.
+pub(crate) fn pheap_states(ctx: &mut FnCtx<'_>) -> String {
+    if agent_ptr::executable_tls(ctx.target_triple) {
+        return ctx.func.entry_tls_address("PERRY_PHEAP_STATES");
     }
     // The state is resolved on the first allocation that actually executes,
     // not in the entry block: a function whose hot path never allocates
@@ -3027,33 +3091,24 @@ pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
 
     ctx.current_block = init_idx;
     let (fresh, init_pred) = if hot_tls::inline_hot_tls_enabled(ctx) {
-        // Apple aarch64: the runtime accessor is one hot-cache lookup, a
-        // field load and a lazy-init test — do those here and keep the call
-        // for the misses (no key, unpublished cache, uninitialised state).
+        // Apple aarch64: the accessor is one hot-cache lookup and a field load.
+        // Do those here and keep the call for the misses (no key, cache not
+        // published). A published cache has every field.
         let lookup = hot_tls::emit_hot_tls_lookup(ctx, "arena_state");
-        let ready_idx = ctx.new_block("arena_state.hot_tls.ready");
         let resolved_idx = ctx.new_block("arena_state.hot_tls.resolved");
-        let ready_label = ctx.block_label(ready_idx);
         let resolved_label = ctx.block_label(resolved_idx);
-        let slow_label = ctx.block_label(lookup.slow_idx);
-        let state_ptr =
-            hot_tls::hot_tls_field(ctx, &lookup.hot, hot_tls::HOT_TLS_INLINE_STATE_OFFSET);
-        let state = {
-            let blk = ctx.block();
-            let state = blk.load(PTR, &state_ptr);
-            let data = blk.load(PTR, &state);
-            let data_initialised = blk.icmp_ne(PTR, &data, "null");
-            let initialised = data_initialised;
-            blk.cond_br(&initialised, &ready_label, &slow_label);
-            state
-        };
-        ctx.current_block = ready_idx;
+        let field = hot_tls::hot_tls_field(
+            ctx,
+            &lookup.hot,
+            &crate::runtime_abi::HOT_TLS_PHEAP_STATES_OFFSET.to_string(),
+        );
+        let state = ctx.block().load(PTR, &field);
         ctx.block().store(PTR, &state, &arena_state_slot);
         let ready_pred = ctx.block().label.clone();
         ctx.block().br(&resolved_label);
 
         ctx.current_block = lookup.slow_idx;
-        let called = ctx.block().call(PTR, "js_inline_arena_state", &[]);
+        let called = ctx.block().call(PTR, "js_pheap_states", &[]);
         ctx.block().store(PTR, &called, &arena_state_slot);
         let slow_pred = ctx.block().label.clone();
         ctx.block().br(&resolved_label);
@@ -3064,7 +3119,7 @@ pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
             .phi(PTR, &[(&state, &ready_pred), (&called, &slow_pred)]);
         (resolved, ctx.block().label.clone())
     } else {
-        let fresh = ctx.block().call(PTR, "js_inline_arena_state", &[]);
+        let fresh = ctx.block().call(PTR, "js_pheap_states", &[]);
         ctx.block().store(PTR, &fresh, &arena_state_slot);
         (fresh, ctx.block().label.clone())
     };
@@ -3578,11 +3633,10 @@ pub(crate) mod class_first_evaluation;
 mod closure;
 #[cfg(test)]
 mod sort_numeric_codegen_tests;
-pub(crate) use closure::{plain_async_step_release_ids, push_capture_word};
+pub(crate) use closure::{is_plain_async_step, push_capture_word};
 mod compare;
-pub(crate) use compare::ordinary_object_allocation;
 pub(crate) mod region_guard;
-pub(crate) use compare::lower_string_literal_strict_eq;
+pub(crate) use compare::{lower_string_literal_strict_eq, ordinary_object_allocation};
 #[cfg(test)]
 mod compare_tests;
 mod conditional;
@@ -3687,7 +3741,7 @@ pub(crate) mod element_shape_reads;
 mod generator_control_slots;
 pub(crate) mod ic_fast_split;
 mod js_runtime;
-mod literals_vars;
+pub(crate) mod literals_vars;
 pub(crate) mod private_resume_frame;
 pub(crate) mod resume_locals;
 pub(crate) use literals_vars::{
@@ -3707,6 +3761,7 @@ mod number_to_string_inline_tests;
 mod objects_arrays_lit;
 pub(crate) mod os_uri_dates;
 pub(crate) mod private_field_site;
+mod private_getter;
 pub(crate) mod property_get;
 pub(crate) mod property_set;
 pub(crate) mod short_string;
@@ -4339,6 +4394,13 @@ fn lower_bitwise_operand_i32_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<O
     // operands, are the operator's i32 without a Number in between.
     if let Some(value) = i32_fast_path::try_lower_toint32_only_operand(ctx, expr)? {
         return Ok(Some(value));
+    }
+
+    // An element that the guard of its loop proved a u32 has its 32 bits from
+    // one conversion, without the range test of a general ToInt32. (One proven
+    // an i32 was taken above.)
+    if let Some(lowered) = lower_packed_u32_loop_index_get(ctx, expr)? {
+        return Ok(Some(lowered.value));
     }
 
     // The guard of a packed loop copy proved the element a Number: ToInt32 of

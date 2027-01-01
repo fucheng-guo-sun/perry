@@ -819,22 +819,6 @@ pub(crate) fn classify_value_typeof(value: f64) -> ValueTypeofTag {
     } else if jsval.is_bigint() {
         ValueTypeofTag::BigInt
     } else {
-        // Issue #654: typed-array pointers arrive as a raw `i64 → f64`
-        // bitcast (no NaN-box tag) per the codegen for `new Float64Array(...)`
-        // et al. Without this arm, `typeof a` returned "number" because the
-        // raw pointer bits flow through the `is_pointer()` check above
-        // (POINTER_TAG fails) and land in this fallthrough. Match against
-        // the typed-array registry — addresses recorded by `typed_array_alloc`
-        // — so `typeof` reports "object" per JS spec.
-        let bits = value.to_bits();
-        let top16 = bits >> 48;
-        // #10694: a raw word must be allocator-owned before the brand read.
-        if top16 == 0 && bits >= 0x10000 && crate::buffer::header_is_owned(bits as usize) {
-            let addr = bits as usize;
-            if crate::typedarray_hook_slots::lookup_typed_array_kind(addr).is_some() {
-                return ValueTypeofTag::Object;
-            }
-        }
         // Date is now a NaN-boxed `DateCell` pointer (#2089), handled in the
         // `is_pointer()` arm above — it no longer reaches this numeric
         // fallthrough.
@@ -903,16 +887,24 @@ mod rel_numeric_fastpath_tests {
             "\u{10000}",
             "\u{e000}",
         ];
+        let mut values_keep = crate::gc::RootedSlice::new();
         let mut values = Vec::new();
         for word in words {
             let heap = crate::string::js_string_from_bytes(word.as_ptr(), word.len() as u32);
             values.push((
                 word,
-                scope.root_nanbox_f64(crate::value::js_nanbox_string(heap as i64)),
+                scope
+                    .root_nanbox_f64(crate::value::js_nanbox_string(heap as i64))
+                    .held(&mut values_keep),
             ));
             if word.len() <= crate::value::SHORT_STRING_MAX_LEN {
                 let short = crate::value::JSValue::try_short_string(word.as_bytes()).unwrap();
-                values.push((word, scope.root_nanbox_f64(f64::from_bits(short.bits()))));
+                values.push((
+                    word,
+                    scope
+                        .root_nanbox_f64(f64::from_bits(short.bits()))
+                        .held(&mut values_keep),
+                ));
             }
         }
         for (a, av) in &values {

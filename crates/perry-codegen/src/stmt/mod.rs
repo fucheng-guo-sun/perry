@@ -13,6 +13,9 @@ use crate::native_value::{LoweredValue, MaterializationReason};
 use crate::types::DOUBLE;
 
 mod array_pattern;
+pub(crate) mod walk_end;
+#[cfg(test)]
+mod walk_end_tests;
 pub(crate) use array_pattern::{binds_elements_directly, is_private};
 #[cfg(test)]
 mod array_pattern_tests;
@@ -77,6 +80,9 @@ pub(crate) use loops::bounded_poll;
 pub(crate) use loops::create_poll_refreshed_receiver_cache;
 pub(crate) use loops::this_field_fast_off;
 pub(crate) use loops::{NopollPrivate, block_successors};
+mod int_lane_loop;
+#[cfg(test)]
+mod int_lane_loop_tests;
 mod masked_window_region;
 mod number_local_loop;
 pub(crate) use number_local_loop::numeric_callbacks;
@@ -303,6 +309,7 @@ fn lower_stmts_list(
     // The declarations of this list that may hold a lane pair (R-U8-ARITH).
     let mut lane_lets = Vec::new();
     let mut exact_lets = Vec::new();
+    let mut this_runs = crate::expr::layout_read::this_run::List::default();
     while i < stmts.len() {
         // N2: the held suffix of a method body starts here.
         fn_base::at_stmt(ctx, stmts, i)?;
@@ -405,6 +412,7 @@ fn lower_stmts_list(
         // top, like a loop region does per loop.
 
         if !born && let Some(len) = array_pattern::try_lower(ctx, &stmts[i..limit])? {
+            walk_end::pattern(ctx);
             if emit_shadow_clears && !ctx.block().is_terminated() {
                 for lowered in i..i + len {
                     emit_shadow_clears_after_stmt(ctx, lowered);
@@ -428,7 +436,9 @@ fn lower_stmts_list(
         crate::layout_desc::create_families::before_stmt(ctx, stmts, i);
         let lane_let = crate::expr::u8_arith::lane_only_let(stmts, i);
         ctx.u8_lane_let = lane_let;
+        this_runs.before(ctx, i);
         let lowered = lower_stmt(ctx, &stmts[i]);
+        this_runs.after(ctx, i);
         ctx.u8_lane_let = None;
         lane_lets.extend(lane_let);
         if let Stmt::Let { id, .. } = &stmts[i]
@@ -522,6 +532,10 @@ fn lower_return_expr(ctx: &mut FnCtx<'_>, expr: &perry_hir::Expr) -> Result<Stri
 }
 
 pub(crate) fn lower_stmt(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
+    walk_end::around(ctx, stmt, lower_stmt_unmarked)
+}
+
+fn lower_stmt_unmarked(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
     if let Some(border) = perry_hir::CopiedFrame::of(stmt) {
         match border {
             perry_hir::CopiedFrame::Start(func) => {
@@ -570,25 +584,14 @@ pub(crate) fn lower_stmt(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
 }
 
 fn lower_stmt_family(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
-    // Object model step 2c: a constructor body's run of family stores ends
-    // at any statement that is not a `this.k = v` store
-    // (`expr::layout_read::family_run_plan`), on both sides of it: a store
-    // nested in it (a branch, a loop body) starts its own run, which ends
-    // with the statement.
-    if is_this_key_store(stmt) {
-        return lower_stmt_inner(ctx, stmt);
-    }
-    end_family_run(ctx);
-    let lowered = lower_stmt_inner(ctx, stmt);
-    end_family_run(ctx);
-    lowered
-}
-
-fn end_family_run(ctx: &mut FnCtx<'_>) {
-    if let Some(body) = ctx.inline_ctor_return.last_mut() {
-        body.family_run = None;
-    }
-    ctx.fn_ctor_run = None;
+    // Object model step 2c: a constructor body's run of `this.k = v` stores
+    // goes from one statement of a list to the next only when both are such
+    // stores.
+    let expr = match stmt {
+        Stmt::Expr(expr) => Some(expr),
+        _ => None,
+    };
+    crate::expr::layout_read::this_run::step(ctx, expr, |ctx| lower_stmt_inner(ctx, stmt))
 }
 
 fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
@@ -1402,26 +1405,6 @@ fn stmt_variant_name(s: &Stmt) -> &'static str {
 // strict about helpers that only get called transitively).
 fn _keep_anyhow_in_scope() -> anyhow::Error {
     anyhow!("")
-}
-
-/// `this.k = v` with a literal key `k`, as an expression statement.
-fn is_this_key_store(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Expr(perry_hir::Expr::PropertySet { object, .. }) => {
-            matches!(object.as_ref(), perry_hir::Expr::This)
-        }
-        Stmt::Expr(perry_hir::Expr::PutValueSet {
-            target,
-            key,
-            receiver,
-            ..
-        }) => {
-            matches!(target.as_ref(), perry_hir::Expr::This)
-                && matches!(receiver.as_ref(), perry_hir::Expr::This)
-                && matches!(key.as_ref(), perry_hir::Expr::String(_))
-        }
-        _ => false,
-    }
 }
 
 /// The body of the loop `label` names when the label only names a region:

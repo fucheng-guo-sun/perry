@@ -103,6 +103,11 @@ pub(crate) struct SocketFields {
     pub held_tls_writes: Vec<(Vec<u8>, u64)>,
     pub held_tls_end: Option<u64>,
     pub type_of_service: u8,
+    /// `writableHighWaterMark`, `None` for the default.
+    pub write_high_water: Option<usize>,
+    /// The program asked for the address of the peer, which outlives the
+    /// connection only then.
+    pub peer_asked: bool,
     pub bun: bool,
     /// Explicit-close cleanup for a separately owned protocol payload.
     /// This is a static code pointer, never JS or a heap address. Its target
@@ -141,7 +146,13 @@ pub(crate) struct TlsLayer {
     /// clock: neither a received byte nor `socket.setTimeout` moves it.
     pub handshake_deadline: Option<std::time::Instant>,
     /// Holds what the client sends until the server's callbacks answered.
-    pub asking: Option<Box<crate::Asking>>,
+    pub asking: Option<SocketAsking>,
+}
+pub(crate) struct SocketAsking {
+    pub state: Box<crate::Asking>,
+    /// Takes the received bytes. Like `TlsLayer::drive`, set by the install
+    /// function: only a TLS server links the reader of its callbacks' contexts.
+    pub receive: fn(f64, OwnerLink, &[u8], bool),
 }
 /// The session operations the socket's TLS layer drives. Only the TLS install
 /// functions create a session, so a program without TLS reaches none of them.
@@ -150,6 +161,8 @@ pub(crate) trait TlsSessionOps {
     fn receive(&mut self, ciphertext: &[u8]);
     fn write(&mut self, plaintext: &[u8]);
     fn close_notify(&mut self);
+    /// The most plaintext of a record.
+    fn set_max_fragment(&mut self, size: usize);
     fn close_sent(&self) -> bool;
     /// Whether a write is not encrypted yet.
     fn writes_wait(&self) -> bool;
@@ -200,7 +213,7 @@ pub(crate) struct TlsWrite {
 
 #[derive(Default)]
 pub(crate) struct ServerFields {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub cluster: Option<perry_ffi::turnloop_net::ClusterRegistration>,
     pub local: Option<SocketAddr>,
     pub path: Option<String>,
@@ -243,7 +256,10 @@ impl SocketFields {
                     + tls.session.retained_bytes()
                     + tls.servername.capacity()
                     + tls.config.retained_bytes()
-                    + tls.asking.as_ref().map_or(0, |it| it.retained_bytes())
+                    + tls
+                        .asking
+                        .as_ref()
+                        .map_or(0, |it| it.state.retained_bytes())
                     + tls.pending.capacity() * size_of::<TlsWrite>()
             })
     }
@@ -293,7 +309,7 @@ pub(crate) unsafe fn account_server(link: OwnerLink) {
             return;
         };
         let fields = (*payload).ext.path.as_ref().map_or(0, String::capacity);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let fields = fields
             + (*payload)
                 .ext

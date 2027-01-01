@@ -8,8 +8,8 @@
 //!
 //! The fixture is `tests/parity/language/object/ic-fast-split-slow-path.ts` (also a gap
 //! test, against node). Here it is compiled with `PERRY_FULL_OUTLINE_IC=1`,
-//! where the IC splits apply (a class-field read or store takes the property
-//! read and static-key store splits, #12483), and run under a seeded evacuating schedule
+//! where the property-read split applies (a static-key store is one outlined
+//! call, probe and `[[Set]]` together, and its only statepoint), and run under a seeded evacuating schedule
 //! with the from-space quarantine and the evacuation verifier on. The run must
 //! print node's output AND report copying minors that moved objects — a green
 //! run with zero moves would say nothing.
@@ -17,6 +17,9 @@
 //! Sabotage (run for the PR, 2026-09-27): classifying the slow
 //! continuations `CannotCollect` makes the evacuating run fault in retired
 //! from-space (`[gc-fromspace-protect] FAULT`, obj_type=1).
+
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -42,10 +45,8 @@ const GC_ENV: &[&str] = &[
     "PERRY_GC_SCHEDULE_SEED",
     "PERRY_GC_SCHEDULE_RATE",
     "PERRY_GC_SCHEDULE_ALLOC_KB",
-    "PERRY_GC_FORCE_EVACUATE",
-    "PERRY_GC_VERIFY_EVACUATION",
-    "PERRY_GC_PROTECT_FROMSPACE",
-    "PERRY_GC_PROTECT_FROMSPACE_DEPTH",
+    "PHEAP_STRESS",
+    "PHEAP_POISON",
     "PERRY_CONSERVATIVE_STACK_SCAN",
 ];
 
@@ -96,27 +97,9 @@ fn run(bin: &Path, dir: &Path, scheduled: bool) -> Output {
         cmd.env_remove(key);
     }
     if scheduled {
-        cmd.env("PERRY_GC_SCHEDULE_SEED", "11528")
-            .env("PERRY_GC_SCHEDULE_RATE", "1")
-            .env("PERRY_GC_FORCE_EVACUATE", "1")
-            .env("PERRY_GC_VERIFY_EVACUATION", "1")
-            .env("PERRY_GC_PROTECT_FROMSPACE", "1")
-            .env("PERRY_GC_PROTECT_FROMSPACE_DEPTH", "64");
+        cmd.envs(gc_stress::ENV);
     }
     cmd.output().expect("run compiled binary")
-}
-
-fn verdict_field(stderr: &str, field: &str) -> u64 {
-    stderr
-        .lines()
-        .rev()
-        .filter(|line| line.contains("[gc-schedule]"))
-        .find_map(|line| {
-            line.split_ascii_whitespace()
-                .find_map(|part| part.strip_prefix(&format!("{field}=")))
-                .and_then(|value| value.parse().ok())
-        })
-        .unwrap_or_else(|| panic!("scheduled run reported no numeric {field}\n{stderr}"))
 }
 
 #[test]
@@ -124,19 +107,19 @@ fn slow_arms_that_run_allocating_user_code_keep_the_callers_values_relocated() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (bin, compile_stderr) = compile(dir.path());
 
-    // The subject must be in the artifact: every split, both halves.
+    // The subject must be in the artifact: the read split's two halves, and
+    // the collecting call of every other site.
     let ir = kept_ir(&compile_stderr);
     for symbol in [
-        "@js_object_get_field_ic_fast(",
-        "@js_object_get_field_ic_fast_miss(",
-        "@js_put_value_set_packed_fast(",
-        "@js_put_value_set_packed_miss(",
+        "@perry_probe_get_value(",
+        "@js_object_get_field_value(",
+        "@perry_store_or_put(",
         "@js_template_string_coerce_box(",
-        "@js_closure_unbox_callee_checked(",
+        "@js_closure_unbox_callee_checked_text(",
     ] {
         assert!(
             ir.lines()
-                .any(|l| l.contains(symbol) && l.contains("call ") && !l.contains("declare ")),
+                .any(|l| l.contains(symbol) && (l.contains("call ") || l.contains("invoke "))),
             "the fixture no longer exercises `{symbol}`"
         );
     }
@@ -158,10 +141,5 @@ fn slow_arms_that_run_allocating_user_code_keep_the_callers_values_relocated() {
         String::from_utf8_lossy(&scheduled.stdout)
     );
     assert_eq!(String::from_utf8_lossy(&scheduled.stdout), NODE_ORACLE);
-    for field in ["copying_minors", "moved_objects"] {
-        assert!(
-            verdict_field(&stderr, field) > 0,
-            "the evacuating run never exercised {field}: a green run proves nothing\n{stderr}"
-        );
-    }
+    gc_stress::assert_ran(&stderr, "stress run");
 }

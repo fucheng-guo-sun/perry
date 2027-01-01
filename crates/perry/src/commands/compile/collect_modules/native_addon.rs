@@ -4,14 +4,16 @@ use anyhow::Result;
 use perry_parser::reads::{self, AskPath};
 mod discovery;
 mod imports;
+mod settings;
 pub(in crate::commands::compile) use discovery::collect_declared_addons;
+pub(super) use settings::refuse_unapproved_addon_package;
 use std::path::PathBuf;
 
 // Parent (`collect_modules`) private imports are visible to this child module.
 use super::ModuleWalk;
 use super::has_perry_native_library;
 use super::static_require_transform::exported_requests;
-use crate::commands::compile::NativeAddonModule;
+use crate::commands::compile::{NativeAddonModule, host_config};
 
 fn nearest_package_root(path: &std::path::Path) -> Option<PathBuf> {
     let mut dir = path.parent();
@@ -121,6 +123,20 @@ fn approved_owner_package(
         })
 }
 
+/// The package that `payload`, a platform package, belongs to: the one whose
+/// name it extends (`@scope/addon` for `@scope/addon-linux-x64-gnu`) and that
+/// declares it.
+fn addon_wrapper(payload_root: &std::path::Path, payload: &str) -> Option<String> {
+    payload
+        .match_indices('-')
+        .map(|(at, _)| &payload[..at])
+        .find(|wrapper| {
+            resolve_package_from(payload_root, wrapper)
+                .is_some_and(|root| declared_dependencies(&root).iter().any(|d| d == payload))
+        })
+        .map(str::to_string)
+}
+
 /// Record the package root of a walked module when it is an allowlisted
 /// Node-API wrapper, so its platform payloads can be approved through it.
 pub(super) fn note_native_addon_wrapper(ctx: &mut ModuleWalk<'_>, module: &std::path::Path) {
@@ -143,7 +159,8 @@ pub(super) fn note_native_addon_wrapper(ctx: &mut ModuleWalk<'_>, module: &std::
 /// The modules that `module`, a file of an approved package, may load by a name
 /// computed for its platform, so that no import edge leads to them: the
 /// JavaScript that stands for an addon (`"./addon.node": "./index.cjs"` in
-/// `exports`) and the JSON that a platform package exports.
+/// `exports`) and the JSON that a platform package exports. The approved package
+/// may itself be the platform package: one that names an `os` or a `cpu`.
 pub(super) fn platform_package_modules(
     ctx: &ModuleWalk<'_>,
     module: &std::path::Path,
@@ -161,7 +178,7 @@ pub(super) fn platform_package_modules(
     wrapper_packages(&root)
         .into_iter()
         .flat_map(|(name, package)| {
-            let data = platform.contains(&name);
+            let data = platform.contains(&name) || (name.is_empty() && names_a_platform(&package));
             exported_requests(&package)
                 .into_iter()
                 .filter(move |(request, file)| {
@@ -174,6 +191,13 @@ pub(super) fn platform_package_modules(
         })
         .map(|(_, file)| file)
         .collect()
+}
+
+fn names_a_platform(package_root: &std::path::Path) -> bool {
+    reads::read_to_string(package_root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|manifest| manifest.get("os").or(manifest.get("cpu")).is_some())
 }
 
 /// The approved package at `root` and the packages it declares, by name.
@@ -298,6 +322,7 @@ pub(super) fn is_approved_addon(ctx: &ModuleWalk<'_>, canonical: &std::path::Pat
 pub(super) fn collect_node_addon_request(
     ctx: &mut ModuleWalk<'_>,
     canonical: &std::path::Path,
+    target: Option<&str>,
 ) -> Result<Option<String>> {
     if canonical.extension().and_then(|ext| ext.to_str()) != Some("node") {
         return Ok(None);
@@ -333,14 +358,9 @@ pub(super) fn collect_node_addon_request(
             });
         return Ok(Some(logical_id));
     }
-    let package_root = nearest_package_root(canonical);
-    if package_root
-        .as_deref()
-        .is_some_and(|root| parcel_facade_without_approval(ctx, root))
-    {
-        return Ok(None);
-    }
-    let Some(package_root) = package_root.filter(|root| path_is_inside_node_modules(root)) else {
+    let Some(package_root) =
+        nearest_package_root(canonical).filter(|root| path_is_inside_node_modules(root))
+    else {
         anyhow::bail!(
             "`{}` is a project-owned Node native addon and is not authorized. Add its exact project-relative path to `perry.nativeAddonPaths` (for example `\"nativeAddonPaths\": [\"native/addon.node\"]`).",
             canonical.display()
@@ -349,13 +369,13 @@ pub(super) fn collect_node_addon_request(
     let (actual_package, version) = package_identity_from_package_json(&package_root)
         .unwrap_or_else(|| (package_root.display().to_string(), "0.0.0".to_string()));
     let Some(owner_package) = approved_owner_package(ctx, &package_root, &actual_package) else {
+        let package =
+            addon_wrapper(&package_root, &actual_package).unwrap_or_else(|| actual_package.clone());
+        settings::refuse_target_without_addons(&package, target)?;
         anyhow::bail!(
-            "`{}` is a Node native addon (`{}`).\n\
-             Perry executes `.node` / Node-API addons only when the host project lists the owning package in `perry.nativeAddons`. \
-             Add an exact `{}` entry, choose a pure JS/TS package, or replace the native boundary with a Perry native binding (`perry.nativeLibrary` / perry-ffi).",
-            actual_package,
+            "`{actual_package}` is a Node native addon (`{}`).\n{}",
             canonical.display(),
-            actual_package,
+            settings::lines_to_add(&package, target),
         );
     };
     let (reach, node_api_imports) = validate_node_api_binary(canonical)?;
@@ -436,14 +456,11 @@ pub(super) fn collect_or_refuse_node_addon(
     target: Option<&str>,
 ) -> Result<bool> {
     if canonical.extension().and_then(|ext| ext.to_str()) == Some("node")
-        && (nearest_package_root(canonical)
-            .as_deref()
-            .is_some_and(|root| parcel_facade_without_approval(ctx, root))
-            || is_other_target_package_addon(ctx, canonical, target))
+        && is_other_target_package_addon(ctx, canonical, target)
     {
         return Ok(true);
     }
-    collect_node_addon_request(ctx, canonical).map(|request| request.is_some())
+    collect_node_addon_request(ctx, canonical, target).map(|request| request.is_some())
 }
 
 /// A package's prebuilt binary for another platform is not part of this
@@ -465,17 +482,6 @@ pub(super) fn is_other_target_package_addon(
         return false;
     }
     discovery::is_other_target_addon(canonical, target)
-}
-
-fn parcel_facade_without_approval(ctx: &ModuleWalk<'_>, root: &std::path::Path) -> bool {
-    package_is_parcel_watcher_facade(root)
-        && package_name_from_package_json(root)
-            .is_none_or(|name| approved_owner_package(ctx, root, &name).is_none())
-}
-
-fn package_is_parcel_watcher_facade(package_root: &std::path::Path) -> bool {
-    package_name_from_package_json(package_root)
-        .is_some_and(|name| name == "@parcel/watcher" || name.starts_with("@parcel/watcher-"))
 }
 
 fn find_node_addon_file(dir: &std::path::Path, max_depth: usize) -> Option<PathBuf> {
@@ -569,9 +575,7 @@ fn wildcard_node_addon_marker(package_root: &std::path::Path) -> Option<(&'stati
 pub(in crate::commands::compile) fn package_has_unsupported_node_addon(
     package_root: &std::path::Path,
 ) -> bool {
-    !has_perry_native_library(package_root)
-        && !package_is_parcel_watcher_facade(package_root)
-        && wildcard_node_addon_marker(package_root).is_some()
+    !has_perry_native_library(package_root) && wildcard_node_addon_marker(package_root).is_some()
 }
 
 fn package_json_dependency_uses_native_addon_loader(
@@ -603,6 +607,7 @@ fn package_json_dependency_uses_native_addon_loader(
 pub(super) fn refuse_compile_package_native_addon(
     ctx: &mut ModuleWalk<'_>,
     canonical: &std::path::Path,
+    target: Option<&str>,
 ) -> Result<()> {
     let Some(package_root) = package_root_for_compile_package(ctx, canonical) else {
         return Ok(());
@@ -622,9 +627,6 @@ pub(super) fn refuse_compile_package_native_addon(
     if has_perry_native_library(&package_root) {
         return Ok(());
     }
-    if package_is_parcel_watcher_facade(&package_root) {
-        return Ok(());
-    }
     if package_name_from_package_json(&package_root)
         .is_some_and(|name| approved_owner_package(ctx, &package_root, &name).is_some())
     {
@@ -635,16 +637,11 @@ pub(super) fn refuse_compile_package_native_addon(
     };
     let package_name = package_name_from_package_json(&package_root)
         .unwrap_or_else(|| package_root.display().to_string());
+    settings::refuse_target_without_addons(&package_name, target)?;
     anyhow::bail!(
-        "package `{}` is in `perry.compilePackages` but uses a Node native addon ({}) at {}.\n\
-         Perry loads `.node` / Node-API addons only through an explicit host policy. \
-         Add an exact `{}` entry to `perry.nativeAddons`, remove the package from \
-         `perry.compilePackages`, choose a pure JS/TS package, or replace the native \
-         boundary with a Perry native binding (`perry.nativeLibrary` / perry-ffi).",
-        package_name,
-        marker,
-        marker_path,
-        package_name
+        "package `{package_name}` is in `perry.compilePackages` but uses a Node native addon \
+         ({marker}) at {marker_path}.\n{}",
+        settings::lines_to_add(&package_name, target)
     );
 }
 

@@ -2,9 +2,6 @@
 //   docs/src/stdlib/other.md
 // docs: docs/src/stdlib/other.md
 // platforms: macos, linux
-// Windows excluded: this complete-file example uses try/catch, which the
-// default Windows RS4GC pipeline intentionally refuses until WinEH funclet
-// statepoints are supported (#7354).
 // run: false
 
 // Each ANCHOR block below is the exact code that the other-modules docs page
@@ -14,7 +11,7 @@
 // is the contract here.
 //
 // Only packages with wired NativeModSig dispatch (child_process) are
-// anchored. sharp / cheerio /
+// anchored. cheerio /
 // zlib / cron / worker_threads have runtime declarations but no dispatch
 // path from user-visible imports yet, so the markdown page keeps those
 // snippets as `,no-test` with a clear status note above each fence.

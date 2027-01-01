@@ -28,7 +28,6 @@ use super::{
 };
 
 mod assigned_imports;
-mod binding_faithfulness;
 mod crypto_ns;
 mod discovery;
 mod dynamic_glob;
@@ -60,12 +59,11 @@ pub(crate) mod record;
 mod walk;
 mod walk_config;
 mod walk_io;
-mod walk_view;
+pub(super) mod walk_view;
 mod wasm_asset;
 mod worker;
 pub(crate) mod worker_url;
 
-use binding_faithfulness::audit_native_binding_choice;
 pub(super) use discovery::is_nextjs_runtime_module;
 use discovery::{aot_promotion_is_authorized, collect_js_files_recursive};
 use dynamic_glob::{expand_dynamic_import_glob, unparsable_candidate_stub};
@@ -523,14 +521,23 @@ fn collect_module_one(
             // execution uses only the authenticated sidecar id. Run before the
             // Bun virtual-literal asset scan so a `.node` call target ships once
             // in the sidecar rather than also being embedded as inert data.
-            let raw_source =
-                rewrite_import_meta_require_addons(&raw_source, &canonical, ctx, target)?;
+            // A JSON or text module's own text is data, not a program.
+            let raw_source = if prep_class.is_code() {
+                rewrite_import_meta_require_addons(&raw_source, &canonical, ctx, target)?
+            } else {
+                raw_source
+            };
             register_bunfs_literal_assets(&raw_source, ctx);
             // CJS wrapping consumes literal `require()` sites and replaces them
             // with generated loader calls. Queue native targets before that
             // rewrite so the graph still authenticates and packages the
             // selected `.node` binary.
-            for specifier in super::cjs_wrap::extract_require_specifiers(&raw_source) {
+            let literal_requires = if prep_class.is_code() {
+                super::cjs_wrap::extract_require_specifiers(&raw_source)
+            } else {
+                Vec::new()
+            };
+            for specifier in literal_requires {
                 ensure_bunfs_import_resolves(&specifier, &canonical, ctx)?;
                 if let Some(target) =
                     super::resolve::resolve_relative_import_path(&specifier, &canonical)
@@ -589,7 +596,7 @@ fn collect_module_one(
         debug_prefix_line_count,
     } = *prepared?;
     if is_in_compiled_pkg && !ctx.view.is_aot_discovered(&canonical) {
-        refuse_compile_package_native_addon(ctx, &canonical)?;
+        refuse_compile_package_native_addon(ctx, &canonical, target)?;
     }
     for message in messages {
         perry_parser::say!("{message}");
@@ -811,14 +818,7 @@ fn collect_module_one(
     // is rayon-safe (each worker thread has its own copy) and cleared
     // immediately after the lower call so it can't leak to subsequent
     // unrelated work on the same thread.
-    perry_hir::set_compile_packages_override(
-        ctx.config
-            .compile_packages
-            .iter()
-            .filter(|package| ctx.config.npm_package_answers(package))
-            .cloned()
-            .collect(),
-    );
+    perry_hir::set_compile_packages_override(ctx.config.compile_packages.clone());
     // #5009: install the `process.env.<NAME>` build-time defines so a static
     // `process.env.X` read folds to its `perry.define` literal at lowering —
     // esbuild-style, in every context and independent of tree-shaking. Keyed
@@ -1713,7 +1713,6 @@ fn collect_module_one(
 
         if import.is_native {
             import.module_kind = ModuleKind::NativeRust;
-            audit_native_binding_choice(&import.source, entry_path, &canonical, ctx)?;
             if import.source == "perry/ui" {
                 ctx.out.needs_ui = true;
             }
@@ -1871,6 +1870,7 @@ fn collect_module_one(
         {
             let resolved_path = resolved.canonical_path;
             let source_path = resolved.source_path;
+            native_addon::refuse_unapproved_addon_package(ctx, &resolved_path, &canonical, target)?;
             if uses_text_loader {
                 ctx.out
                     .text_loader_asset_paths
@@ -2323,11 +2323,11 @@ fn collect_module_one(
     if !ctx.config.package_aliases.is_empty() {
         // Request identities must match rewritten edges to preserve ESM evaluation order.
         let mut seen = HashSet::new();
-        hir_module.requested_modules.retain_mut(|source| {
-            if let Some(alias) = ctx.config.package_aliases.get(source.as_str()) {
-                *source = alias.clone();
+        hir_module.requested_modules.retain_mut(|request| {
+            if let Some(alias) = ctx.config.package_aliases.get(request.specifier.as_str()) {
+                request.specifier = alias.clone();
             }
-            seen.insert(source.clone())
+            seen.insert(request.clone())
         });
     }
 
@@ -2371,6 +2371,12 @@ fn collect_module_one(
             {
                 let resolved_path = resolved.canonical_path;
                 let source_path = resolved.source_path;
+                native_addon::refuse_unapproved_addon_package(
+                    ctx,
+                    &resolved_path,
+                    &canonical,
+                    target,
+                )?;
                 let kind = if resolved.kind == ModuleKind::Interpreted
                     && !is_in_perry_native_package(&resolved_path)
                     && !is_declaration_file(&resolved_path)

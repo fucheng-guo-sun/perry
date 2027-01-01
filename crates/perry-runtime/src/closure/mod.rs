@@ -47,8 +47,8 @@ pub use alloc::{
 pub use alloc::{closure_capture_ref, closure_set_capture_ref};
 pub(crate) use alloc::{closure_capture_slots_mut, rebuild_closure_layout_and_barriers};
 pub(crate) use alloc::{
-    closure_install_boxed_captures, closure_set_code_word, gc_capture_slot_range,
-    returned_capture_bits, singleton_closure_if_cached,
+    closure_install_boxed_captures, closure_set_code_word, forget_captured_singletons,
+    gc_capture_slot_range, returned_capture_bits, singleton_closure_if_cached,
 };
 pub use body_call::{JsThis, call_value, plain_call_receiver};
 pub use shape::closure_kind_probe;
@@ -97,6 +97,8 @@ pub(crate) use dispatch::{
 pub(crate) use dispatch::{
     call_compiled_body_this, call_direct_body, is_primitive_never_callable, native_call_value_this,
 };
+#[cfg(test)]
+pub(crate) use dispatch::{dispatch_bound_function, js_closure_call_apply_with_spread};
 pub use unbox::{
     js_closure_unbox_callee_checked, js_closure_unbox_callee_checked_rebind,
     js_closure_unbox_callee_checked_text,
@@ -128,8 +130,6 @@ pub use v8_stubs::{
     js_new_from_handle, js_new_instance, js_runtime_init, js_set_property,
 };
 
-pub use v8_stubs::{js_sharp_negate, js_sharp_quality, js_sharp_to_format};
-
 #[cfg(test)]
 pub(crate) use alloc::{
     test_captured_singleton_closure_cache_entries, test_clear_singleton_closure_caches,
@@ -150,8 +150,6 @@ pub fn extract_closure_ptr(v: f64) -> *const ClosureHeader {
         && !crate::value::is_growing_string_bits(bits)
     {
         (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if top16 == 0 {
-        bits as usize
     } else {
         return std::ptr::null();
     };

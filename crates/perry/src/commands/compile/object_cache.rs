@@ -47,7 +47,8 @@ pub fn djb2_hash(bytes: &[u8]) -> u64 {
 /// branch can then reuse the objects a sibling build cached under the same
 /// HIR and options (relink workflows: ~3 min link instead of a 40 min
 /// codegen of a 13 MB bundle). Codegen changes still miss through the
-/// `hir`/option fields; an unparsable value is ignored.
+/// `hir`/option fields, and other realm tables through `realm_table`; an
+/// unparsable value is ignored.
 fn pinned_build_id(raw: Option<String>) -> Option<u64> {
     raw.and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
 }
@@ -322,7 +323,15 @@ impl ObjectEnv {
     }
 
     fn of(env_var: impl FnMut(&str) -> Option<String>) -> Self {
+        Self::of_tables(env_var, perry_codegen::realm_manifest::REALM_TABLE_ID)
+    }
+
+    /// `realm_table`: the id of the realm tables codegen reads, the one
+    /// `runtime_compat` compares the archives with. The build id covers them
+    /// only while `PERRY_OBJECT_CACHE_BUILD_ID` does not pin it.
+    fn of_tables(env_var: impl FnMut(&str) -> Option<String>, realm_table: &str) -> Self {
         let mut h = Djb2Hasher::new();
+        h.field("realm_table", realm_table);
         // Version the shared-list serialization so pre-unification cache entries
         // cannot hit. Hash names and distinguish absence from a present empty value.
         h.field("compile_env_format", "shared-lossless-v1");
@@ -708,10 +717,12 @@ pub fn compute_object_cache_key(
         );
     }
     h.field("init_deps", &opts.module_init_deps.join("|"));
-    h.field(
-        "defer_async_deps",
-        &opts.module_deferred_init_deps.join("|"),
-    );
+    let requests: Vec<_> = opts
+        .module_requests
+        .iter()
+        .map(|(prefix, deferred)| format!("{prefix}:{}", u8::from(*deferred)))
+        .collect();
+    h.field("defer_async_deps", &requests.join("|"));
     h.field("defer_readiness", &opts.module_deferred_readiness.join("|"));
     let mut deferred_names: Vec<_> = opts.deferred_namespace_imports.iter().cloned().collect();
     deferred_names.sort();
@@ -1354,6 +1365,10 @@ fn serialize_namespace_entry_kind(kind: &perry_codegen::NamespaceEntryKind, out:
         }
         perry_codegen::NamespaceEntryKind::LocalClass { class_id } => {
             out.push_str("local_class:");
+            out.push_str(&class_id.to_string());
+        }
+        perry_codegen::NamespaceEntryKind::LiveClass { class_id } => {
+            out.push_str("live_class:");
             out.push_str(&class_id.to_string());
         }
         perry_codegen::NamespaceEntryKind::ForeignVar {

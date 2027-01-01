@@ -25,7 +25,7 @@ fn named_exports(file: &object::File<'_>, context: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -63,6 +63,17 @@ const ADDON_NULLS_MAIN: &str = include_str!("fixtures/node_api_host/addon_nulls_
 #[cfg(unix)]
 const ADDON_NULLS_EXPECTED: &str = include_str!("fixtures/node_api_host/addon_nulls_expected.txt");
 #[cfg(unix)]
+const ADDON_WORKER_WORK_C: &str = include_str!("fixtures/node_api_host/addon_worker_work.c");
+#[cfg(unix)]
+const ADDON_WORKER_WORK_MAIN: &str =
+    include_str!("fixtures/node_api_host/addon_worker_work_main.mjs");
+#[cfg(unix)]
+const ADDON_WORKER_WORK_WORKER: &str =
+    include_str!("fixtures/node_api_host/addon_worker_work_worker.mjs");
+#[cfg(unix)]
+const ADDON_WORKER_WORK_EXPECTED: &str =
+    include_str!("fixtures/node_api_host/addon_worker_work_expected.txt");
+#[cfg(unix)]
 const ADDON_SELF_REGISTERED_C: &str =
     include_str!("fixtures/node_api_host/addon_self_registered.c");
 #[cfg(unix)]
@@ -82,15 +93,6 @@ const ADDON_NAMED_PROPS_MAIN: &str =
 #[cfg(unix)]
 const ADDON_NAMED_PROPS_EXPECTED: &str =
     include_str!("fixtures/node_api_host/addon_named_props_expected.txt");
-#[cfg(unix)]
-const ADDON_TYPEDARRAY_INFO_C: &str =
-    include_str!("fixtures/node_api_host/addon_typedarray_info.c");
-#[cfg(unix)]
-const ADDON_TYPEDARRAY_INFO_MAIN: &str =
-    include_str!("fixtures/node_api_host/addon_typedarray_info_main.js");
-#[cfg(unix)]
-const ADDON_TYPEDARRAY_INFO_EXPECTED: &str =
-    include_str!("fixtures/node_api_host/addon_typedarray_info_expected.txt");
 #[cfg(target_os = "linux")]
 const ADDON_LAZY_SYMBOL_C: &str = include_str!("fixtures/node_api_host/addon_lazy_symbol.c");
 #[cfg(target_os = "linux")]
@@ -99,10 +101,33 @@ const ADDON_LAZY_SYMBOL_MAIN: &str =
 #[cfg(target_os = "linux")]
 const ADDON_LAZY_SYMBOL_EXPECTED: &str =
     include_str!("fixtures/node_api_host/addon_lazy_symbol_expected.txt");
-#[cfg(windows)]
-const ADDON_DEF: &str = include_str!("fixtures/node_api_host/addon.def");
 const HOST_SYMBOLS: &str =
     include_str!("../../perry-runtime-manifest/src/node_api_host_symbols.txt");
+
+/// The names that `host` exports. A Windows host gives every Node-API name that
+/// it does not link one shared address: those are not served. `napi_run_script`
+/// shows the address: an addon that names it is open, and an open one is refused
+/// nothing.
+fn served_exports(host: &object::File<'_>) -> BTreeSet<String> {
+    let mut by_address = BTreeMap::<u64, Vec<String>>::new();
+    for export in host.exports().expect("read host exports") {
+        let export = export.expect("read host export");
+        if let (object::NameOrOrdinal::Name(name), object::ExportTarget::Address { address }) =
+            (export.name(), export.target())
+        {
+            let name = String::from_utf8_lossy(name);
+            by_address
+                .entry(address)
+                .or_default()
+                .push(name.trim_start_matches('_').to_string());
+        }
+    }
+    by_address
+        .into_values()
+        .filter(|names| names.len() == 1 || !names.iter().any(|name| name == "napi_run_script"))
+        .flatten()
+        .collect()
+}
 
 fn perry_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_perry"))
@@ -145,15 +170,32 @@ fn run(mut command: Command, subject: &str) -> Output {
 }
 
 fn compile_addon(root: &Path, package: &Path) {
+    compile_addon_from(root, package, ADDON_C, &[]);
+}
+
+fn compile_addon_from(root: &Path, package: &Path, code: &str, link: &[&str]) {
     let source = root.join("addon.c");
-    std::fs::write(&source, ADDON_C).expect("write addon C fixture");
+    std::fs::write(&source, code).expect("write addon C fixture");
     let addon = package.join("addon.node");
 
     #[cfg(windows)]
     {
         let definition = root.join("addon.def");
         let import_library = root.join("app.lib");
-        std::fs::write(&definition, ADDON_DEF).expect("write addon export definition");
+        let words: BTreeSet<_> = code
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .collect();
+        let named: Vec<_> = HOST_SYMBOLS
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|name| words.contains(name))
+            .collect();
+        std::fs::write(
+            &definition,
+            format!("LIBRARY app.exe\nEXPORTS\n{}\n", named.join("\n")),
+        )
+        .expect("write addon export definition");
         let machine = match std::env::consts::ARCH {
             "x86_64" => "i386:x86-64",
             "aarch64" => "arm64",
@@ -177,7 +219,8 @@ fn compile_addon(root: &Path, package: &Path) {
             .arg("-o")
             .arg(&addon)
             .arg(&source)
-            .arg(&import_library);
+            .arg(&import_library)
+            .args(link);
         run(clang, "Windows Node-API fixture build");
     }
 
@@ -189,7 +232,7 @@ fn compile_addon(root: &Path, package: &Path) {
         clang.arg("-fPIC");
         #[cfg(target_os = "macos")]
         clang.args(["-undefined", "dynamic_lookup"]);
-        clang.arg("-o").arg(&addon).arg(&source);
+        clang.arg("-o").arg(&addon).arg(&source).args(link);
         run(clang, "Unix Node-API fixture build");
     }
 
@@ -362,14 +405,7 @@ console.log("node-api-cache", direct.exports === addon)
 
     let host_bytes = std::fs::read(&executable).expect("read host executable");
     let host = object::File::parse(&*host_bytes).expect("parse host executable");
-    let exported = named_exports(&host, "read host exports")
-        .into_iter()
-        .map(|export| {
-            String::from_utf8_lossy(&export)
-                .trim_start_matches('_')
-                .to_string()
-        })
-        .collect::<BTreeSet<_>>();
+    let exported = served_exports(&host);
     let inventory = HOST_SYMBOLS
         .lines()
         .map(str::trim)
@@ -453,9 +489,11 @@ module.exports = addon
         host_bytes.len(),
         control_bytes.len()
     );
+    // 596184 bytes on macOS arm64 and 686592 on Windows x64, plus 7 to 10 %.
+    let budget = if cfg!(target_os = "macos") { 640 } else { 720 } * 1024;
     assert!(
-        host_delta <= 600 * 1024,
-        "Node-API host executable delta is {host_delta} bytes; budget is 614400 bytes"
+        host_delta <= budget,
+        "Node-API host executable delta is {host_delta} bytes; budget is {budget} bytes"
     );
 
     let sidecar = executable.with_file_name(format!(
@@ -1131,6 +1169,79 @@ fn an_addon_that_registers_itself_loads_in_every_thread() {
     }
 }
 
+/// A terminated worker waits for the async work of its addon, as in Node.
+#[cfg(unix)]
+#[test]
+fn a_worker_ends_after_the_async_work_of_its_addon() {
+    if !require_tool("clang") {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let package = root.join("node_modules/fixture-worker-work");
+    std::fs::create_dir_all(&package).expect("create fixture package");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "perry-node-api-worker-work-e2e",
+  "private": true,
+  "perry": { "nativeAddons": ["fixture-worker-work"] }
+}"#,
+    )
+    .expect("write project manifest");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"fixture-worker-work","version":"1.2.3","main":"addon.node"}"#,
+    )
+    .expect("write addon manifest");
+    let source = root.join("addon_worker_work.c");
+    std::fs::write(&source, ADDON_WORKER_WORK_C).expect("write worker-work fixture");
+    let mut clang = Command::new("clang");
+    clang.current_dir(root).arg("-shared");
+    #[cfg(not(target_os = "macos"))]
+    clang.arg("-fPIC");
+    #[cfg(target_os = "macos")]
+    clang.args(["-undefined", "dynamic_lookup"]);
+    clang.arg("-o").arg(package.join("addon.node")).arg(&source);
+    run(clang, "worker-work fixture build");
+    let entry = root.join("main.mjs");
+    std::fs::write(&entry, ADDON_WORKER_WORK_MAIN).expect("write worker-work entry");
+    std::fs::write(root.join("worker.mjs"), ADDON_WORKER_WORK_WORKER).expect("write worker");
+
+    let executable = root.join("app");
+    let compile = compile_app(root, &entry, &executable);
+    assert!(
+        compile.status.success(),
+        "worker-work compile failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let perry = Command::new(&executable)
+        .current_dir(root)
+        .output()
+        .expect("run worker-work executable");
+    assert_eq!(
+        String::from_utf8_lossy(&perry.stdout),
+        ADDON_WORKER_WORK_EXPECTED,
+        "Perry must print Node's transcript\nstderr:\n{}",
+        String::from_utf8_lossy(&perry.stderr)
+    );
+    assert!(perry.status.success(), "status: {:?}", perry.status);
+    if command_available("node") {
+        let mut command = Command::new("node");
+        command.current_dir(root).arg(&entry);
+        let node = run(command, "worker-work Node differential");
+        assert_eq!(
+            String::from_utf8_lossy(&node.stdout),
+            ADDON_WORKER_WORK_EXPECTED,
+            "the checked-in transcript must still be Node's"
+        );
+    } else {
+        eprintln!("SKIP: node is unavailable for the differential");
+    }
+}
+
 /// A native addon reaches what its Node-API imports reach. This one reads
 /// the global object and calls what it finds (`napi_get_global`,
 /// `napi_get_named_property`, `napi_call_function`): it is open, so the
@@ -1344,95 +1455,6 @@ fn named_property_operations_match_node() {
         assert_eq!(
             String::from_utf8_lossy(&node.stdout),
             ADDON_NAMED_PROPS_EXPECTED,
-            "the checked-in transcript must still be Node's"
-        );
-    } else {
-        eprintln!("SKIP: node is unavailable for the differential");
-    }
-}
-
-/// napi_get_typedarray_info and napi_create_typedarray answer as Node does:
-/// Node's `napi_typedarray_type` numbering, length, byte offset and data for
-/// plain, offset, Buffer, detached and out-of-bounds views, a NULL data
-/// pointer once detached, and the same ArrayBuffer as `view.buffer`.
-#[cfg(unix)]
-#[test]
-fn typedarray_info_matches_node() {
-    if !require_tool("clang") {
-        return;
-    }
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path();
-    let package = root.join("node_modules/fixture-typedarray-info");
-    std::fs::create_dir_all(&package).expect("create fixture package");
-    std::fs::write(
-        root.join("package.json"),
-        r#"{
-  "name": "perry-node-api-typedarray-info-e2e",
-  "private": true,
-  "perry": {
-    "compilePackages": ["fixture-typedarray-info"],
-    "allow": { "compilePackages": ["fixture-typedarray-info"] },
-    "nativeAddons": ["fixture-typedarray-info"]
-  }
-}"#,
-    )
-    .expect("write project manifest");
-    std::fs::write(
-        package.join("package.json"),
-        r#"{"name":"fixture-typedarray-info","version":"1.0.0","main":"index.js"}"#,
-    )
-    .expect("write addon manifest");
-    std::fs::write(
-        package.join("index.js"),
-        "module.exports = require(\"./addon.node\")\n",
-    )
-    .expect("write addon wrapper");
-    let source = root.join("addon_typedarray_info.c");
-    std::fs::write(&source, ADDON_TYPEDARRAY_INFO_C).expect("write typedarray info fixture");
-    let mut clang = Command::new("clang");
-    clang.current_dir(root).arg("-shared");
-    #[cfg(not(target_os = "macos"))]
-    clang.arg("-fPIC");
-    #[cfg(target_os = "macos")]
-    clang.args(["-undefined", "dynamic_lookup"]);
-    clang.arg("-o").arg(package.join("addon.node")).arg(&source);
-    run(clang, "typedarray info fixture build");
-    let entry = root.join("main.js");
-    std::fs::write(&entry, ADDON_TYPEDARRAY_INFO_MAIN).expect("write typedarray info entry");
-
-    let executable = root.join("app");
-    let compile = compile_app(root, &entry, &executable);
-    assert!(
-        compile.status.success(),
-        "typedarray info compile failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&compile.stdout),
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let perry = Command::new(&executable)
-        .current_dir(root)
-        .output()
-        .expect("run typedarray info executable");
-    assert_eq!(
-        String::from_utf8_lossy(&perry.stdout),
-        ADDON_TYPEDARRAY_INFO_EXPECTED,
-        "Perry must answer typed-array info as Node does\nstderr:\n{}",
-        String::from_utf8_lossy(&perry.stderr)
-    );
-    assert!(perry.status.success(), "status: {:?}", perry.status);
-    if command_available("node") {
-        let node = run(
-            {
-                let mut command = Command::new("node");
-                command.current_dir(root).arg(&entry);
-                command
-            },
-            "typedarray info Node differential",
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&node.stdout),
-            ADDON_TYPEDARRAY_INFO_EXPECTED,
             "the checked-in transcript must still be Node's"
         );
     } else {
@@ -1848,7 +1870,7 @@ snappy.compress(input).then((asyncCompressed) => {
 }
 
 #[test]
-fn parcel_watcher_facade_matches_real_watcher_snapshot_stream() {
+fn parcel_watcher_snapshot_stream_matches_node() {
     if !command_available("node") {
         if npm_e2e_required() {
             panic!("Node is required for the @parcel/watcher differential gate");
@@ -1961,7 +1983,7 @@ watcher.writeSnapshot(root, snapshot, {{ backend: "brute-force" }}).then(() => {
     );
 
     // FSEvents can lag behind immediate writes on macOS. The brute-force
-    // backend compares snapshots synchronously, matching the facade contract.
+    // backend compares snapshots synchronously.
     // Require a live oracle: equal empty streams must never pass this gate.
     let expected = serde_json::json!([
         {"type": "create", "path": "created.txt"},
@@ -1990,31 +2012,17 @@ watcher.writeSnapshot(root, snapshot, {{ backend: "brute-force" }}).then(() => {
     let compile = compile_app(root, &perry_entry, &executable);
     assert!(
         compile.status.success(),
-        "@parcel/watcher facade compile failed\nstdout:\n{}\nstderr:\n{}",
+        "@parcel/watcher compile failed\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&compile.stdout),
         String::from_utf8_lossy(&compile.stderr)
-    );
-    let executable_bytes = std::fs::read(&executable).expect("read watcher facade executable");
-    let object = object::File::parse(&*executable_bytes).expect("parse watcher facade executable");
-    let leaked_node_api = named_exports(&object, "read watcher facade exports")
-        .into_iter()
-        .map(|export| String::from_utf8_lossy(&export).to_string())
-        .filter(|name| {
-            let name = name.trim_start_matches('_');
-            name.starts_with("napi_") || name.starts_with("node_api_")
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        leaked_node_api.is_empty(),
-        "the @parcel/watcher facade must take precedence over Node-API hosting: {leaked_node_api:?}"
     );
     let sidecar = executable.with_file_name(format!(
         "{}.perry-native",
         executable.file_name().unwrap().to_string_lossy()
     ));
     assert!(
-        !sidecar.exists(),
-        "the @parcel/watcher facade must not ship watcher.node"
+        sidecar.is_dir(),
+        "the program must ship watcher.node beside it"
     );
 
     let perry = run(
@@ -2023,19 +2031,26 @@ watcher.writeSnapshot(root, snapshot, {{ backend: "brute-force" }}).then(() => {
             command.current_dir(root);
             command
         },
-        "Perry @parcel/watcher facade snapshot stream",
+        "Perry @parcel/watcher snapshot stream",
     );
     assert_eq!(
         perry.stdout,
         node.stdout,
-        "Perry facade and real watcher.node must produce the same coalesced snapshot stream\ncompile:\n{}",
+        "Perry and Node must produce the same coalesced snapshot stream\ncompile:\n{}",
         String::from_utf8_lossy(&compile.stdout)
     );
 }
 
+#[path = "fixtures/node_api_host/addon_edges.rs"]
+mod addon_edges;
 #[path = "fixtures/node_api_host/addon_handed_values.rs"]
 mod addon_handed_values;
 
+#[cfg(windows)]
+#[path = "fixtures/node_api_host/addon_lookup.rs"]
+mod addon_lookup;
+#[path = "fixtures/node_api_host/closed_addon.rs"]
+mod closed_addon;
 #[path = "fixtures/node_api_host/computed_require.rs"]
 mod computed_require;
 #[path = "fixtures/node_api_host/exported_loader.rs"]
@@ -2043,3 +2058,6 @@ mod exported_loader;
 
 #[path = "fixtures/node_api_host/payload.rs"]
 mod payload;
+#[cfg(unix)]
+#[path = "fixtures/node_api_host/typedarray_info.rs"]
+mod typedarray_info;

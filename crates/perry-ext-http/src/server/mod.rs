@@ -76,6 +76,7 @@ mod response_fast;
 pub(crate) mod response_lean;
 mod response_methods;
 pub(crate) mod response_payload;
+pub(crate) mod server_emitter;
 mod turnloop_h2;
 mod turnloop_route;
 mod turnloop_serve;
@@ -199,8 +200,10 @@ fn scan_http_server_roots(visitor: &mut GcRootVisitor<'_>) {
         }
         visitor.visit_i64_slot(&mut server.handler);
         visitor.visit_i64_slot(&mut server.bun_error_handler);
-        scan_listener_roots(&mut server.listeners, visitor);
-        scan_listener_roots(&mut server.once_listeners, visitor);
+        for listener in server.listeners.values_mut().flatten() {
+            visitor.visit_i64_slot(&mut listener.callback);
+            visitor.visit_i64_slot(&mut listener.raw);
+        }
         // #4903 — listen callbacks queued for the deferred `'listening'`
         // emit; a GC between `listen()` and the pump tick must not sweep
         // them.
@@ -237,19 +240,19 @@ fn scan_http_server_roots(visitor: &mut GcRootVisitor<'_>) {
     });
     // A full mark reaches a retired request's edges only through a word
     // naming it (`request::ServerRequestPayloads::edges`).
-    let full_mark = visitor.is_full_mark();
     perry_ffi::iter_handle_entries_of_mut::<IncomingMessage, _>(|id, im| {
-        if im.owner_agent != agent
-            || full_mark && !perry_ffi::handle_lifecycle::payload_edges_are_rooted(id)
-        {
+        if im.owner_agent != agent {
             return;
         }
-        scan_listener_roots(&mut im.listeners, visitor);
-        visitor.visit_nanbox_f64_slot(&mut im.signal_controller);
-        visitor.visit_nanbox_f64_slot(&mut im.signal);
-        visitor.visit_nanbox_f64_slot(&mut im.error);
-        visitor.visit_nanbox_f64_slot(&mut im.socket_value);
+        visitor.payload(id, |visitor| {
+            scan_listener_roots(&mut im.listeners, visitor);
+            visitor.visit_nanbox_f64_slot(&mut im.signal_controller);
+            visitor.visit_nanbox_f64_slot(&mut im.signal);
+            visitor.visit_nanbox_f64_slot(&mut im.error);
+            visitor.visit_nanbox_f64_slot(&mut im.socket_value);
+        });
     });
+    let names_ids = visitor.is_full_mark() || visitor.is_cycle_start();
     // Transport and OutgoingMessage handles only. Standalone ServerResponse
     // objects are never registered here; GC traces their object-owned JS state.
     iter_handles_of_mut::<ServerResponse, _>(|sr| {
@@ -276,9 +279,9 @@ fn scan_http_server_roots(visitor: &mut GcRootVisitor<'_>) {
             visitor.visit_i64_slot(cb);
         }
         // The ids are not reissued while the response has them, which only a
-        // full mark decides.
+        // full mark decides; the start of a marking cycle notes them for it.
         if let Some((turnloop_route::ResponseConnection::H2Session(session), _)) =
-            sr.turnloop.filter(|_| full_mark)
+            sr.turnloop.filter(|_| names_ids)
         {
             for handle in [session, sr.h2_stream]
                 .into_iter()
@@ -353,7 +356,6 @@ mod tests {
 
     struct GcTestGuard {
         roots: perry_runtime::gc::RuntimeHandleScope,
-        previous_force_evacuation: i32,
         _lock: MutexGuard<'static, ()>,
     }
 
@@ -366,25 +368,16 @@ mod tests {
             let lock = GC_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Rewriting is observable only when the collector moves the root.
-            // Keep that test policy thread-local so unrelated test threads do
-            // not observe a process-wide environment mutation.
-            let previous_force_evacuation =
-                perry_runtime::gc::js_gc_force_evacuation_test_override(1);
+            perry_runtime::gc::testing::poison();
             perry_runtime::gc::js_gc_write_barriers_emitted(1);
             let roots = perry_runtime::gc::RuntimeHandleScope::new();
-            Self {
-                roots,
-                previous_force_evacuation,
-                _lock: lock,
-            }
+            Self { roots, _lock: lock }
         }
     }
 
     impl Drop for GcTestGuard {
         fn drop(&mut self) {
             perry_runtime::gc::js_gc_write_barriers_emitted(0);
-            perry_runtime::gc::js_gc_force_evacuation_test_override(self.previous_force_evacuation);
         }
     }
 
@@ -394,29 +387,25 @@ mod tests {
 
     fn young_gc_value() -> f64 {
         f64::from_bits(
-            crate::server::types::POINTER_TAG
-                | (young_gc_root() as u64 & crate::server::types::PTR_MASK),
+            crate::POINTER_TAG | (young_gc_root() as u64 & crate::server::types::PTR_MASK),
         )
     }
 
-    fn assert_rewritten(before: i64, after: i64) {
-        assert_ne!(after, before);
-        assert!(perry_runtime::arena::pointer_in_nursery(after as usize));
+    fn assert_kept(before: i64, after: i64) {
+        assert!(perry_runtime::gc::testing::kept(after, before));
     }
 
-    fn assert_nanbox_rewritten(before: f64, after: f64) {
-        assert_ne!(after.to_bits(), before.to_bits());
-        let ptr = after.to_bits() & crate::server::types::PTR_MASK;
-        assert!(perry_runtime::arena::pointer_in_nursery(ptr as usize));
+    fn assert_nanbox_kept(before: f64, after: f64) {
+        assert!(perry_runtime::gc::testing::kept(after, before));
     }
 
     fn listener_map(event: &str, cb: i64) -> HashMap<String, Vec<i64>> {
         HashMap::from([(event.to_string(), vec![cb])])
     }
 
-    fn http_server(handler: i64, listeners: HashMap<String, Vec<i64>>) -> HttpServer {
+    fn http_server(handler: i64, event: &str, listener: i64) -> HttpServer {
         let mut s = HttpServer::with_handler(handler);
-        s.listeners = listeners;
+        s.add_listener(event, listener, false, false);
         s
     }
 
@@ -523,16 +512,33 @@ mod tests {
     #[test]
     fn server_once_listeners_are_drained_after_one_emit() {
         let mut server = HttpServer::with_handler(0);
-        server.listeners.insert("request".into(), vec![11]);
-        server.once_listeners.insert("request".into(), vec![22]);
+        server.add_listener("request", 11, false, false);
+        server.add_listener("request", 22, true, true);
         assert_eq!(
             crate::server::http_server::take_server_event_listeners(&mut server, "request"),
-            vec![11, 22]
+            vec![22, 11]
         );
         assert_eq!(
             crate::server::http_server::take_server_event_listeners(&mut server, "request"),
             vec![11]
         );
+    }
+
+    #[test]
+    fn each_registration_of_a_callback_knows_whether_it_is_one_shot() {
+        let mut server = HttpServer::with_handler(0);
+        let take = |server: &mut HttpServer| {
+            crate::server::http_server::take_server_event_listeners(server, "x")
+        };
+        server.add_listener("x", 1, true, false);
+        server.add_listener("x", 2, false, false);
+        server.add_listener("x", 1, false, false);
+        assert_eq!(take(&mut server), [1, 2, 1]);
+        assert_eq!(take(&mut server), [2, 1]);
+        server.add_listener("x", 1, true, false);
+        assert!(server.remove_listener("x", 1).is_some());
+        take(&mut server);
+        assert_eq!(server.callbacks("x"), [2, 1], "`off` left the one-shot one");
     }
 
     #[test]
@@ -615,7 +621,7 @@ mod tests {
             }
             value
         });
-        let _ = perry_runtime::gc::gc_collect_minor();
+        let _ = perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
         for (name, original) in keys.into_iter().zip(before) {
             let callback = if name == "ALPNCallback" {
                 unsafe { perry_ffi::runtime_get(server(), b"ALPNCallback") }
@@ -630,7 +636,7 @@ mod tests {
             };
             let current =
                 unsafe { closure_capture_f64(http_server::object_handle(callback) as *const _, 0) };
-            assert_nanbox_rewritten(original, current);
+            assert_nanbox_kept(original, current);
         }
     }
 
@@ -644,8 +650,10 @@ mod tests {
         let http_once_listener = young_gc_root();
         let http_listen_callback = young_gc_root();
         let http_close_callback = young_gc_root();
-        let mut http = http_server(http_handler, listener_map("request", http_listener));
-        http.once_listeners = listener_map("connection", http_once_listener);
+        let mut http = http_server(http_handler, "request", http_listener);
+        http.add_listener("connection", http_once_listener, true, false);
+        let http_raw_listener = young_gc_root();
+        http.listeners.get_mut("connection").unwrap()[0].raw = http_raw_listener;
         http_server::register_listen_callback(&mut http, http_listen_callback);
         http_server::deferred_events::register_close_callback(&mut http, http_close_callback);
         let http_handle = register_handle(http);
@@ -659,10 +667,11 @@ mod tests {
             tls_config: None,
             tls_callbacks: h2_tls_callbacks,
             plaintext: false,
-            base: http_server(h2_base_handler, listener_map("close", h2_listener)),
+            base: http_server(h2_base_handler, "close", h2_listener),
             settings: crate::server::http2_session_settings::Http2SettingsState::default(),
             allow_http1: false,
-            resets: Default::default(),
+            budget: Default::default(),
+            origins: Vec::new(),
         });
 
         let incoming_listener = young_gc_root();
@@ -702,38 +711,39 @@ mod tests {
         let stream_error = young_gc_value();
         super::http2_server::server_stream::set_error(stream_handle, Some(stream_error));
 
-        let _ = perry_runtime::gc::gc_collect_minor();
+        let _ = perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
 
         {
             let stored = super::http2_server::server_stream::errored(stream_handle);
-            assert_nanbox_rewritten(stream_error, stored);
+            assert_nanbox_kept(stream_error, stored);
 
             let http = get_handle::<HttpServer>(http_handle).expect("http server");
-            assert_rewritten(http_handler, http.handler);
-            assert_rewritten(http_listener, http.listeners["request"][0]);
-            assert_rewritten(http_once_listener, http.once_listeners["connection"][0]);
-            assert_rewritten(http_listen_callback, http.deferred_listen_cbs[0]);
-            assert_rewritten(http_close_callback, http.deferred_close_cbs[0]);
+            assert_kept(http_handler, http.handler);
+            assert_kept(http_listener, http.callbacks("request")[0]);
+            assert_kept(http_once_listener, http.callbacks("connection")[0]);
+            assert_kept(http_raw_listener, http.listeners["connection"][0].raw);
+            assert_kept(http_listen_callback, http.deferred_listen_cbs[0]);
+            assert_kept(http_close_callback, http.deferred_close_cbs[0]);
 
             let h2 = get_handle::<Http2SecureServer>(h2_handle).expect("http2 server");
-            assert_rewritten(h2_handler, h2.handler);
-            assert_rewritten(h2_base_handler, h2.base.handler);
-            assert_rewritten(h2_listener, h2.base.listeners["close"][0]);
+            assert_kept(h2_handler, h2.handler);
+            assert_kept(h2_base_handler, h2.base.handler);
+            assert_kept(h2_listener, h2.base.callbacks("close")[0]);
             for (before, after) in h2_tls_callbacks.into_iter().zip(h2.tls_callbacks) {
-                assert_nanbox_rewritten(before, after);
+                assert_nanbox_kept(before, after);
             }
 
             let incoming = get_handle::<IncomingMessage>(incoming_handle).expect("incoming");
-            assert_rewritten(incoming_listener, incoming.listeners["data"][0]);
-            assert_nanbox_rewritten(incoming_signal_controller, incoming.signal_controller);
-            assert_nanbox_rewritten(incoming_signal, incoming.signal);
-            assert_nanbox_rewritten(incoming_error, incoming.error);
+            assert_kept(incoming_listener, incoming.listeners["data"][0]);
+            assert_nanbox_kept(incoming_signal_controller, incoming.signal_controller);
+            assert_nanbox_kept(incoming_signal, incoming.signal);
+            assert_nanbox_kept(incoming_error, incoming.error);
 
             let response = get_handle::<ServerResponse>(response_handle).expect("response");
-            assert_rewritten(response_listener, response.listeners["finish"][0]);
-            assert_rewritten(response_once_listener, response.once_listeners["close"][0]);
-            assert_rewritten(response_write_cb, response.pending_write_callbacks[0]);
-            assert_rewritten(
+            assert_kept(response_listener, response.listeners["finish"][0]);
+            assert_kept(response_once_listener, response.once_listeners["close"][0]);
+            assert_kept(response_write_cb, response.pending_write_callbacks[0]);
+            assert_kept(
                 response_end_cb,
                 response.held_end.as_ref().expect("held end")[0].1,
             );
@@ -863,16 +873,16 @@ mod tests {
             hostless: false,
             expect: crate::server::http_server::Expect::Nothing,
         });
-        let _ = perry_runtime::gc::gc_collect_minor();
+        let _ = perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
         let exchange = http_server::take_server_pending(handle()).expect("decoded exchange");
         assert_eq!(exchange.server_handle, handle());
-        assert_nanbox_rewritten(req, exchange.request);
-        assert_nanbox_rewritten(res, exchange.response);
+        assert_nanbox_kept(req, exchange.request);
+        assert_nanbox_kept(res, exchange.response);
         http_server::exchanges::finish(owner.get_nanbox_f64());
     }
 
-    /// A root that names this agent's nursery is rewritten only in this agent's
-    /// record: another agent's belongs to the thread that runs it.
+    /// Only this agent's records are roots of its collection: another agent's
+    /// belong to the thread that runs it.
     #[test]
     fn gc_mutable_scanner_leaves_another_agents_records_alone() {
         let _guard = GcTestGuard::new();
@@ -880,9 +890,9 @@ mod tests {
         let here = perry_ffi::agent_post::current_agent();
         let records = [here, here + 1_000_000].map(|owner| {
             let root = young_gc_root();
-            let mut http = http_server(root, HashMap::new());
+            let mut http = HttpServer::with_handler(root);
             http.owner_agent = owner;
-            let mut base = http_server(root, HashMap::new());
+            let mut base = HttpServer::with_handler(root);
             base.owner_agent = owner;
             let http2 = Http2SecureServer {
                 handler: root,
@@ -892,7 +902,8 @@ mod tests {
                 base,
                 settings: http2_session_settings::Http2SettingsState::default(),
                 allow_http1: false,
-                resets: Default::default(),
+                budget: Default::default(),
+                origins: Vec::new(),
             };
             let mut incoming = IncomingMessage::new(
                 "GET".to_string(),
@@ -936,7 +947,7 @@ mod tests {
             (owner, root, handles)
         });
 
-        let _ = perry_runtime::gc::gc_collect_minor();
+        let _ = perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
 
         for (owner, root, handles) in records {
             let [http, http2, incoming, response, session, stream] = handles;
@@ -971,7 +982,7 @@ mod tests {
                 stream_record.listeners["data"][0],
                 queued[0],
             ] {
-                assert_eq!(now != root, owner == here);
+                assert_eq!(perry_runtime::gc::testing::kept(now, root), owner == here);
             }
             for handle in handles {
                 drop_handle(handle);
@@ -980,8 +991,7 @@ mod tests {
     }
 
     /// NXPB2-P2: a pending or parked exchange's response word lives on its
-    /// server, and the server walk is its only root: a moving minor rewrites
-    /// it. Under PERRY_TEST_CALLBACK_SABOTAGE=exchange_slot the walk skips the
+    /// server, and the server walk is its only root. Under PERRY_TEST_CALLBACK_SABOTAGE=exchange_slot the walk skips the
     /// slots and this test must fail.
     #[test]
     fn gc_mutable_scanner_rewrites_the_servers_exchange_responses() {
@@ -1007,12 +1017,12 @@ mod tests {
             ));
         let handle = register_handle(http);
 
-        let _ = perry_runtime::gc::gc_collect_minor();
+        let _ = perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
 
         {
             let http = get_handle::<HttpServer>(handle).expect("http server");
-            assert_nanbox_rewritten(pending_response, http.pending[0].response);
-            assert_nanbox_rewritten(parked_response, http.in_flight[0].response);
+            assert_nanbox_kept(pending_response, http.pending[0].response);
+            assert_nanbox_kept(parked_response, http.in_flight[0].response);
         }
         drop_handle(handle);
     }
@@ -1032,15 +1042,15 @@ mod tests {
         });
         let handle = register_handle(http);
 
-        let _ = perry_runtime::gc::gc_collect_minor();
+        let _ = perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
 
         {
             let http = get_handle::<HttpServer>(handle).expect("http server");
             let stream = &http.bun_streams[0];
-            assert_nanbox_rewritten(response, stream.response);
-            assert_nanbox_rewritten(reader, stream.reader);
-            assert_nanbox_rewritten(controller, stream.controller);
-            assert_ne!(stream.read, address(read), "the read's address moved");
+            assert_nanbox_kept(response, stream.response);
+            assert_nanbox_kept(reader, stream.reader);
+            assert_nanbox_kept(controller, stream.controller);
+            assert_kept(address(read), stream.read);
         }
         drop_handle(handle);
     }
@@ -1064,12 +1074,12 @@ mod tests {
             });
         let handle = register_handle(http);
 
-        let _ = perry_runtime::gc::gc_collect_minor();
+        let _ = perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
 
         {
             let http = get_handle::<HttpServer>(handle).expect("http server");
-            assert_nanbox_rewritten(class, http.response_class);
-            assert_nanbox_rewritten(socket, http.pending_client_errors[0].socket);
+            assert_nanbox_kept(class, http.response_class);
+            assert_nanbox_kept(socket, http.pending_client_errors[0].socket);
         }
         drop_handle(handle);
     }

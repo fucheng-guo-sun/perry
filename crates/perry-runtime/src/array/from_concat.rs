@@ -207,11 +207,7 @@ pub extern "C" fn js_array_from_value(boxed: f64) -> *mut ArrayHeader {
     //  - strings → per-codepoint materialization.
     // Pointers (objects/arrays/iterables) materialize via js_array_clone.
     // Primitives were routed to the spec-complete algorithm above (#13486).
-    let ptr_bits = if (bits >> 48) >= 0x7FF8 {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else {
-        bits as usize
-    };
+    let ptr_bits = crate::value::addr_class::word_payload_addr(bits);
     let obj = ptr_bits as *const crate::object::ObjectHeader;
     if crate::object::is_arguments_object(obj) {
         if unsafe { super::iterator::arguments_walk_is_intrinsic(obj) }
@@ -419,7 +415,7 @@ unsafe fn concat_with_species(
     // `args_ptr` is caller-owned raw storage a moving collection cannot
     // rewrite: root every argument before the species constructor runs.
     let arg_handles = if args_ptr.is_null() || count <= 0 {
-        Vec::new()
+        crate::gc::RootedSlice::new()
     } else {
         scope.root_nanbox_f64_slice(std::slice::from_raw_parts(args_ptr, count as usize))
     };

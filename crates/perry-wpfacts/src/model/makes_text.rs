@@ -42,6 +42,7 @@ impl Cons {
             | Cons::GreaterThan { .. }
             | Cons::ProxyArmTarget { .. }
             | Cons::Identity { .. }
+            | Cons::PlainProto { .. }
             | Cons::Detached { .. }
             | Cons::ProtoKey { .. }
             | Cons::Load { .. }
@@ -56,9 +57,9 @@ impl Cons {
             | Cons::DescriptorKey { .. }
             | Cons::OwnDescriptor { .. }
             | Cons::OwnDescs { .. }
-            | Cons::IndexHole { .. }
+            | Cons::IndexHole
             | Cons::IndexHoleIn { .. }
-            | Cons::IndexKept { .. }
+            | Cons::IndexKept
             | Cons::CjsPublish { .. }
             | Cons::ClassBindingGet { .. }
             | Cons::ClassBindingSet { .. }
@@ -121,7 +122,7 @@ impl Cons {
             | Cons::NoGetter { .. }
             | Cons::DefineAll { .. }
             | Cons::DefineDesc { .. }
-            | Cons::AddsKeys { .. }
+            | Cons::AddsKeys
             | Cons::Implicit { .. }
             | Cons::HasInstance { .. }
             | Cons::BoundCall { .. }
@@ -205,7 +206,7 @@ impl Cons {
             | Cons::OwnProtoKey { .. }
             | Cons::ThisInst { .. }
             | Cons::NativeThis { .. }
-            | Cons::BuiltinCallee { .. }
+            | Cons::BuiltinCallee
             | Cons::ProxyCallee { .. }
             | Cons::HolderStep { .. }
             | Cons::VisitHolders { .. }

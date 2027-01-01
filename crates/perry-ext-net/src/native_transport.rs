@@ -540,6 +540,14 @@ pub fn has_ref(owner: f64) -> bool {
 pub fn destroy(owner: f64) {
     socket::destroy(owner, p::undefined());
 }
+/// Drop what the peer sent, before a close whose last bytes it has to get.
+pub fn discard_unread(owner: f64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            tl::link_discard_unread(&mut (*window.payload).core, window.link);
+        }
+    }
+}
 /// `socket.destroy(error)`.
 pub fn destroy_with(owner: f64, error: f64) {
     socket::destroy(owner, error);
@@ -563,6 +571,34 @@ pub fn eof(owner: f64) {
 }
 pub fn flow(owner: f64) {
     socket::flow(owner);
+}
+/// A protocol takes a socket the program had until now: what it read and
+/// nobody consumed, and whether the peer ended after that. The transport reads
+/// from here on, also when the program had paused it. `None` for a value that
+/// is no open plaintext `net.Socket`, and for one a protocol has already.
+pub fn take_over(owner: f64) -> Option<(Vec<u8>, bool)> {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let link = socket_link(owner.get()).ok()?;
+    // SAFETY: The projection proves this payload live, and the borrow ends
+    // before the read starts, which can run JS.
+    let (bytes, ended, start) = unsafe {
+        let fields = &mut (*p::socket_ptr(link).ok()?).ext;
+        let encrypted = fields.tls_parent || fields.tls.is_some() || fields.direct_tls.is_some();
+        if !fields.opened || encrypted || fields.close_codec.is_some() {
+            return None;
+        }
+        let start = !fields.read_ended && (!fields.read_started || fields.read_stopped);
+        fields.paused = false;
+        fields.read_stopped = false;
+        fields.read_started = true;
+        let bytes = Vec::from(std::mem::take(&mut fields.read_buffer));
+        (bytes, fields.read_ended, start)
+    };
+    if start && !socket::start_read(owner.get(), link) {
+        return None;
+    }
+    Some((bytes, ended))
 }
 pub fn adopted(owner: f64) {
     let scope = TransientRootScope::enter();
@@ -670,7 +706,8 @@ pub fn inactivity_used() -> bool {
 
 /// `setTimeout` of a socket whose timer another protocol runs. That timer may
 /// already be set for something sooner, which this must not postpone: it wakes
-/// soon, and the protocol then takes the first of the two.
+/// soon, also when the program sets the timeout again and again, and the
+/// protocol then takes the first of the two.
 pub(crate) fn note_inactivity_timeout(payload: &mut p::SocketPayload, link: OwnerLink) {
     let ms = payload.ext.timeout_ms;
     payload.ext.timeout_set = true;
@@ -681,8 +718,13 @@ pub(crate) fn note_inactivity_timeout(payload: &mut p::SocketPayload, link: Owne
     }
     payload.ext.active_at = Some(std::time::Instant::now());
     payload.ext.stuck_bytes = 0;
-    payload.ext.timer_at = None;
-    let _ = tl::link_deadline_arm(&mut payload.core, link, ms.min(1_000));
+    let ms = ms.min(1_000);
+    let at = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    if payload.ext.timer_at.is_some_and(|set| set <= at) {
+        return;
+    }
+    let armed = tl::link_deadline_arm(&mut payload.core, link, ms).is_ok();
+    payload.ext.timer_at = armed.then_some(at);
 }
 
 /// `socket.setTimeout(ms)` without its checks.
@@ -744,11 +786,68 @@ pub fn take_inactivity(owner: f64) -> bool {
             return false;
         };
         let fields = &mut (*window.payload).ext;
-        let moving = queued > 0 && queued != fields.stuck_bytes;
-        fields.stuck_bytes = queued;
-        fields.active_at = moving.then(std::time::Instant::now);
-        !moving
+        end_silence(&mut fields.active_at, &mut fields.stuck_bytes, queued)
     }
+}
+
+/// A timeout set before another protocol took the socket's timer goes on.
+pub fn keep_timeout(owner: f64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner)
+            && (*window.payload).ext.timeout_ms != 0
+        {
+            note_inactivity_timeout(&mut *window.payload, window.link);
+        }
+    }
+}
+
+/// The timeout of a protocol above a socket, apart from the socket's own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Inactivity {
+    ms: u64,
+    active_at: Option<std::time::Instant>,
+    stuck_bytes: usize,
+}
+
+impl Inactivity {
+    /// None for `0`.
+    pub fn new(ms: u64) -> Self {
+        let active_at = (ms != 0).then(std::time::Instant::now);
+        Self {
+            ms,
+            active_at,
+            stuck_bytes: 0,
+        }
+    }
+    pub fn touch(&mut self) {
+        if self.ms != 0 {
+            self.active_at = Some(std::time::Instant::now());
+        }
+    }
+    /// As [`inactivity_due`].
+    pub fn due(&self) -> Option<std::time::Instant> {
+        self.active_at?
+            .checked_add(std::time::Duration::from_millis(self.ms))
+    }
+    /// As [`take_inactivity`].
+    pub fn take(&mut self, queued: usize) -> bool {
+        self.due()
+            .is_some_and(|due| due <= std::time::Instant::now())
+            && end_silence(&mut self.active_at, &mut self.stuck_bytes, queued)
+    }
+}
+
+/// Whether a timeout that is due ends the silence: `false` while the peer still
+/// takes a write in parts, which starts it again.
+fn end_silence(
+    active_at: &mut Option<std::time::Instant>,
+    stuck_bytes: &mut usize,
+    queued: usize,
+) -> bool {
+    let moving = queued > 0 && queued != *stuck_bytes;
+    *stuck_bytes = queued;
+    *active_at = moving.then(std::time::Instant::now);
+    !moving
 }
 
 /// Start the program's own `setTimeout` again, as activity does.

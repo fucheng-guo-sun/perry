@@ -399,8 +399,9 @@ unsafe fn declared_chain_call(
     // `addr` stays valid because no byte cell moves; the body reads its
     // arguments from their roots.
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_nanbox_f64(recv);
+    let _receiver = scope.root_nanbox_f64(recv);
     debug_assert!(is_non_moving_cell(addr), "a typed-array receiver can move");
+    let _buffer = unsafe { scope.hold_buffer(args.as_ptr(), args.len()) };
     let rooted = scope.root_args(args);
     for &arg in args.iter().filter(|&&arg| !is_plain_value(arg)) {
         debug_assert!(
@@ -608,7 +609,7 @@ unsafe fn declared_method_receiver(recv: f64, method: &DeclaredMethod) -> Option
     if !bag.is_null()
         && !crate::buffer::store::bag_lacks_each(
             bag,
-            [method.key, crate::buffer::store::PROTOTYPE_KEY.as_bytes()],
+            [method.key, crate::buffer::store::PROTOTYPE_KEY],
         )
     {
         return None;

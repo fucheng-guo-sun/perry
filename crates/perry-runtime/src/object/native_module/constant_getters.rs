@@ -101,6 +101,7 @@ pub(super) unsafe fn get(module: &str, property: &str, namespace: f64) -> Option
     // These modules already select their value providers through other slots.
     match module {
         "process" => selected!("process"),
+        "console" => selected!("console"),
         "process.namespace" => selected!("process.namespace"),
         "inspector" => selected!("inspector"),
         "inspector/promises" => selected!("inspector/promises"),
@@ -114,13 +115,6 @@ pub(super) unsafe fn get(module: &str, property: &str, namespace: f64) -> Option
         "cluster" => selected!("cluster"),
         "test" => selected!("test"),
         "timers/promises" => selected!("timers/promises"),
-        // The values of the npm package, which `options.type` takes.
-        "argon2" => match property {
-            "argon2d" => Some(0.0),
-            "argon2i" => Some(1.0),
-            "argon2id" => Some(2.0),
-            _ => None,
-        },
         _ => installed(module, property, namespace, is_default),
     }
 }

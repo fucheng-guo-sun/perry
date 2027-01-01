@@ -22,16 +22,14 @@
 //!
 //! Issue #2153.
 
-use perry_ffi::{
-    ArrayHeader, JsValue, StringHeader, alloc_string, get_handle, get_handle_mut,
-    js_object_alloc_with_shape,
-};
+use perry_ffi::{JsValue, StringHeader, alloc_string, get_handle, js_object_alloc_with_shape};
 
 use crate::server::http_server::HttpServer;
 use crate::server::http2_server::{Http2SecureServer, async_iterator, emitter, server_stream};
 use crate::server::request::IncomingMessage;
 use crate::server::response::ServerResponse;
-use crate::server::types::{POINTER_TAG, PTR_MASK, TAG_NULL, TAG_UNDEFINED, read_string_header};
+use crate::server::server_emitter;
+use crate::server::types::{PTR_MASK, TAG_NULL, TAG_UNDEFINED, read_string_header};
 
 #[repr(C)]
 struct ErrorHeader {
@@ -45,30 +43,11 @@ unsafe extern "C" {
     fn js_node_http_server_close_all_connections(handle: i64);
     fn js_node_http_server_close_idle_connections(handle: i64);
     fn js_node_http_server_address_json(handle: i64) -> *mut StringHeader;
-    fn js_node_http_server_on(
-        handle: i64,
-        event_name_ptr: *const StringHeader,
-        callback: i64,
-    ) -> f64;
-    fn js_node_http_server_remove_all_listeners(
-        handle: i64,
-        event_name_ptr: *const StringHeader,
-    ) -> f64;
-    fn js_node_http_server_remove_listener(
-        handle: i64,
-        event_name_ptr: *const StringHeader,
-        callback: i64,
-    ) -> f64;
     fn js_node_http_server_set_timeout_method(handle: i64, msecs: f64, callback: i64) -> i64;
     fn js_node_http_server_ref(handle: i64) -> i64;
     fn js_node_http_server_unref(handle: i64) -> i64;
     fn js_node_http2_server_close(server_handle: i64, callback: i64);
     fn js_node_http2_server_address_json(handle: i64) -> *mut StringHeader;
-    fn js_node_http2_server_on(
-        handle: i64,
-        event_name_ptr: *const StringHeader,
-        callback: i64,
-    ) -> f64;
     /// Runtime-side JSON.parse — converts the JSON-encoded `address()`
     /// payload into the `{ port, address, family }` object Node returns.
     /// Returns the JSValue bits as u64 (NaN-boxed value).
@@ -227,40 +206,10 @@ pub(crate) extern "C" fn http_server_handle_kind(handle: i64) -> u8 {
 }
 
 /// The event name argument of an emitter method.
-unsafe fn event_arg(args: &[f64]) -> String {
+pub(crate) unsafe fn event_arg(args: &[f64]) -> String {
     args.first()
         .and_then(|value| read_string_header(string_arg(*value) as *mut StringHeader))
         .unwrap_or_default()
-}
-
-/// node's `server.listeners(event)` over the server's listener maps: the
-/// persistent listeners, then the one-shot ones (detached when `take_once`,
-/// as `emit` does before it calls them); the `createServer` handler is the
-/// first `'request'` listener.
-fn server_listeners(handle: i64, is_h2: bool, event: &str, take_once: bool) -> Vec<i64> {
-    let mut listeners = crate::server::http_server::with_base_server_mut(handle, |server| {
-        let mut listeners = server.listeners.get(event).cloned().unwrap_or_default();
-        let once = if take_once {
-            server.once_listeners.remove(event)
-        } else {
-            server.once_listeners.get(event).cloned()
-        };
-        listeners.extend(once.unwrap_or_default());
-        listeners
-    })
-    .unwrap_or_default();
-    if event == "request" {
-        let handler = if is_h2 {
-            get_handle::<Http2SecureServer>(handle).map(|server| server.handler)
-        } else {
-            get_handle::<HttpServer>(handle).map(|server| server.handler)
-        }
-        .unwrap_or(0);
-        if handler != 0 && !listeners.contains(&handler) {
-            listeners.insert(0, handler);
-        }
-    }
-    listeners
 }
 
 fn http_server_method_bytes(name: &str) -> Option<&'static [u8]> {
@@ -273,8 +222,14 @@ fn http_server_method_bytes(name: &str) -> Option<&'static [u8]> {
         "on" => Some(b"on"),
         "addListener" => Some(b"addListener"),
         "once" => Some(b"once"),
+        "prependListener" => Some(b"prependListener"),
+        "prependOnceListener" => Some(b"prependOnceListener"),
+        "eventNames" => Some(b"eventNames"),
+        "rawListeners" => Some(b"rawListeners"),
         "listeners" => Some(b"listeners"),
         "listenerCount" => Some(b"listenerCount"),
+        "getMaxListeners" => Some(b"getMaxListeners"),
+        "setMaxListeners" => Some(b"setMaxListeners"),
         "emit" => Some(b"emit"),
         "removeAllListeners" => Some(b"removeAllListeners"),
         "removeListener" => Some(b"removeListener"),
@@ -375,9 +330,9 @@ pub unsafe extern "C" fn js_ext_http_server_dispatch_method(
                 let cb = closure_arg(args.first().copied());
                 if is_h2 {
                     js_node_http2_server_close(handle, cb);
-                } else {
-                    js_node_http_server_close(handle, cb);
+                    return undef;
                 }
+                js_node_http_server_close(handle, cb);
                 self_ref
             }
             "closeAllConnections" => {
@@ -412,165 +367,46 @@ pub unsafe extern "C" fn js_ext_http_server_dispatch_method(
                     f64::from_bits(js_json_parse(s))
                 }
             }
-            "on" | "addListener" if args.len() >= 2 => {
-                let event_ptr = string_arg(args[0]);
-                if event_ptr.is_null() {
-                    return self_ref;
-                }
-                let cb = closure_arg(Some(args[1]));
-                if is_h2 {
-                    js_node_http2_server_on(handle, event_ptr, cb);
-                } else {
-                    js_node_http_server_on(handle, event_ptr, cb);
-                }
-                self_ref
-            }
-            "once" if args.len() >= 2 => {
-                let event = read_string_header(string_arg(args[0]) as *mut StringHeader)
-                    .unwrap_or_default();
-                let callback = closure_arg(Some(args[1]));
-                if !event.is_empty() && callback != 0 {
-                    if is_h2 {
-                        if let Some(server) = get_handle_mut::<Http2SecureServer>(handle) {
-                            server
-                                .base
-                                .once_listeners
-                                .entry(event)
-                                .or_default()
-                                .push(callback);
-                        }
-                    } else if let Some(server) = get_handle_mut::<HttpServer>(handle) {
-                        server
-                            .once_listeners
-                            .entry(event)
-                            .or_default()
-                            .push(callback);
-                    }
-                }
-                self_ref
-            }
-            "listeners" => {
-                let event = event_arg(args);
-                let listeners = server_listeners(handle, is_h2, &event, false);
+            // Node's own `'connection'` listener comes first and takes the
+            // socket. It is served also when a listener throws.
+            "emit" if is_h2 && event_arg(args) == "connection" => {
                 let scope = perry_ffi::TransientRootScope::enter();
-                let listeners = scope.root_addrs(&listeners);
-                let array = perry_ffi::js_array_alloc(listeners.len() as u32);
-                let array =
-                    scope.root_nanbox(f64::from_bits(JsValue::from_object_ptr(array).bits()));
-                for callback in listeners {
-                    let current =
-                        JsValue::from_bits(array.get().to_bits()).as_pointer::<ArrayHeader>();
-                    let _ = perry_ffi::js_array_push(
-                        current,
-                        JsValue::from_bits(POINTER_TAG | (callback.get() as u64 & PTR_MASK)),
-                    );
-                }
-                array.get()
-            }
-            // EventEmitter's `listenerCount(event)` over the same lists.
-            "listenerCount" => {
-                let event = event_arg(args);
-                server_listeners(handle, is_h2, &event, false).len() as f64
-            }
-            // EventEmitter's `emit(event, ...args)`: every listener in order with
-            // `this` = the server (one-shot ones detached first); true when one
-            // ran. An unheard `'error'` throws its argument.
-            "emit" => {
-                let event = event_arg(args);
                 let rest = args.get(1..).unwrap_or(&[]);
-                let listeners = server_listeners(handle, is_h2, &event, true);
-                if listeners.is_empty() {
-                    if event == "error" {
-                        perry_ffi::throw_program_value(
-                            rest.first()
-                                .copied()
-                                .unwrap_or(f64::from_bits(TAG_UNDEFINED)),
-                        );
-                    }
-                    return f64::from_bits(JsValue::FALSE.bits());
-                }
-                let scope = perry_ffi::TransientRootScope::enter();
-                let listeners = scope.root_addrs(&listeners);
                 let rest: Vec<_> = rest.iter().map(|v| scope.root_nanbox(*v)).collect();
-                for callback in &listeners {
-                    let func = f64::from_bits(POINTER_TAG | (callback.get() as u64 & PTR_MASK));
-                    let call_args: Vec<f64> = rest.iter().map(|v| v.get()).collect();
-                    perry_ffi::call_value(func, perry_ffi::JsThis::from_f64(self_ref), &call_args);
+                let emit = || bool_value(server_emitter::emit(handle, "connection", &rest));
+                let handed = rest
+                    .first()
+                    .and_then(|socket| crate::server::turnloop_h2::hand_over(handle, socket.get()));
+                let is_served = rest
+                    .first()
+                    .is_some_and(|socket| crate::server::turnloop_h2::serves(handle, socket.get()));
+                let emitted = crate::server::bun_server::call_catching(emit);
+                let thrown = emitted.thrown.map(|error| scope.root_nanbox(error));
+                if let Some(handed) = &handed {
+                    handed.serve();
+                }
+                if let Some(error) = thrown {
+                    // `handed` holds the scope below the error's root: read first.
+                    let error = error.get();
+                    drop(handed);
+                    perry_ffi::throw_program_value(error);
+                }
+                // One that nobody serves answers for the program's listeners only.
+                if !is_served {
+                    return emitted.value;
                 }
                 f64::from_bits(JsValue::TRUE.bits())
-            }
-            "removeAllListeners" => {
-                let event_ptr = args.first().map(|&a| string_arg(a)).unwrap_or_default();
-                if is_h2 {
-                    if let Some(server) = get_handle_mut::<Http2SecureServer>(handle) {
-                        if event_ptr.is_null() {
-                            server.base.listeners.clear();
-                            server.base.once_listeners.clear();
-                            server.handler = 0;
-                        } else if let Some(event) =
-                            read_string_header(event_ptr as *mut StringHeader)
-                        {
-                            server.base.listeners.remove(&event);
-                            server.base.once_listeners.remove(&event);
-                            if event == "request" {
-                                server.handler = 0;
-                            }
-                        }
-                    }
-                } else {
-                    js_node_http_server_remove_all_listeners(handle, event_ptr);
-                }
-                self_ref
-            }
-            "removeListener" | "off" if args.len() >= 2 => {
-                let event_ptr = string_arg(args[0]);
-                if event_ptr.is_null() {
-                    return self_ref;
-                }
-                let cb = closure_arg(Some(args[1]));
-                if is_h2 {
-                    if let (Some(event), Some(server)) = (
-                        read_string_header(event_ptr as *mut StringHeader),
-                        get_handle_mut::<Http2SecureServer>(handle),
-                    ) {
-                        if let Some(listeners) = server.base.listeners.get_mut(&event) {
-                            if let Some(position) =
-                                listeners.iter().rposition(|listener| *listener == cb)
-                            {
-                                listeners.remove(position);
-                            } else if let Some(once) = server.base.once_listeners.get_mut(&event) {
-                                if let Some(position) =
-                                    once.iter().rposition(|listener| *listener == cb)
-                                {
-                                    once.remove(position);
-                                } else if event == "request" && server.handler == cb {
-                                    server.handler = 0;
-                                }
-                            } else if event == "request" && server.handler == cb {
-                                server.handler = 0;
-                            }
-                        } else if let Some(once) = server.base.once_listeners.get_mut(&event) {
-                            if let Some(position) =
-                                once.iter().rposition(|listener| *listener == cb)
-                            {
-                                once.remove(position);
-                            } else if event == "request" && server.handler == cb {
-                                server.handler = 0;
-                            }
-                        } else if event == "request" && server.handler == cb {
-                            server.handler = 0;
-                        }
-                    }
-                } else {
-                    js_node_http_server_remove_listener(handle, event_ptr, cb);
-                }
-                self_ref
             }
             "setTimeout" => {
                 let msecs = args.first().copied().unwrap_or(0.0);
                 let cb = closure_arg(args.get(1).copied());
                 if is_h2 {
-                    // Timeout storage is not surfaced separately on the HTTP/2 handle yet.
+                    crate::server::http_server::with_base_server_mut(handle, |server| {
+                        server.idle_timeout = msecs;
+                    });
+                    if cb != 0 {
+                        server_emitter::add(handle, "timeout", cb, false, false);
+                    }
                 } else {
                     js_node_http_server_set_timeout_method(handle, msecs, cb);
                 }
@@ -619,7 +455,7 @@ pub unsafe extern "C" fn js_ext_http_server_dispatch_method(
             // `listening` is a property on the JS side; the only known property
             // bound through this dispatcher would be `.listening()` — Node doesn't
             // expose it as a method, so fall through to undef.
-            _ => undef,
+            _ => server_emitter::dispatch(handle, &method, args).unwrap_or(undef),
         }
     }
 }
@@ -926,6 +762,15 @@ pub unsafe extern "C" fn js_ext_http_server_response_dispatch_method(
             "getHeaders" => super::response_methods::get_headers(response_root.get(), args),
             "getHeaderNames" => {
                 super::response_methods::get_header_names(response_root.get(), args)
+            }
+            "getRawHeaderNames" => {
+                super::response::header_values::get_raw_names(response_root.get())
+            }
+            "writeInformation" => {
+                bool_value(super::response::turnloop_shape::write_information_checked(
+                    response_root.get(),
+                    args,
+                ))
             }
             "appendHeader" if !args.is_empty() => {
                 super::response_methods::append_header(response_root.get(), args)
@@ -1695,6 +1540,8 @@ fn server_response_method_bytes(name: &str) -> Option<&'static [u8]> {
         "hasHeader" => Some(b"hasHeader"),
         "getHeaders" => Some(b"getHeaders"),
         "getHeaderNames" => Some(b"getHeaderNames"),
+        "getRawHeaderNames" => Some(b"getRawHeaderNames"),
+        "writeInformation" => Some(b"writeInformation"),
         "appendHeader" => Some(b"appendHeader"),
         "setHeaders" => Some(b"setHeaders"),
         "writeHead" => Some(b"writeHead"),
@@ -1730,6 +1577,7 @@ fn server_response_method_bytes_for_handle(handle: i64, name: &str) -> Option<&'
             name,
             "writeHead"
                 | "_implicitHeader"
+                | "writeInformation"
                 | "writeEarlyHints"
                 | "writeContinue"
                 | "writeProcessing"

@@ -367,7 +367,7 @@ fn utf8_native_async_open_path_result(
     } else {
         options.write(true).create(true).truncate(true);
     }
-    match options.open(crate::agent_state::os_path_str(file)) {
+    match crate::agent_state::fs::open_with(&mut options, file) {
         Ok(file_handle) => Ok(utf8_register_native_fd(file_handle, file, append)),
         Err(err) => Err(unsafe { fs_error(&err, "open", file) }),
     }
@@ -481,14 +481,14 @@ pub(super) fn update_utf8_props(props: &Utf8Props) {
     set_object_field_rooted(&scope, &obj, b"destroyed", bool_value(props.destroyed));
 }
 
-fn utf8_callbacks_for_event(id: usize, event: &str) -> Vec<f64> {
+fn utf8_callbacks_for_event(id: usize, event: &str) -> crate::gc::HeldValues {
     UTF8_STREAM_REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
         let Some(state) = registry.get_mut(&id) else {
-            return Vec::new();
+            return crate::gc::HeldValues::new();
         };
         let Some(listeners) = state.listeners.get_mut(event) else {
-            return Vec::new();
+            return crate::gc::HeldValues::new();
         };
         let callbacks = listeners.iter().map(|listener| listener.callback).collect();
         listeners.retain(|listener| !listener.once);

@@ -4,7 +4,8 @@ use super::ec_sign::{EcPublicKey, EcSigningKey, parse_ec_public_key_pem};
 use super::ecdh_curve::{EcdhCurve, throw_invalid_curve};
 use super::key_encoding::{der_input_pem, der_labels, throw_invalid};
 use super::key_material::{PrivateKeyMaterial, PublicKeyMaterial};
-use super::unsupported_key::{key_refusal, public_key_block};
+use super::pem_encryption::{KeyEncryption, dek_info};
+use super::unsupported_key::{names_public_key, pkcs8_type, public_key_block, public_key_refusal};
 pub(super) use crate::common::handle::{Handle, get_handle_mut};
 pub(super) use aes::{Aes128, Aes192, Aes256};
 pub(super) use cbc::{
@@ -188,36 +189,38 @@ pub(crate) fn parse_rsa_private_key_pem(pem: &str) -> Option<RsaPrivateKey> {
 }
 
 pub(super) const PRIVATE_KEY_LABEL: &str = "PRIVATE KEY";
-const ENCRYPTED_PRIVATE_KEY_LABEL: &str = "ENCRYPTED PRIVATE KEY";
+pub(super) const ENCRYPTED_PRIVATE_KEY_LABEL: &str = "ENCRYPTED PRIVATE KEY";
 
-/// The PKCS#8 PEM inside an `ENCRYPTED PRIVATE KEY` PEM, or `None` when the
-/// passphrase does not open it.
-fn decrypt_private_pem(pem: &str, passphrase: &[u8]) -> Option<String> {
+/// The PKCS#8 PEM inside an `ENCRYPTED PRIVATE KEY` PEM.
+fn decrypt_private_pem(pem: &str, passphrase: &[u8]) -> Result<String, KeyRefusal> {
     use pkcs8::der::pem;
-    let (_, der) = pem::decode_vec(pem.as_bytes()).ok()?;
+    let (_, der) = pem::decode_vec(pem.as_bytes()).map_err(|_| BAD_DECRYPT)?;
     decrypt_private_der(&der, passphrase)
 }
 
-/// The PKCS#8 PEM inside encrypted PKCS#8 DER.
-pub(super) fn decrypt_private_der(der: &[u8], passphrase: &[u8]) -> Option<String> {
+/// The PKCS#8 PEM inside encrypted PKCS#8 DER, whose key derivation has
+/// OpenSSL's limits.
+pub(super) fn decrypt_private_der(der: &[u8], passphrase: &[u8]) -> Result<String, KeyRefusal> {
     use pkcs8::der::pem;
-    let key = rsa::pkcs8::EncryptedPrivateKeyInfoRef::try_from(der)
-        .ok()?
-        .decrypt(passphrase)
-        .ok()?;
-    pem::encode_string(PRIVATE_KEY_LABEL, pem::LineEnding::LF, key.as_bytes()).ok()
+    let key = rsa::pkcs8::EncryptedPrivateKeyInfoRef::try_from(der).map_err(|_| BAD_DECRYPT)?;
+    if let Some(pbes2) = key.encryption_algorithm.pbes2() {
+        perry_x509::kdf_limits::check_kdf(&pbes2.kdf)?;
+    }
+    let key = key.decrypt(passphrase).map_err(|_| BAD_DECRYPT)?;
+    pem::encode_string(PRIVATE_KEY_LABEL, pem::LineEnding::LF, key.as_bytes())
+        .map_err(|_| BAD_DECRYPT)
 }
 
-/// The passphrase an encoding option bag encrypts a private key with, `None`
-/// when it asks for no encryption. Any other request throws as node's
+/// What an encoding option bag encrypts a private key with, `None` when it asks
+/// for no encryption. Any other request throws as node's
 /// `parseKeyEncoding` does. `options_name` is node's spelling of the bag;
 /// `check_type` runs once a cipher is named, and throws for a type that has no
 /// encrypted form.
-pub(super) unsafe fn encryption_passphrase(
+pub(super) unsafe fn key_encryption(
     encoding_bits: u64,
     options_name: &str,
     check_type: impl FnOnce(),
-) -> Option<Vec<u8>> {
+) -> Option<KeyEncryption> {
     use perry_runtime::validators::throw_invalid_arg_value;
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let encoding = scope.root_nanbox_f64(f64::from_bits(encoding_bits));
@@ -251,13 +254,16 @@ pub(super) unsafe fn encryption_passphrase(
     let Some(passphrase) = passphrase else {
         refuse("passphrase", "is invalid", value);
     };
-    if !cipher.eq_ignore_ascii_case("aes-256-cbc") {
+    // The passphrase is gone before the throw, which skips destructors.
+    let encryption = KeyEncryption::new(&cipher, Zeroizing::new(passphrase));
+    if encryption.is_none() {
+        drop(cipher);
         perry_runtime::fs::validate::throw_error_with_code(
             "Unknown cipher",
             "ERR_CRYPTO_UNKNOWN_CIPHER",
         );
     }
-    Some(passphrase)
+    encryption
 }
 
 pub(super) fn throw_jwk_encryption() -> ! {
@@ -273,22 +279,6 @@ pub(crate) unsafe fn refuse_jwk_export_encryption(options_bits: u64) {
     if !object_field_value(options_bits, b"passphrase").is_undefined() {
         throw_jwk_encryption();
     }
-}
-
-/// A private key's PKCS#8 `pem`, encrypted.
-pub(super) fn encrypt_private_pem(pem: &str, passphrase: &[u8]) -> Option<String> {
-    use pkcs8::der::pem;
-    let der = Zeroizing::new(pem::decode_vec(pem.as_bytes()).ok()?.1);
-    let encrypted = rsa::pkcs8::PrivateKeyInfoRef::try_from(der.as_slice())
-        .ok()?
-        .encrypt(passphrase)
-        .ok()?;
-    pem::encode_string(
-        ENCRYPTED_PRIVATE_KEY_LABEL,
-        pem::LineEnding::LF,
-        encrypted.as_bytes(),
-    )
-    .ok()
 }
 
 pub(crate) fn parse_rsa_public_key_pem(pem: &str) -> Option<RsaPublicKey> {
@@ -911,13 +901,6 @@ pub(super) unsafe fn argument_bytes(value: f64) -> Vec<u8> {
     bytes_from_value_bits(value.to_bits()).unwrap_or_else(|| throw_not_bytes(value, "data"))
 }
 
-pub(crate) fn b64u_decode_uint(s: &str) -> Option<RsaBigUint> {
-    let bytes = perry_codec::base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(s.as_bytes())
-        .ok()?;
-    Some(RsaBigUint::from_bytes_be(&bytes))
-}
-
 pub(crate) fn b64u_uint(value: &RsaBigUint) -> String {
     perry_codec::base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_bytes_be())
 }
@@ -1099,8 +1082,11 @@ impl JwkMember<'_> {
         string_from_jsvalue(self.0.get_nanbox_f64().to_bits()).map(Zeroizing::new)
     }
 
+    /// The number of an RSA member, in any base64 that `Buffer.from()` reads.
     unsafe fn uint(&self) -> Option<RsaBigUint> {
-        b64u_decode_uint(&self.text()?)
+        let text = Zeroizing::new(name_bytes(self.0.get_nanbox_f64())?);
+        let bytes = Zeroizing::new(perry_runtime::buffer::decode_base64(&text));
+        Some(RsaBigUint::from_bytes_be(&bytes))
     }
 
     /// The text of the private `d`: `None` when absent, empty when not a string.
@@ -1110,27 +1096,58 @@ impl JwkMember<'_> {
     }
 }
 
-unsafe fn jwk_rsa_private_to_pem(jwk: &Jwk) -> Option<String> {
+/// The PEM of an RSA JWK, or the message of node's error. With a `d`, the
+/// private part must be whole and belong to `n`, also for a public key.
+unsafe fn jwk_rsa_pem(jwk: &Jwk, private: bool) -> Result<String, KeyRefusal> {
     use rsa::pkcs8::EncodePrivateKey;
-    let [n, e, d, p, q] = jwk.read([b"n", b"e", b"d", b"p", b"q"]);
-    let primes = [&p.uint()?, &q.uint()?];
-    let key = rsa_private_key_from_components(&n.uint()?, &e.uint()?, &d.uint()?, &primes)?;
-    key.to_pkcs8_pem(pkcs8::LineEnding::LF)
-        .ok()
+    let absent =
+        |member: &JwkMember| JSValue::from_bits(member.0.get_nanbox_f64().to_bits()).is_undefined();
+    let number = |member: &JwkMember| member.uint().ok_or(INVALID_RSA_JWK);
+    let [n, e, d, oth] = jwk.read([b"n", b"e", b"d", b"oth"]);
+    let secret = (!absent(&d)).then(|| jwk.read([b"p", b"q", b"dp", b"dq", b"qi"]));
+    let (n, e) = (number(&n)?, number(&e)?);
+    if !absent(&oth) {
+        return Err(INVALID_RSA_JWK);
+    }
+    let Some([p, q, dp, dq, qi]) = secret else {
+        if private {
+            return Err((NO_PRIVATE_MATERIAL, INVALID_JWK_CODE));
+        }
+        return jwk_rsa_public_pem(n, e);
+    };
+    let (d, p, q) = (number(&d)?, number(&p)?, number(&q)?);
+    let crt = [number(&dp)?, number(&dq)?, number(&qi)?];
+    if &p * &q != n {
+        return Err(INVALID_RSA_JWK);
+    }
+    if crt.iter().chain([&d]).any(|part| part.bits() > n.bits()) {
+        return Err((
+            "Unable to create key pointer",
+            "ERR_CRYPTO_OPERATION_FAILED",
+        ));
+    }
+    if !private {
+        return jwk_rsa_public_pem(n, e);
+    }
+    rsa_private_key_from_components(&n, &e, &d, &[&p, &q])
+        .and_then(|key| key.to_pkcs8_pem(pkcs8::LineEnding::LF).ok())
         .map(|pem| pem.to_string())
+        .ok_or(INVALID_RSA_JWK)
 }
 
-unsafe fn jwk_rsa_public_to_pem(jwk: &Jwk) -> Option<String> {
-    let [n, e] = jwk.read([b"n", b"e"]);
-    let key = rsa_public_key(n.uint()?, e.uint()?)?;
-    rsa_public_key_to_pem(&key)
+fn jwk_rsa_public_pem(n: RsaBigUint, e: RsaBigUint) -> Result<String, KeyRefusal> {
+    rsa_public_key(n, e)
+        .and_then(|key| rsa_public_key_to_pem(&key))
+        .ok_or(INVALID_RSA_JWK)
 }
 
+const INVALID_RSA_JWK: KeyRefusal = ("Invalid JWK RSA key", INVALID_JWK_CODE);
 const NO_PRIVATE_MATERIAL: &str = "JWK does not contain private key material";
+const INVALID_JWK_CODE: &str = "ERR_CRYPTO_INVALID_JWK";
 const INVALID_EC_JWK: &str = "Invalid JWK EC key";
 
 fn throw_invalid_jwk(message: &str) -> ! {
-    perry_runtime::fs::validate::throw_type_error_with_code(message, "ERR_CRYPTO_INVALID_JWK")
+    perry_runtime::fs::validate::throw_type_error_with_code(message, INVALID_JWK_CODE)
 }
 
 /// The curve of an EC JWK. An unsupported curve throws, and so does a missing
@@ -1302,6 +1319,43 @@ fn okp_surrogate(
     }))
 }
 
+/// The ML-KEM or ML-DSA key of an AKP JWK, whose `kty` the caller has read. A
+/// malformed one throws node's `ERR_CRYPTO_INVALID_JWK`; a `priv` must match
+/// `pub`, also for a public key.
+unsafe fn jwk_akp_pem(jwk: &Jwk, private: bool) -> Zeroizing<String> {
+    let pem = {
+        let [alg, public, secret] = jwk.read([b"alg", b"pub", b"priv"]);
+        let (alg, public, secret) = (alg.text(), public.text(), secret.secret());
+        let [alg, public, secret] =
+            [&alg, &public, &secret].map(|member| member.as_ref().map(|text| text.as_str()));
+        akp_jwk_pem(alg, public, secret, private)
+    };
+    // The throw skips destructors, so no key bytes are owned here.
+    pem.unwrap_or_else(|message| throw_invalid_jwk(message))
+}
+
+/// The PEM of the AKP members, or the message of node's error.
+fn akp_jwk_pem(
+    alg: Option<&str>,
+    public: Option<&str>,
+    secret: Option<&str>,
+    private: bool,
+) -> Result<Zeroizing<String>, &'static str> {
+    const INVALID: &str = "Invalid JWK AKP key";
+    let algorithm = alg.and_then(PqAlgorithm::from_jwk_name);
+    let algorithm = algorithm.ok_or("Unsupported JWK AKP \"alg\"")?;
+    let bytes = |text: &str| Zeroizing::new(perry_runtime::buffer::decode_base64(text.as_bytes()));
+    let public = bytes(public.ok_or(INVALID)?);
+    let secret = secret.map(bytes);
+    let secret = secret.as_ref().map(|seed| seed.as_slice());
+    let (public, secret) = algorithm.pem_of_raw(&public, secret).ok_or(INVALID)?;
+    if private {
+        secret.ok_or(NO_PRIVATE_MATERIAL)
+    } else {
+        Ok(Zeroizing::new(public))
+    }
+}
+
 /// The key of a JWK of any supported type: the private one when `private`,
 /// else the public one, which a private JWK also names.
 unsafe fn jwk_pem(jwk: f64, private: bool) -> Option<Zeroizing<String>> {
@@ -1318,17 +1372,20 @@ unsafe fn jwk_pem(jwk: f64, private: bool) -> Option<Zeroizing<String>> {
     if is("EC") {
         return Some(jwk_ec_pem(&jwk, private));
     }
-    let (pem, message) = match (is("RSA"), private) {
-        (true, true) => (jwk_rsa_private_to_pem(&jwk), "Invalid JWK RSA key"),
-        (true, false) => (jwk_rsa_public_to_pem(&jwk), "Invalid JWK RSA key"),
-        _ => {
-            let kty = kty.text()?;
-            throw_invalid_jwk(&format!("{} is not a supported JWK key type", *kty))
-        }
-    };
-    Some(Zeroizing::new(
-        pem.unwrap_or_else(|| throw_invalid_jwk(message)),
-    ))
+    if is("AKP") {
+        return Some(jwk_akp_pem(&jwk, private));
+    }
+    if !is("RSA") {
+        let kty = kty.text()?;
+        throw_invalid_jwk(&format!("{} is not a supported JWK key type", *kty))
+    }
+    let pem = jwk_rsa_pem(&jwk, private);
+    Some(Zeroizing::new(pem.unwrap_or_else(
+        |refusal| match refusal {
+            (message, INVALID_JWK_CODE) => throw_invalid_jwk(message),
+            _ => throw_key_refusal(refusal),
+        },
+    )))
 }
 
 /// A key argument, as node's errors name it.
@@ -1399,20 +1456,18 @@ pub(super) const BAD_DECRYPT: KeyRefusal = (
     "error:1C800064:Provider routines::bad decrypt",
     "ERR_OSSL_BAD_DECRYPT",
 );
-const PEM_WITHOUT_CIPHER: KeyRefusal = (
-    "error:04800069:PEM routines::not dek info",
-    "ERR_OSSL_PEM_NOT_DEK_INFO",
-);
 const PEM_WITH_OTHER_HEADERS: KeyRefusal = (
     "error:0480006B:PEM routines::not proc type",
     "ERR_OSSL_PEM_NOT_PROC_TYPE",
 );
+/// `PEM_BUFSIZE`, the longest passphrase that opens a key.
+pub(super) const MAX_PASSPHRASE: usize = 1024;
 const PEM_WITHOUT_PASSPHRASE: KeyRefusal = (
     "error:07880109:common libcrypto routines::interrupted or cancelled",
     "ERR_OSSL_CRYPTO_INTERRUPTED_OR_CANCELLED",
 );
 
-pub(super) fn throw_key_refusal((message, code): KeyRefusal) -> ! {
+pub(crate) fn throw_key_refusal((message, code): KeyRefusal) -> ! {
     perry_runtime::fs::validate::throw_error_with_code(message, code)
 }
 
@@ -1422,7 +1477,7 @@ pub(super) fn throw_key_refusal((message, code): KeyRefusal) -> ! {
 /// clean block. `Ok(None)` when there is no such block, as for a surrogate.
 fn private_key_block(
     text: &str,
-    has_passphrase: bool,
+    passphrase: Option<&[u8]>,
 ) -> Result<Option<Zeroizing<String>>, KeyRefusal> {
     let mut lines = text.strip_prefix('\u{FEFF}').unwrap_or(text).lines();
     while let Some(line) = lines.next() {
@@ -1435,16 +1490,30 @@ fn private_key_block(
         if end.and_then(|line| pem_line_label(line, "-----END ")) != Some(label) {
             return Err(UNSUPPORTED_KEY);
         }
-        let headers = block.clone().take_while(|line| !line.trim().is_empty());
-        let has = |name| headers.clone().any(|line| line.starts_with(name));
-        // The key of a block that Perry cannot decrypt: a later key is another.
-        match (has("Proc-Type:"), has("DEK-Info:")) {
-            (false, _) => {}
-            (true, false) => return Err(PEM_WITHOUT_CIPHER),
-            (true, true) if has_passphrase => return Err(UNSUPPORTED_KEY),
-            (true, true) => return Err(PEM_WITHOUT_PASSPHRASE),
-        }
-        if let Some(der) = pem_block_der(block)? {
+        // A later key is another one: a block that cannot be opened ends the search.
+        let der = match pem_block_data(block.clone()) {
+            None => None,
+            Some(data) => match dek_info(block.clone().take_while(|line| !line.trim().is_empty()))?
+            {
+                None => plain_block_der(block, data)?,
+                Some(info) => {
+                    let passphrase = passphrase.ok_or(PEM_WITHOUT_PASSPHRASE)?;
+                    let der = info.decrypt(data, passphrase).ok_or(BAD_DECRYPT)?;
+                    if der.first() != Some(&0x30) {
+                        return Err(UNSUPPORTED_KEY);
+                    }
+                    Some(der)
+                }
+            },
+        };
+        if let Some(der) = der {
+            // OpenSSL also reads PKCS#8 under the name of the kind of key it has.
+            let label = match (label, pkcs8_type(&der)) {
+                ("RSA PRIVATE KEY", Some("rsa")) | ("EC PRIVATE KEY", Some("ec")) => {
+                    PRIVATE_KEY_LABEL
+                }
+                _ => label,
+            };
             let pem = pkcs8::der::pem::encode_string(label, pkcs8::der::pem::LineEnding::LF, &der);
             return Ok(pem.ok().map(Zeroizing::new));
         }
@@ -1452,7 +1521,7 @@ fn private_key_block(
     Ok(None)
 }
 
-/// The DER of the first readable block of `text` with `wanted` as its label.
+/// The bytes of the first readable block of `text` with `wanted` as its label.
 pub(super) fn pem_block(text: &str, wanted: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut lines = text.strip_prefix('\u{FEFF}').unwrap_or(text).lines();
     while let Some(line) = lines.next() {
@@ -1462,9 +1531,10 @@ pub(super) fn pem_block(text: &str, wanted: &str) -> Option<Zeroizing<Vec<u8>>> 
         let block = lines.clone().take_while(|line| !line.starts_with("-----"));
         let end = lines.clone().nth(block.clone().count());
         if end.and_then(|line| pem_line_label(line, "-----END ")) == Some(wanted)
-            && let Ok(Some(der)) = pem_block_der(block)
+            && let Some(data) = pem_block_data(block.clone())
+            && plain_block_der(block, data.clone()).is_ok()
         {
-            return Some(der);
+            return Some(data);
         }
     }
     None
@@ -1479,13 +1549,10 @@ fn pem_line_label<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     (!label.contains("-----")).then_some(label)
 }
 
-/// The DER of the lines between the first and the last of a PEM block. Headers
+/// The bytes of the lines between the first and the last of a PEM block. Headers
 /// end at an empty line; the lines after it have 64 characters, and only the
-/// last can have fewer. As OpenSSL, it refuses a block with more than 10
-/// characters of headers once its base64 is read, so no later block is used.
-fn pem_block_der<'a>(
-    block: impl Iterator<Item = &'a str> + Clone,
-) -> Result<Option<Zeroizing<Vec<u8>>>, KeyRefusal> {
+/// last can have fewer.
+fn pem_block_data<'a>(block: impl Iterator<Item = &'a str> + Clone) -> Option<Zeroizing<Vec<u8>>> {
     let headers = block.clone().position(|line| line.trim().is_empty());
     let data = block.clone().skip(headers.map_or(0, |headers| headers + 1));
     let mut base64 = Zeroizing::new(String::with_capacity(data.clone().map(str::len).sum()));
@@ -1494,7 +1561,7 @@ fn pem_block_der<'a>(
         let after_full_line = width == 64;
         width = line.trim_end().len();
         if width == 0 || (headers.is_some() && (!after_full_line || width > 64)) {
-            return Ok(None);
+            return None;
         }
         base64.extend(line.split_ascii_whitespace());
     }
@@ -1503,23 +1570,37 @@ fn pem_block_der<'a>(
     let decoded = perry_codec::base64::engine::general_purpose::STANDARD
         .decode_vec(base64.as_bytes(), &mut der)
         .is_ok_and(|()| !der.is_empty());
+    decoded.then_some(der)
+}
+
+/// The DER in `der`, the bytes of a PEM block that is not encrypted. As OpenSSL, it refuses a block
+/// with more than 10 characters of headers once its base64 is read, so no later
+/// block is used.
+fn plain_block_der<'a>(
+    block: impl Iterator<Item = &'a str> + Clone,
+    der: Zeroizing<Vec<u8>>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, KeyRefusal> {
+    let headers = block.clone().position(|line| line.trim().is_empty());
     let headers = block.take(headers.unwrap_or(0));
-    if decoded && headers.map(|line| line.trim_end().len() + 1).sum::<usize>() > 10 {
+    if headers.map(|line| line.trim_end().len() + 1).sum::<usize>() > 10 {
         return Err(PEM_WITH_OTHER_HEADERS);
     }
-    Ok((decoded && der.first() == Some(&0x30)).then_some(der))
+    Ok((der.first() == Some(&0x30)).then_some(der))
 }
 
 /// The text of a PEM key, decrypted when it is encrypted. Of a `private` key,
-/// only its block.
+/// only its block, and of an encrypted one that stands for its public key.
 fn open_pem(
     text: Vec<u8>,
     passphrase: Option<Zeroizing<Vec<u8>>>,
     private: bool,
 ) -> Result<Option<Zeroizing<String>>, KeyRefusal> {
     let pem = secret_text(text);
-    let block = if private {
-        private_key_block(&pem, passphrase.is_some())?
+    // OpenSSL asks for a passphrase that fits its buffer.
+    let passphrase = passphrase.filter(|bytes| bytes.len() <= MAX_PASSPHRASE);
+    let encrypted = || pem.contains("\nProc-Type:") && public_key_block(&pem).is_none();
+    let block = if private || encrypted() {
+        private_key_block(&pem, passphrase.as_ref().map(|bytes| bytes.as_slice()))?
     } else {
         None
     };
@@ -1528,7 +1609,7 @@ fn open_pem(
         return Ok(Some(pem));
     }
     let passphrase = passphrase.ok_or(PEM_WITHOUT_PASSPHRASE)?;
-    let pem = decrypt_private_pem(&pem, &passphrase).ok_or(BAD_DECRYPT)?;
+    let pem = decrypt_private_pem(&pem, &passphrase)?;
     Ok(Some(Zeroizing::new(pem)))
 }
 
@@ -1684,15 +1765,21 @@ pub(super) unsafe fn crypto_key_input_to_public_pem_after(
 ) -> String {
     let public = {
         let pem = key_input_pem_after(value, arg, false, check);
-        public_pem_from_text(&pem).ok_or_else(|| key_refusal(&pem))
+        public_pem_from_text(&pem).ok_or_else(|| public_key_refusal(&pem))
     };
     public.unwrap_or_else(|refusal| throw_key_refusal(refusal))
 }
 
 /// The public key of a public or private key's text.
 pub(super) fn public_pem_from_text(pem: &str) -> Option<String> {
-    let block = public_key_block(pem);
-    let pem = block.as_deref().unwrap_or(pem);
+    let block = public_key_block(pem).map(Zeroizing::new).or_else(|| {
+        // A private key stands for its public one when the text names no other.
+        let private = !names_public_key(pem);
+        private
+            .then(|| private_key_block(pem, None).ok()?)
+            .flatten()
+    });
+    let pem = block.as_ref().map_or(pem, |block| block.as_str());
     let surrogate = curve25519_surrogate_from_pem(pem).map(|(surrogate, _)| surrogate);
     let pem = surrogate.as_deref().unwrap_or(pem);
     if let Some(v) = parse_ec_public_key_pem(pem) {
@@ -1924,3 +2011,7 @@ mod string_decoding_tests {
 #[cfg(test)]
 #[path = "key_input_tests.rs"]
 mod key_input_tests;
+
+#[cfg(test)]
+#[path = "key_kdf_limits_tests.rs"]
+mod key_kdf_limits_tests;

@@ -131,8 +131,10 @@ impl JsValue {
 
     /// A native registry id, distinct from heap addresses and V8 handles.
     #[inline]
-    pub const fn from_handle(id: u64) -> Self {
-        Self(perry_abi::HANDLE_TAG | (id & POINTER_MASK))
+    pub fn from_handle(id: u64) -> Self {
+        let word = perry_abi::HANDLE_TAG | (id & POINTER_MASK);
+        crate::handle_lifecycle::note_handed_out(word);
+        Self(word)
     }
 
     /// True when the value carries a native registry id.
@@ -247,6 +249,14 @@ impl JsValue {
         Some(len)
     }
 
+    /// The bytes of an inline string as they leave the program, see
+    /// [`crate::read_utf8`]. `None` for any other value.
+    pub fn short_string_utf8(self) -> Option<Vec<u8>> {
+        let mut buffer = [0; SHORT_STRING_MAX_LEN];
+        let len = self.short_string_to_buf(&mut buffer)?;
+        Some(perry_abi::wtf8::to_utf8(&buffer[..len]).into_owned())
+    }
+
     /// Copy a string value — heap `STRING_TAG` or inline SSO — into an owned
     /// `String`, replacing invalid UTF-8 lossily. Returns `None` for every
     /// non-string value (#11519).
@@ -259,7 +269,9 @@ impl JsValue {
         if self.is_short_string() {
             let mut buf = [0u8; SHORT_STRING_MAX_LEN];
             let len = self.short_string_to_buf(&mut buf)?;
-            return Some(String::from_utf8_lossy(&buf[..len]).into_owned());
+            return Some(
+                String::from_utf8_lossy(&perry_abi::wtf8::to_utf8(&buf[..len])).into_owned(),
+            );
         }
         if self.is_string() {
             // SAFETY: a STRING_TAG value carries a live `StringHeader`, and
@@ -413,7 +425,8 @@ unsafe extern "C" {
     fn js_ffi_arg_ptr(value: f64) -> i64;
 }
 
-/// Unbox `value` to the `*const StringHeader` a native entry expects (#11519).
+/// Unbox `value` to the `*const StringHeader` a native entry expects (#11519);
+/// null when it is no string.
 ///
 /// An inline SSO string has no header behind its bits, so it is copied into a
 /// per-thread scratch header; a heap string unboxes exactly as
@@ -423,6 +436,9 @@ unsafe extern "C" {
 /// `*const StringHeader` native already has for a GC-movable heap string.
 #[inline]
 pub fn string_arg_ptr(value: f64) -> *const StringHeader {
+    if !JsValue::from_bits(value.to_bits()).is_any_string() {
+        return std::ptr::null();
+    }
     // SAFETY: `js_ffi_arg_ptr` is a pure runtime entry that accepts any value.
     unsafe { js_ffi_arg_ptr(value) as *const StringHeader }
 }
@@ -638,17 +654,10 @@ pub fn object_field_by_name(value: JsValue, key: &str) -> JsValue {
     let key = alloc_string(key);
     // Re-read AFTER the allocation: this is the post-collection value.
     let value = JsValue::from_bits(rooted.get().to_bits());
-    let bits = value.bits();
-    let obj = if value.is_pointer() {
-        value.as_pointer::<ObjectHeader>()
-    } else if bits >> 48 == 0 && bits >= 0x10000 {
-        bits as *mut ObjectHeader
-    } else {
-        std::ptr::null_mut()
-    };
-    if obj.is_null() {
+    if !value.is_pointer() {
         return JsValue::UNDEFINED;
     }
+    let obj = value.as_pointer::<ObjectHeader>();
     unsafe { js_object_get_field_by_name(obj, key.as_raw()) }
 }
 
